@@ -3297,6 +3297,182 @@ auth_method = "shared_secret"
             .expect("a shared audience is harmless while operator_token is disabled");
     }
 
+    // ── [oauth21.resources.<name>] ───────────────────────────────────────
+
+    fn with_resource(mut raw: RawConfig, name: &str, uri: &str) -> RawConfig {
+        raw.oauth21.resources.insert(
+            name.to_string(),
+            RawResourceProfileConfig {
+                uri: uri.to_string(),
+                access_token_ttl: None,
+                refresh_token_ttl: None,
+                scopes: vec!["mcp:read".to_string(), "mcp:write".to_string()],
+            },
+        );
+        raw
+    }
+
+    #[test]
+    fn oauth21_resources_default_to_empty() {
+        let config = Config::resolve(default_raw_config()).expect("default resolves");
+        assert!(config.oauth21.resources.is_empty());
+    }
+
+    #[test]
+    fn resource_profile_resolves_with_ttl_fallbacks_and_lookup() {
+        let mut raw = with_resource(default_raw_config(), "mcp", "https://mcp.example.com");
+        raw.oauth21
+            .resources
+            .get_mut("mcp")
+            .expect("profile")
+            .access_token_ttl = Some("5m".to_string());
+        let config = Config::resolve(raw).expect("profile resolves");
+        let (name, resource) = config
+            .oauth21
+            .find_resource_by_uri("https://mcp.example.com")
+            .expect("found");
+        assert_eq!(name, "mcp");
+        assert_eq!(
+            resource.effective_access_token_ttl(&config.token).as_secs(),
+            300
+        );
+        assert_eq!(
+            resource.effective_refresh_token_ttl(&config.token),
+            config.token.refresh_token_ttl
+        );
+        assert_eq!(resource.scopes, vec!["mcp:read", "mcp:write"]);
+        assert!(config
+            .oauth21
+            .find_resource_by_uri("https://mcp.example.com/")
+            .is_none());
+    }
+
+    #[test]
+    fn canonical_resource_uris_are_accepted_verbatim() {
+        for uri in [
+            "https://mcp.example.com",
+            "https://mcp.example.com/",
+            "https://mcp.example.com/v1/mcp",
+            "https://mcp.example.com:8443/mcp",
+            "https://xn--bcher-kva.example/",
+            "https://[::1]:8443/x",
+            "https://10.0.0.1/a/.well-known/b",
+        ] {
+            let parsed = CanonicalResourceUri::parse_field("f", uri)
+                .unwrap_or_else(|e| panic!("{uri} should be canonical: {e}"));
+            assert_eq!(parsed.as_str(), uri, "stored verbatim");
+        }
+    }
+
+    #[test]
+    fn non_canonical_resource_uris_are_rejected() {
+        let long = format!("https://mcp.example.com/{}", "a".repeat(2048));
+        for uri in [
+            "",
+            "http://mcp.example.com",
+            "HTTPS://mcp.example.com",
+            "https://MCP.example.com",
+            "https://mcp.example.com:443",
+            "https://mcp.example.com:0443/",
+            "https://mcp.example.com:99999",
+            "https://mcp.example.com:",
+            "https://mcp.example.com/?q=1",
+            "https://mcp.example.com/#f",
+            "https://user@mcp.example.com",
+            "https://user:pw@mcp.example.com",
+            "https://mcp.example.com/a/../b",
+            "https://mcp.example.com/./b",
+            "https://mcp.example.com/a/%2e%2e/b",
+            "https://bücher.example/",
+            "https://mcp.example.com./",
+            "https:///path",
+            "https://mcp.example.com/a b",
+            "https://mcp.example.com\\a",
+            long.as_str(),
+        ] {
+            assert!(
+                CanonicalResourceUri::parse_field("oauth21.resources.mcp.uri", uri).is_err(),
+                "{uri:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn resource_names_are_closed() {
+        for bad in ["", "has space", "dot.name", &"a".repeat(65)] {
+            let raw = with_resource(default_raw_config(), bad, "https://mcp.example.com");
+            assert_rejected(raw, "oauth21.resources key");
+        }
+        let raw = with_resource(
+            default_raw_config(),
+            "mcp_server-1",
+            "https://mcp.example.com",
+        );
+        Config::resolve(raw).expect("valid name");
+    }
+
+    #[test]
+    fn resource_scopes_and_ttls_are_validated() {
+        let mut raw = with_resource(default_raw_config(), "mcp", "https://mcp.example.com");
+        raw.oauth21.resources.get_mut("mcp").expect("p").scopes =
+            vec!["a".to_string(), "a".to_string()];
+        assert_rejected(raw, "duplicate scope");
+
+        let mut raw = with_resource(default_raw_config(), "mcp", "https://mcp.example.com");
+        raw.oauth21.resources.get_mut("mcp").expect("p").scopes = vec!["has space".to_string()];
+        assert_rejected(raw, "oauth21.resources.mcp.scopes");
+
+        let mut raw = with_resource(default_raw_config(), "mcp", "https://mcp.example.com");
+        raw.oauth21.resources.get_mut("mcp").expect("p").scopes =
+            (0..65).map(|i| format!("s{i}")).collect();
+        assert_rejected(raw, "oauth21.resources.mcp.scopes");
+
+        let mut raw = with_resource(default_raw_config(), "mcp", "https://mcp.example.com");
+        raw.oauth21
+            .resources
+            .get_mut("mcp")
+            .expect("p")
+            .refresh_token_ttl = Some("0s".to_string());
+        assert_rejected(raw, "oauth21.resources.mcp.refresh_token_ttl");
+    }
+
+    #[test]
+    fn resource_audiences_must_be_unique_and_distinct_from_token_audience() {
+        let raw = with_resource(default_raw_config(), "a", "https://mcp.example.com");
+        let raw = with_resource(raw, "b", "https://mcp.example.com");
+        assert_rejected(raw, "duplicates");
+
+        let audience = default_raw_config().token.audience;
+        if audience.starts_with("https://") {
+            let raw = with_resource(default_raw_config(), "a", &audience);
+            assert_rejected(raw, "must differ from token.audience");
+        }
+        let mut raw = with_resource(default_raw_config(), "a", "https://mcp.example.com");
+        raw.token.audience = "https://mcp.example.com".to_string();
+        assert_rejected(raw, "must differ from token.audience");
+    }
+
+    #[test]
+    fn resource_audience_must_differ_from_operator_token_audience_when_served() {
+        let raw = operator_token_raw();
+        let operator_audience = raw.internal_api.token_audience.clone();
+        if CanonicalResourceUri::parse_field("f", &operator_audience).is_ok() {
+            let raw = with_resource(raw, "a", &operator_audience);
+            assert_rejected(raw, "internal_api.token_audience");
+        }
+        let mut raw = with_resource(operator_token_raw(), "a", "https://ops.example.com");
+        raw.internal_api.token_audience = "https://ops.example.com".to_string();
+        assert_rejected(raw, "internal_api.token_audience");
+
+        let mut raw = with_resource(
+            served_raw("admin", &["shared_secret"], Some(TEST_SHARED_SECRET)),
+            "a",
+            "https://ops.example.com",
+        );
+        raw.internal_api.token_audience = "https://ops.example.com".to_string();
+        Config::resolve(raw).expect("harmless while operator_token is disabled");
+    }
+
     // ── mtls mechanism requirements ─────────────────────────────────────
 
     #[test]

@@ -1580,3 +1580,229 @@ async fn revocation_audit_detail_holds_no_token_hash_or_family_id() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Multi-audience session management: kind-filtered bulk revocation and
+// operator scope narrowing.
+// ---------------------------------------------------------------------------
+
+/// An `oauth_client` family for `user_id` with `scopes`.
+async fn seed_oauth_session(
+    repo: &MockRepository,
+    user_id: &str,
+    hash_char: char,
+    scopes: &[&str],
+) -> oidc_exchange_core::domain::Session {
+    use oidc_exchange_core::domain::SessionKind;
+    use oidc_exchange_core::ports::SessionRepository;
+    let mut session = seed_extra_session_unstored(user_id, hash_char);
+    session.session_kind = SessionKind::OauthClient;
+    session.audience = "https://mcp.example.com".into();
+    session.client_id = Some("client-1".into());
+    session.client_name = Some("Client One".into());
+    session.scopes = scopes.iter().map(|s| s.to_string()).collect();
+    repo.store_refresh_token(&session).await.expect("store");
+    session
+}
+
+fn seed_extra_session_unstored(
+    user_id: &str,
+    hash_char: char,
+) -> oidc_exchange_core::domain::Session {
+    use oidc_exchange_core::domain::Session;
+    use oidc_exchange_core::secret::Secret;
+    Session {
+        user_id: user_id.to_string(),
+        refresh_token_hash: Secret::new(hash_char.to_string().repeat(64)),
+        family_id: oidc_exchange_core::domain::new_family_id(),
+        generation: 0,
+        provider: "google".into(),
+        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        rotated_at: None,
+        device_id: None,
+        user_agent: None,
+        ip_address: None,
+        location: None,
+        session_kind: Default::default(),
+        audience: String::new(),
+        client_id: None,
+        client_name: None,
+        scopes: Vec::new(),
+        created_at: chrono::Utc::now(),
+    }
+}
+
+fn patch_scopes_request(uri: &str, body: serde_json::Value) -> Request<Body> {
+    Request::builder()
+        .method("PATCH")
+        .uri(uri)
+        .header("authorization", format!("Bearer {TEST_SECRET}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn scopes_uri(user_id: &str, session: &oidc_exchange_core::domain::Session) -> String {
+    format!(
+        "/internal/users/{user_id}/sessions/{}/scopes",
+        oidc_exchange_core::domain::session_id_for_family(&session.family_id)
+    )
+}
+
+#[tokio::test]
+async fn kind_filtered_bulk_revocation_preserves_the_other_kind() {
+    let (app, repo, audit) = build_admin_plane_with_store_and_audit();
+    let (user_id, first_party) = seed_user_with_session(&repo).await;
+    seed_oauth_session(&repo, &user_id, 'c', &["mcp:read"]).await;
+    seed_oauth_session(&repo, &user_id, 'd', &["mcp:read"]).await;
+
+    let response = app
+        .clone()
+        .oneshot(delete_request(
+            &format!("/internal/users/{user_id}/sessions?session_kind=oauth_client"),
+            true,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_to_json(response.into_body()).await,
+        json!({ "sessions_revoked": 2 })
+    );
+    let remaining = repo.get_all_sessions().await;
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining[0].refresh_token_hash == first_party.refresh_token_hash);
+    let event = audit.events().await.pop().expect("audited");
+    assert_eq!(event.detail["session_kind"], "oauth_client");
+    assert_eq!(event.detail["sessions_revoked"], 2);
+
+    let repeat = app
+        .oneshot(delete_request(
+            &format!("/internal/users/{user_id}/sessions?session_kind=oauth_client"),
+            true,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        body_to_json(repeat.into_body()).await,
+        json!({ "sessions_revoked": 0 })
+    );
+}
+
+#[tokio::test]
+async fn invalid_session_kind_filter_is_400_before_user_lookup() {
+    let (app, repo, audit) = build_admin_plane_with_store_and_audit();
+    let (user_id, _) = seed_user_with_session(&repo).await;
+    for query in [
+        "session_kind=",
+        "session_kind=First_Party",
+        "session_kind=both",
+        "session_kind=first_party&session_kind=oauth_client",
+        "session_kind=%ZZ",
+    ] {
+        for user in [user_id.as_str(), "usr_does_not_exist"] {
+            let response = app
+                .clone()
+                .oneshot(delete_request(
+                    &format!("/internal/users/{user}/sessions?{query}"),
+                    true,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+            let body = body_to_json(response.into_body()).await;
+            assert_eq!(body["error"], "invalid_request", "{query}: JSON envelope");
+        }
+    }
+    assert_eq!(repo.get_all_sessions().await.len(), 1, "nothing revoked");
+    assert!(audit.events().await.is_empty());
+}
+
+#[tokio::test]
+async fn patch_scopes_narrows_and_returns_the_summary() {
+    let (app, repo, audit) = build_admin_plane_with_store_and_audit();
+    let (user_id, _) = seed_user_with_session(&repo).await;
+    let oauth = seed_oauth_session(&repo, &user_id, 'c', &["mcp:read", "mcp:write"]).await;
+
+    let response = app
+        .clone()
+        .oneshot(patch_scopes_request(
+            &scopes_uri(&user_id, &oauth),
+            json!({ "scopes": ["mcp:read"] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_to_json(response.into_body()).await;
+    assert_eq!(body["scopes"], json!(["mcp:read"]));
+    assert_eq!(body["session_kind"], "oauth_client");
+    assert_eq!(body["audience"], "https://mcp.example.com");
+    assert_eq!(body["client_id"], "client-1");
+    let event = audit.events().await.pop().expect("audited");
+    assert_eq!(event.detail["removed_scopes"], json!(["mcp:write"]));
+
+    // Equal body: 200 no-op, nothing audited.
+    let before = audit.events().await.len();
+    let response = app
+        .oneshot(patch_scopes_request(
+            &scopes_uri(&user_id, &oauth),
+            json!({ "scopes": ["mcp:read"] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(audit.events().await.len(), before);
+}
+
+#[tokio::test]
+async fn patch_scopes_rejections_map_to_400_and_404() {
+    let (app, repo, _audit) = build_admin_plane_with_store_and_audit();
+    let (user_id, first_party) = seed_user_with_session(&repo).await;
+    let oauth = seed_oauth_session(&repo, &user_id, 'c', &["mcp:read"]).await;
+
+    let cases = [
+        (
+            scopes_uri(&user_id, &oauth),
+            json!({ "scopes": ["mcp:write"] }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            scopes_uri(&user_id, &oauth),
+            json!({ "scopes": ["bad scope"] }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            scopes_uri(&user_id, &first_party),
+            json!({ "scopes": [] }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            format!("/internal/users/{user_id}/sessions/ses_AAAAAAAAAAAAAAAAAAAAAA/scopes"),
+            json!({ "scopes": [] }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            scopes_uri("usr_does_not_exist", &oauth),
+            json!({ "scopes": [] }),
+            StatusCode::NOT_FOUND,
+        ),
+    ];
+    for (uri, body, status) in cases {
+        let response = app
+            .clone()
+            .oneshot(patch_scopes_request(&uri, body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{uri} {body}");
+    }
+    assert_eq!(
+        repo.get_all_sessions()
+            .await
+            .into_iter()
+            .find(|s| s.family_id == oauth.family_id)
+            .unwrap()
+            .scopes,
+        vec!["mcp:read"],
+        "rejections change nothing"
+    );
+}

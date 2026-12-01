@@ -29,6 +29,13 @@ pub struct TokenForm {
     /// Bearer credential: bound once by the core's `at_hash` check, never
     /// logged or persisted.
     pub provider_access_token: Option<String>,
+    /// RFC 8707 resource indicator. Accepted only on `refresh_token`; on an
+    /// exchange grant it is `invalid_target`.
+    pub resource: Option<String>,
+    /// OAuth 2.1 client identifier. Accepted only on `refresh_token`.
+    pub client_id: Option<String>,
+    /// Space-delimited requested scopes. Accepted only on `refresh_token`.
+    pub scope: Option<String>,
 }
 
 /// All-optional mirror of `TokenForm` used only inside the extractor: a body
@@ -44,6 +51,9 @@ struct RawTokenForm {
     refresh_token: Option<String>,
     id_token: Option<String>,
     provider_access_token: Option<String>,
+    resource: Option<String>,
+    client_id: Option<String>,
+    scope: Option<String>,
 }
 
 impl TryFrom<RawTokenForm> for TokenForm {
@@ -63,6 +73,9 @@ impl TryFrom<RawTokenForm> for TokenForm {
             refresh_token: raw.refresh_token,
             id_token: raw.id_token,
             provider_access_token: raw.provider_access_token,
+            resource: raw.resource,
+            client_id: raw.client_id,
+            scope: raw.scope,
         })
     }
 }
@@ -111,6 +124,12 @@ pub enum TokenGrant {
     },
     RefreshToken {
         refresh_token: String,
+        /// RFC 8707 resource indicator; must equal the family's audience.
+        resource: Option<String>,
+        /// Required for an `oauth_client` family, refused for `first_party`.
+        client_id: Option<String>,
+        /// Requested scopes; narrows only the minted access token.
+        scope: Option<String>,
     },
 }
 
@@ -118,12 +137,14 @@ pub enum TokenGrant {
 ///
 /// | `grant_type`        | required                            | rejected if present                          |
 /// |---------------------|-------------------------------------|----------------------------------------------|
-/// | `authorization_code`| `provider`, `code`, `redirect_uri`  | `id_token`, `refresh_token`, `provider_access_token` |
-/// | `id_token`          | `provider`, `id_token` (+ optional `provider_access_token`) | `code`, `redirect_uri`, `refresh_token` |
-/// | `refresh_token`     | `refresh_token`                     | `provider`, `code`, `redirect_uri`, `id_token`, `provider_access_token` |
+/// | `authorization_code`| `provider`, `code`, `redirect_uri`  | `id_token`, `refresh_token`, `provider_access_token`, `resource` (`invalid_target`), `client_id`, `scope` |
+/// | `id_token`          | `provider`, `id_token` (+ optional `provider_access_token`) | `code`, `redirect_uri`, `refresh_token`, `resource` (`invalid_target`), `client_id`, `scope` |
+/// | `refresh_token`     | `refresh_token` (+ optional `resource`, `client_id`, `scope`) | `provider`, `code`, `redirect_uri`, `id_token`, `provider_access_token` |
 ///
 /// Cross-grant fields are rejected (not ignored) before required members are
-/// checked, because the closed-set rule is unconditional. Parameters outside
+/// checked, because the closed-set rule is unconditional. A `resource` on an
+/// exchange grant is checked first of all and is `invalid_target`: first-party
+/// exchange can never target an `[oauth21.resources.*]` audience. Parameters outside
 /// the known set are ignored by `TokenForm`'s deserialization (no
 /// `deny_unknown_fields`). Present-but-unrecognized `grant_type` values —
 /// including the empty string — are `unsupported_grant_type`.
@@ -146,8 +167,24 @@ impl TryFrom<TokenForm> for TokenGrant {
             })
         };
 
+        let exchange_extras = |form: &TokenForm, grant: &str| -> Result<(), ApiError> {
+            if form.resource.is_some() {
+                return Err(ApiError::Domain(Error::InvalidTarget {
+                    reason: format!("resource is not accepted on the {grant} grant"),
+                }));
+            }
+            if form.client_id.is_some() {
+                return Err(cross_grant("client_id", grant));
+            }
+            if form.scope.is_some() {
+                return Err(cross_grant("scope", grant));
+            }
+            Ok(())
+        };
+
         match form.grant_type.as_str() {
             AUTHORIZATION_CODE => {
+                exchange_extras(&form, AUTHORIZATION_CODE)?;
                 if form.id_token.is_some() {
                     return Err(cross_grant("id_token", AUTHORIZATION_CODE));
                 }
@@ -167,6 +204,7 @@ impl TryFrom<TokenForm> for TokenGrant {
                 })
             }
             ID_TOKEN => {
+                exchange_extras(&form, ID_TOKEN)?;
                 if form.code.is_some() {
                     return Err(cross_grant("code", ID_TOKEN));
                 }
@@ -201,7 +239,12 @@ impl TryFrom<TokenForm> for TokenGrant {
                     return Err(cross_grant("provider_access_token", REFRESH_TOKEN));
                 }
                 let refresh_token = form.refresh_token.ok_or_else(|| missing("refresh_token"))?;
-                Ok(TokenGrant::RefreshToken { refresh_token })
+                Ok(TokenGrant::RefreshToken {
+                    refresh_token,
+                    resource: form.resource,
+                    client_id: form.client_id,
+                    scope: form.scope,
+                })
             }
             // Present but unrecognized (including empty) — RFC 6749 §5.2
             // classifies this as an unsupported grant, not a missing one.
@@ -269,7 +312,12 @@ pub async fn token_handler(
                 .await?;
             Ok(Json(result))
         }
-        TokenGrant::RefreshToken { refresh_token } => {
+        TokenGrant::RefreshToken {
+            refresh_token,
+            resource,
+            client_id,
+            scope,
+        } => {
             let result = state
                 .service
                 .refresh(RefreshRequest {
@@ -277,9 +325,9 @@ pub async fn token_handler(
                     client_addr: audit_ctx.client_addr.clone(),
                     user_agent: audit_ctx.user_agent.clone(),
                     device_id: audit_ctx.device_id.clone(),
-                    resource: None,
-                    client_id: None,
-                    scope: None,
+                    resource,
+                    client_id,
+                    scope,
                 })
                 .await?;
             Ok(Json(result))
@@ -302,6 +350,9 @@ mod tests {
             refresh_token: None,
             id_token: None,
             provider_access_token: None,
+            resource: None,
+            client_id: None,
+            scope: None,
         }
     }
 
@@ -426,6 +477,9 @@ mod tests {
             grant,
             TokenGrant::RefreshToken {
                 refresh_token: "rt-1".to_string(),
+                resource: None,
+                client_id: None,
+                scope: None,
             }
         );
 
@@ -451,6 +505,54 @@ mod tests {
     }
 
     #[test]
+    fn refresh_grant_forwards_resource_client_id_and_scope() {
+        let mut form = form_with_grant("refresh_token");
+        form.refresh_token = Some("rt-1".to_string());
+        form.resource = Some("https://mcp.example.com".to_string());
+        form.client_id = Some("client-1".to_string());
+        form.scope = Some("mcp:read".to_string());
+        assert_eq!(
+            TokenGrant::try_from(form).expect("parses"),
+            TokenGrant::RefreshToken {
+                refresh_token: "rt-1".to_string(),
+                resource: Some("https://mcp.example.com".to_string()),
+                client_id: Some("client-1".to_string()),
+                scope: Some("mcp:read".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn exchange_grants_refuse_resource_as_invalid_target_before_anything_else() {
+        for grant in ["authorization_code", "id_token"] {
+            // Even an otherwise-incomplete form reports the resource first.
+            let mut form = form_with_grant(grant);
+            form.resource = Some("https://mcp.example.com".to_string());
+            form.client_id = Some("client-1".to_string());
+            form.id_token = Some("x".to_string());
+            match TokenGrant::try_from(form) {
+                Err(ApiError::Domain(Error::InvalidTarget { .. })) => {}
+                other => panic!("{grant}: expected InvalidTarget, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn exchange_grants_refuse_client_id_and_scope_as_cross_grant() {
+        for grant in ["authorization_code", "id_token"] {
+            for field in ["client_id", "scope"] {
+                let mut form = form_with_grant(grant);
+                form.provider = Some("google".to_string());
+                match field {
+                    "client_id" => form.client_id = Some("client-1".to_string()),
+                    _ => form.scope = Some("openid".to_string()),
+                }
+                expect_cross_grant(form, field, grant);
+            }
+        }
+    }
+
+    #[test]
     fn unknown_or_empty_grant_type_is_unsupported_grant_type() {
         for grant_type in ["client_credentials", "password", ""] {
             match TokenGrant::try_from(form_with_grant(grant_type)) {
@@ -472,6 +574,9 @@ mod tests {
             refresh_token: None,
             id_token: None,
             provider_access_token: None,
+            resource: None,
+            client_id: None,
+            scope: None,
         };
         match TokenForm::try_from(raw) {
             Err(ApiError::Domain(Error::InvalidRequest { reason })) => assert_eq!(

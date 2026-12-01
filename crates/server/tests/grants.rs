@@ -351,3 +351,46 @@ async fn admin_role_mounts_no_nonce_route_even_when_grant_enabled() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(health["status"], "ok");
 }
+
+/// `resource` on an exchange grant renders `400 invalid_target` with the fixed
+/// description, before any other parameter is considered; `client_id` /
+/// `scope` on an exchange grant are cross-grant `invalid_request`; and a
+/// refresh carrying an unknown token with `scope` still fails as
+/// `invalid_token` without echoing the parameter.
+#[tokio::test]
+async fn token_endpoint_renders_invalid_target_for_resource_on_exchange_grants() {
+    let (router, _) = build_app(config_enabled());
+    for body in [
+        "grant_type=authorization_code&resource=https%3A%2F%2Fmcp.example.com",
+        "grant_type=authorization_code&provider=test&code=c&redirect_uri=https%3A%2F%2Fa.example%2Fcb&resource=https%3A%2F%2Fapi.example.com",
+        "grant_type=id_token&provider=test&id_token=x.y.z&resource=https%3A%2F%2Fmcp.example.com",
+    ] {
+        let (status, json) = post_form(&router, "/token", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(json["error"], "invalid_target", "{body}");
+        assert_eq!(
+            json["error_description"],
+            "the requested resource target is invalid or not permitted for this grant"
+        );
+    }
+    for (body, field) in [
+        ("grant_type=authorization_code&provider=test&code=c&redirect_uri=https%3A%2F%2Fa.example%2Fcb&client_id=x", "client_id"),
+        ("grant_type=authorization_code&provider=test&code=c&redirect_uri=https%3A%2F%2Fa.example%2Fcb&scope=openid", "scope"),
+    ] {
+        let (status, json) = post_form(&router, "/token", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json["error"], "invalid_request");
+        assert_eq!(
+            json["error_description"],
+            format!("{field} is not a parameter of the authorization_code grant")
+        );
+    }
+    let (status, json) = post_form(
+        &router,
+        "/token",
+        "grant_type=refresh_token&refresh_token=unknown&scope=mcp%3Aread&client_id=c&resource=https%3A%2F%2Fmcp.example.com",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(json["error"], "invalid_token");
+}
