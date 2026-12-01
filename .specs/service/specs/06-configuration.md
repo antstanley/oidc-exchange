@@ -1,6 +1,6 @@
 # Configuration
 
-**Status:** Implemented · **Date:** 2026-11-05 · **Owner:** Ant Stanley · **Scope:** crates/core/src/config.rs, crates/server/src/bootstrap.rs, config/
+**Status:** Implemented · **Date:** 2026-12-01 · **Owner:** Ant Stanley · **Scope:** crates/core/src/config.rs, crates/server/src/bootstrap.rs, config/
 
 One TOML file drives the whole service. `RawConfig` mirrors the merged TOML input; `AppConfig`
 is the resolved configuration held by the service. Every entry point that constructs a running
@@ -202,7 +202,9 @@ yields a `Reported` or `Asserted` address.
 ### `[token]`
 
 `access_token_ttl` (`"15m"`), `refresh_token_ttl` (`"30d"`), `audience` (**required**,
-non-empty — the `aud` claim of every issued access token), optional `custom_claims`
+non-empty — the default first-party `aud` claim stamped on every `first_party` access token;
+named OAuth 2.1 resource profiles define separate audiences under
+`[oauth21.resources.<name>]`), optional `custom_claims`
 (`HashMap<String, String>` of claim templates; see [03-service-flows.md](03-service-flows.md)),
 `refresh_rotation` (bool, default `true`), `refresh_rotation_grace` (duration string,
 default `"10s"`) and `refresh_reuse_retention` (duration string, default `"24h"`).
@@ -214,6 +216,33 @@ deliberate weakening and an unbounded one is indistinguishable from no rotation.
 re-presentation raises an alarm; it is capped per record at the family's own `expires_at`.
 Both durations are narrowed at load, so an unparseable or zero value fails config
 resolution.
+
+### `[oauth21]` and `[oauth21.resources.<name>]`
+
+Optional named resource/audience profiles for OAuth 2.1 downstream resource servers (such as a
+remote MCP server). `[oauth21].resources` defaults to an empty map; when empty, only the
+`[token]` first-party profile exists.
+
+```toml
+[oauth21.resources.mcp]
+uri = "https://mcp.example.com"
+access_token_ttl = "15m"   # optional; falls back to [token].access_token_ttl
+refresh_token_ttl = "30d"  # optional; falls back to [token].refresh_token_ttl
+scopes = ["mcp:read", "mcp:write"]
+```
+
+Each `[oauth21.resources.<name>]` entry defines:
+
+- `<name>` — non-empty ASCII profile identifier (`[A-Za-z0-9_-]`, at most 64 characters).
+- `uri` (**required**) — canonical RFC 8707 §2 resource URI: absolute `https` URL with a host, no userinfo, no query component (`?`), and no fragment (`#`). Because the value is compared byte-for-byte and never normalized, only one spelling of a resource is accepted at load: ASCII only, at most 2048 bytes, lowercase scheme and host (an internationalized host in its `xn--` form), no explicit default port (`:443`), and no `.` or `..` path segments; any other spelling is a `ConfigError` rather than being silently rewritten. A trailing slash is significant (`https://mcp.example.com` and `https://mcp.example.com/` are different resources), and the operator must configure the exact string the resource server expects as `aud`. It is matched verbatim against incoming `resource` parameters (no implicit trailing-slash or path normalization) and stamped verbatim as the single `aud` claim in access tokens minted for this resource.
+- `access_token_ttl` (optional duration string) — overrides `[token].access_token_ttl` for this resource when set; must be strictly positive.
+- `refresh_token_ttl` (optional duration string) — overrides `[token].refresh_token_ttl` for this resource when set; must be strictly positive.
+- `scopes` (list of strings, default `[]`, at most 64 entries) — allowed RFC 6749 §3.3 `scope-token` values (printable ASCII excluding space, `"`, and `\`, 1–128 characters each). Duplicate scope names within a single resource profile are rejected at load. The list is the ceiling on what a session bound to this resource can be granted and, on every refresh, on what it can mint: removing a scope here stops it appearing in newly issued access tokens without touching stored sessions.
+
+Audience isolation is enforced at config load: duplicate `uri` values across two
+`[oauth21.resources.*]` profiles, any resource `uri` equal to `[token].audience`, and (when
+`internal_api` serves `operator_token`) any resource `uri` equal to
+`[internal_api].token_audience` fail resolution with a `ConfigError`.
 
 ### `[grants]`
 Which grants `/token` serves and the parameters of the direct ID-token grant's replay
@@ -343,8 +372,12 @@ The closed domains:
 | `user_sync.webhook.url` | `HttpsUrl` | `https` only |
 | `providers.<name>.{issuer,jwks_uri,token_endpoint,revocation_endpoint}` | `HttpsUrl` | `https` only |
 | `providers.<name>.adapter` | `ProviderAdapter` | `oidc` \| `apple` |
+| `oauth21.resources.<name>` key | `ResourceName` | non-empty ASCII `[A-Za-z0-9_-]`, at most 64 characters |
+| `oauth21.resources.<name>.uri` | `CanonicalResourceUri` | required, absolute `https` URI with host, no userinfo, no query, no fragment; ASCII, at most 2048 bytes, lowercase scheme and host, no explicit `:443`, no dot segments; stored and compared verbatim |
+| `oauth21.resources.<name>.{access_token_ttl,refresh_token_ttl}` | `Option<Duration>` | strictly positive when set; inherits `[token]` value when omitted |
+| `oauth21.resources.<name>.scopes[]` | `String` | RFC 6749 §3.3 `scope-token` (1–128 chars), unique per resource, at most 64 entries |
 
-Three cross-field checks run in the same pass:
+Four cross-field checks run in the same pass:
 
 - **Internal-API secret.** When the internal API will be served (`server.role` is `admin` or
   `all` and `internal_api.enabled = true`), `internal_api.shared_secret` must be present and
@@ -356,6 +389,9 @@ Three cross-field checks run in the same pass:
   material it loaded; resolution compares the operator's declared `algorithm` against it and
   fails when they disagree. The configured value is an assertion to verify, never metadata to
   republish.
+- **Resource audience uniqueness.** Every `[oauth21.resources.<name>].uri` must be distinct
+  from every other resource's `uri`, distinct from `token.audience`, and — whenever
+  `internal_api` serves `operator_token` — distinct from `internal_api.token_audience`.
 
 Validation is a step of the shared resolve, so it runs identically on every entry point in
 [Configuration entry points](#configuration-entry-points) — including config supplied as a
@@ -380,6 +416,7 @@ string through the FFI bindings (`bootstrap::parse_config`).
 | `rate_limit.per_ip` / `per_ip_failures` / `per_subject` / `per_provider` | `60` / `10` / `10` / `600` |
 | `telemetry.enabled` / `exporter` / `sample_rate` | `false` / `none` / `1.0` |
 | `user_sync.enabled`, `internal_api.enabled` | `false`, `false` |
+| `oauth21.resources` | `{}` (empty; per-resource TTLs inherit `token.access_token_ttl` / `token.refresh_token_ttl`) |
 
 ## Assumptions and open questions
 

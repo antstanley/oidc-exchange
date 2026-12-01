@@ -82,6 +82,8 @@ fn oauth_error_response(status: StatusCode, body: ErrorResponse, error_code: &st
             "invalid_request" => "invalid_request",
             "invalid_grant" => "invalid_grant",
             "invalid_token" => "invalid_token",
+            "invalid_target" => "invalid_target",
+            "invalid_scope" => "invalid_scope",
             "unsupported_grant_type" => "unsupported_grant_type",
             "access_denied" => "access_denied",
             "not_found" => "not_found",
@@ -149,6 +151,16 @@ fn map_domain_error_inner(err: &Error) -> (StatusCode, String, String) {
             StatusCode::BAD_REQUEST,
             "invalid_request".to_string(),
             reason.clone(),
+        ),
+        Error::InvalidTarget { .. } => (
+            StatusCode::BAD_REQUEST,
+            "invalid_target".to_string(),
+            description_for(err),
+        ),
+        Error::InvalidScope { .. } => (
+            StatusCode::BAD_REQUEST,
+            "invalid_scope".to_string(),
+            description_for(err),
         ),
         Error::UnknownProvider { .. } => (
             StatusCode::BAD_REQUEST,
@@ -685,8 +697,17 @@ mod tests {
             "expected \"conflict\" in the OAuthErrorEnvelope error enum, got {enum_values:?}"
         );
 
+        // RFC 8707 / RFC 6749 §5.2 codes the multi-audience refresh binding
+        // renders.
+        for code in ["invalid_target", "invalid_scope"] {
+            assert!(
+                enum_values.iter().any(|v| v == code),
+                "expected {code:?} in the OAuthErrorEnvelope error enum, got {enum_values:?}"
+            );
+        }
+
         // Negative-space: the enum is closed — an arbitrary code outside the
-        // eight known members is not a valid enum member.
+        // ten known members is not a valid enum member.
         let bogus = "not_a_real_error_code";
         assert!(
             !enum_values.iter().any(|v| v == bogus),
@@ -694,8 +715,8 @@ mod tests {
         );
         assert_eq!(
             enum_values.len(),
-            8,
-            "expected exactly eight OAuthErrorEnvelope error codes, got {enum_values:?}"
+            10,
+            "expected exactly ten OAuthErrorEnvelope error codes, got {enum_values:?}"
         );
     }
 }

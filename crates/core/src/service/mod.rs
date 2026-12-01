@@ -16,8 +16,8 @@ use serde_json::Value;
 
 use crate::config::Config;
 use crate::domain::{
-    is_valid_family_id, AccessTokenClaims, AuditEvent, AuditEventType, AuditOutcome, AuditSeverity,
-    ClientAddr, SecurityEvent, User,
+    is_valid_family_id, session_id_for_family, AccessTokenClaims, AuditEvent, AuditEventType,
+    AuditOutcome, AuditSeverity, ClientAddr, SecurityEvent, Session, SessionKind, User,
 };
 
 /// Total mandatory audit sink failures observed by this process.
@@ -71,6 +71,16 @@ pub struct AppService {
     pub(crate) config: Config,
 }
 
+/// What [`AppService::build_access_token`] stamps for one session: chosen
+/// once from the session's kind so mint-time policy lives in one place.
+struct TokenBinding {
+    audience: String,
+    ttl: std::time::Duration,
+    sid: String,
+    client_id: Option<String>,
+    scope: Option<String>,
+}
+
 impl AppService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -105,14 +115,6 @@ impl AppService {
         self.keys.algorithm()
     }
 
-    /// Build and sign an access token JWT for the given user, naming the
-    /// session family it belongs to.
-    ///
-    /// `family_id` is supplied by the caller — the family `exchange` has just
-    /// created or the one `refresh` has just rotated (or is serving under
-    /// rotation disabled). It rides the JWT as the stable `sid` claim, so
-    /// every access token names exactly the one family it may revoke,
-    /// invariant across rotations.
     /// The shared [`RateLimiter`] port instance.
     ///
     /// Exposed so the server's operator-auth layer can consult the same
@@ -122,44 +124,46 @@ impl AppService {
         self.rate_limiter.as_ref()
     }
 
+    /// Build and sign an access token JWT for `user` and the session family
+    /// it belongs to — the family `exchange` has just created or the one
+    /// `refresh` has just rotated (or is serving under rotation disabled).
+    ///
+    /// The session's kind selects the binding: a `first_party` token is
+    /// minted for `[token].audience` with `sid = family_id`; an
+    /// `oauth_client` token for its bound `[oauth21.resources.<name>].uri`,
+    /// that profile's TTL, `sid = ses_…`, `client_id`, and `scope` (when
+    /// `effective_scopes` is non-empty). `effective_scopes` must lie within
+    /// `session.scopes ∩ resource.scopes` (and be empty for `first_party`),
+    /// or the call fails closed with `InvalidGrant` before signing. Every
+    /// token carries exactly one `aud` string.
     ///
     /// Returns `(jwt_string, expires_in_seconds)`.
-    ///
-    /// VENDORED SEAM (task 08): the `sid` claim is the minimal in-branch slice
-    /// of the sibling `2026-08-05-validate_revoke_token_claims` contract (PR
-    /// #19); reconcile against that PR at merge time.
     pub(crate) async fn build_access_token(
         &self,
         user: &User,
-        family_id: &str,
+        session: &Session,
+        effective_scopes: &[String],
     ) -> Result<(String, u64)> {
-        // Boundary precondition: callers mint well-formed families. The one
-        // tolerated exception is the rotation-disabled refresh of a pre-
-        // rotation legacy row, whose sentinel (empty string) would otherwise
-        // break a refresh path that must keep working unchanged; such a token
-        // fails closed at consumption time like any hash-form sid.
-        assert!(
-            family_id.is_empty() || is_valid_family_id(family_id),
-            "build_access_token: malformed family id {family_id:?}"
-        );
         assert!(
             !user.id.is_empty(),
             "build_access_token: user id must not be empty"
         );
 
         let now = Utc::now();
-        let access_ttl_secs = self.config.token.access_token_ttl.as_secs();
+        let selection = self.select_token_binding(session, effective_scopes)?;
+        let access_ttl_secs = selection.ttl.as_secs();
 
         let access_claims = AccessTokenClaims {
             sub: user.id.clone(),
             iss: self.config.server.issuer.as_ref().to_string(),
-            aud: self.config.token.audience.as_ref().to_string(),
-            sid: family_id.to_string(),
+            aud: selection.audience,
+            sid: selection.sid,
             iat: now.timestamp() as u64,
             exp: (now.timestamp() as u64) + access_ttl_secs,
+            client_id: selection.client_id,
+            scope: selection.scope,
             custom: claims::resolve_custom_claims(&self.config.token.custom_claims, user),
         };
-
         let claims_json = serde_json::to_vec(&access_claims).map_err(|e| Error::ConfigError {
             detail: format!("failed to serialize access token claims: {}", e),
         })?;
@@ -183,6 +187,72 @@ impl AppService {
         let access_token = format!("{}.{}", signing_input, sig_b64);
 
         Ok((access_token, access_ttl_secs))
+    }
+
+    /// Step 1 of *Build access token*: choose the audience, TTL, `sid`, and
+    /// OAuth claims from the session's kind. Every violation fails closed
+    /// with `InvalidGrant` before anything is signed.
+    fn select_token_binding(
+        &self,
+        session: &Session,
+        effective_scopes: &[String],
+    ) -> Result<TokenBinding> {
+        let refuse = |reason: &str| Error::InvalidGrant {
+            reason: reason.to_string(),
+        };
+        match session.session_kind {
+            SessionKind::FirstParty => {
+                // Boundary precondition: callers mint well-formed families. The
+                // one tolerated exception is the rotation-disabled refresh of a
+                // pre-rotation legacy row, whose sentinel (empty string) would
+                // otherwise break a refresh path that must keep working
+                // unchanged; such a token fails closed at consumption time like
+                // any hash-form sid.
+                assert!(
+                    session.family_id.is_empty() || is_valid_family_id(&session.family_id),
+                    "build_access_token: malformed family id {:?}",
+                    session.family_id
+                );
+                if !effective_scopes.is_empty() {
+                    return Err(refuse("first-party tokens carry no scopes"));
+                }
+                Ok(TokenBinding {
+                    audience: self.config.token.audience.as_ref().to_string(),
+                    ttl: self.config.token.access_token_ttl,
+                    sid: session.family_id.clone(),
+                    client_id: None,
+                    scope: None,
+                })
+            }
+            SessionKind::OauthClient => {
+                if !is_valid_family_id(&session.family_id) {
+                    return Err(refuse("oauth client session has a malformed family"));
+                }
+                let client_id = session
+                    .client_id
+                    .as_deref()
+                    .filter(|c| !c.is_empty())
+                    .ok_or_else(|| refuse("oauth client session has no client id"))?;
+                let (_, resource) = self
+                    .config
+                    .oauth21
+                    .find_resource_by_uri(&session.audience)
+                    .ok_or_else(|| refuse("oauth client session audience is not configured"))?;
+                let mintable = effective_scopes
+                    .iter()
+                    .all(|scope| session.scopes.contains(scope) && resource.scopes.contains(scope));
+                if !mintable {
+                    return Err(refuse("requested scopes exceed the mintable scopes"));
+                }
+                Ok(TokenBinding {
+                    audience: resource.uri.as_str().to_string(),
+                    ttl: resource.effective_access_token_ttl(&self.config.token),
+                    sid: session_id_for_family(&session.family_id),
+                    client_id: Some(client_id.to_string()),
+                    scope: (!effective_scopes.is_empty()).then(|| effective_scopes.join(" ")),
+                })
+            }
+        }
     }
 
     /// The only path by which a claim of a service-minted JWT becomes
@@ -485,15 +555,16 @@ fn check_claims(
         "server.issuer must be configured before tokens can be validated"
     );
     let skew = CLOCK_SKEW_SECS as u64;
-    // `token.audience` is a required non-empty configuration value, and it is
-    // exactly what `build_access_token` stamps, so mint and validate agree by
+    // `token.audience` and every configured resource `uri` are exactly the
+    // audiences `build_access_token` stamps, so mint and validate agree by
     // construction.
-    let expected_audience = config.token.audience.as_str();
+    let audience_known = claims.aud == config.token.audience.as_str()
+        || config.oauth21.find_resource_by_uri(&claims.aud).is_some();
 
     if claims.iss != expected_issuer {
         return Err(REASON_WRONG_ISSUER);
     }
-    if claims.aud != expected_audience {
+    if !audience_known {
         return Err(REASON_WRONG_AUDIENCE);
     }
 
@@ -817,6 +888,22 @@ mod validate_access_token_tests {
         }
         async fn revoke_all_user_sessions(&self, _: &str) -> Result<u64> {
             unreachable!("validate_access_token must never revoke all sessions")
+        }
+        async fn revoke_user_sessions_by_kind(
+            &self,
+            _: &str,
+            _: crate::domain::SessionKind,
+        ) -> Result<u64> {
+            unreachable!("validate_access_token must never revoke sessions by kind")
+        }
+        async fn update_session_scopes(
+            &self,
+            _: &crate::secret::Secret<String>,
+            _: &str,
+            _: &[String],
+            _: &[String],
+        ) -> Result<bool> {
+            unreachable!("validate_access_token must never update session scopes")
         }
         async fn list_live_sessions(
             &self,

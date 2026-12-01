@@ -14,8 +14,8 @@ use aws_sdk_dynamodb::types::{
 };
 use chrono::{DateTime, Utc};
 use oidc_exchange_core::domain::{
-    is_valid_family_id, NewUser, RefreshResolution, RetiredRefreshToken, Session, User, UserPage,
-    UserPatch, UserStatus, INITIAL_USER_VERSION, MAX_ADMIN_PAGE_SIZE,
+    is_valid_family_id, NewUser, RefreshResolution, RetiredRefreshToken, Session, SessionKind,
+    User, UserPage, UserPatch, UserStatus, INITIAL_USER_VERSION, MAX_ADMIN_PAGE_SIZE,
 };
 use tracing::instrument;
 
@@ -25,8 +25,8 @@ use oidc_exchange_core::secret::Secret;
 
 use schema::{
     guard_pk, guard_to_item, item_single_use_expiry, item_to_retired, item_to_session,
-    item_to_user, retired_to_item, session_to_item, single_use_pk, single_use_to_item,
-    user_to_item, FamilyRoster, UserRoster, GUARD_SK, RETIRED_SK,
+    item_to_user, retired_to_item, scopes_attribute, session_to_item, single_use_pk,
+    single_use_to_item, user_to_item, FamilyRoster, UserRoster, GUARD_SK, RETIRED_SK,
 };
 
 /// DynamoDB cancellation-reason code reported for a failed `attribute_not_exists(pk)`
@@ -321,6 +321,63 @@ fn same_members(a: &[String], b: &[String]) -> bool {
     a.len() == b.len() && a.iter().all(|hash| b.contains(hash))
 }
 
+/// Maximum number of roster entries (family keys and/or live hashes) one
+/// kind-filtered revocation removes per `UpdateItem`, keeping each update
+/// expression and its placeholder maps well inside DynamoDB's expression
+/// size limits however many families a user holds.
+const ROSTER_REMOVAL_CHUNK: usize = 25;
+
+/// The slice of a user's roster that one `SessionKind` selects: every family
+/// entry of that kind and, for [`SessionKind::FirstParty`] only, each
+/// pre-rotation live hash in `sessions` that no family claims (such rows
+/// predate both rosters and kinds, so they are first-party by construction).
+#[derive(Debug)]
+struct KindSelection {
+    families: HashMap<String, FamilyRoster>,
+    /// Sorted, so two selections compare independently of set order.
+    legacy: Vec<String>,
+}
+
+impl KindSelection {
+    fn of(roster: &UserRoster, session_kind: SessionKind) -> Self {
+        let families: HashMap<String, FamilyRoster> = roster
+            .families
+            .iter()
+            .filter(|(_, family)| family.session_kind == session_kind)
+            .map(|(id, family)| (id.clone(), family.clone()))
+            .collect();
+        let mut legacy: Vec<String> = if session_kind == SessionKind::FirstParty {
+            roster
+                .sessions
+                .iter()
+                .filter(|hash| roster.live_family_of(hash).is_none())
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        legacy.sort();
+        Self { families, legacy }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.families.is_empty() && self.legacy.is_empty()
+    }
+
+    /// Whether `other` names exactly the same matching families (same live
+    /// pointer, same member set) and the same unclaimed legacy hashes.
+    /// Mutations confined to families of the other kind do not register.
+    fn same_as(&self, other: &Self) -> bool {
+        self.legacy == other.legacy
+            && self.families.len() == other.families.len()
+            && self.families.iter().all(|(id, family)| {
+                other.families.get(id).is_some_and(|f| {
+                    f.live == family.live && same_members(&f.members, &family.members)
+                })
+            })
+    }
+}
+
 /// Build the retirement record a winning rotation writes for `live`. The
 /// successor inherits the family identity; the deadline is
 /// `min(now + reuse_retention, family expires_at)` so no record outlives its
@@ -353,6 +410,7 @@ fn retirement_record(
             reuse_retention_secs,
             replacement.expires_at,
         ),
+        session_kind: live.session_kind,
     }
 }
 
@@ -539,6 +597,18 @@ impl DynamoRepository {
             .map_err(Self::store_err)?;
 
         Ok(TransactWriteItem::builder().update(update).build())
+    }
+
+    /// Append the stored-scopes equality term to `prefix`. The statement must
+    /// bind `#scopes` to `scopes` and `:scopes` to `scopes_attribute(scopes)`.
+    /// An item written before `scopes` existed holds the empty grant, so an
+    /// absent attribute is admitted only when `scopes` is empty.
+    fn scopes_condition(prefix: &str, scopes: &[String]) -> String {
+        if scopes.is_empty() {
+            format!("{prefix} AND (#scopes = :scopes OR attribute_not_exists(#scopes))")
+        } else {
+            format!("{prefix} AND #scopes = :scopes")
+        }
     }
 
     /// Whether a cancelled `TransactWriteItems` call failed specifically on
@@ -1498,6 +1568,7 @@ impl SessionRepository for DynamoRepository {
             FamilyRoster::new(
                 session.refresh_token_hash.expose().clone(),
                 vec![session.refresh_token_hash.expose().clone()],
+                session.session_kind,
             )
             .to_attribute(),
         );
@@ -1631,11 +1702,22 @@ impl SessionRepository for DynamoRepository {
             )
         });
 
+        // The CAS also requires the live row's stored `scopes` to still equal
+        // the replacement's (SR2 scope preservation): a concurrent
+        // `update_session_scopes` that narrowed the family after the caller
+        // read it cancels this rotation instead of being overwritten by the
+        // pre-narrowing grant. A row written before `scopes` existed holds the
+        // empty grant, so an absent attribute matches only an empty list.
         let live_delete = Delete::builder()
             .table_name(&self.table_name)
             .key("pk", Self::session_pk(live_hash))
             .key("sk", Self::session_sk())
-            .condition_expression("attribute_exists(pk)")
+            .condition_expression(Self::scopes_condition(
+                "attribute_exists(pk)",
+                &replacement.scopes,
+            ))
+            .expression_attribute_names("#scopes", "scopes")
+            .expression_attribute_values(":scopes", scopes_attribute(&replacement.scopes))
             .build()
             .map_err(Self::store_err)?;
 
@@ -1661,11 +1743,21 @@ impl SessionRepository for DynamoRepository {
         // hash predates rosters and may be absent from the set, filtering is
         // simply a no-op.
         let roster = self.get_user_roster(&replacement.user_id).await?;
-        if !legacy_row {
-            assert!(
-                roster.sessions.contains(&live_hash.to_string()),
-                "rotate_refresh_token: roster must name the live generation it rotates"
-            );
+        if !legacy_row && !roster.sessions.contains(&live_hash.to_string()) {
+            // A concurrent rotation or revocation committed between the
+            // session read above and this roster read: every such mutation
+            // removes the item and its roster hash in one transaction, so a
+            // fresh read now finds the item gone and this caller lost the
+            // CAS with nothing written. An item that is still present while
+            // the roster omits it is corruption, never a lost race.
+            if self.get_session_item(live_hash).await?.is_none() {
+                return Ok(false);
+            }
+            return Err(Error::StoreError {
+                detail: "rotate_refresh_token: roster does not name the live generation it \
+                         rotates"
+                    .to_string(),
+            });
         }
         let mut new_sessions: Vec<String> = roster
             .sessions
@@ -1694,6 +1786,7 @@ impl SessionRepository for DynamoRepository {
                 FamilyRoster::new(
                     replacement.refresh_token_hash.expose().clone(),
                     vec![replacement.refresh_token_hash.expose().clone()],
+                    replacement.session_kind,
                 )
                 .to_attribute(),
             );
@@ -1710,7 +1803,16 @@ impl SessionRepository for DynamoRepository {
                 ":newhash".to_string(),
                 AttributeValue::S(replacement.refresh_token_hash.expose().clone()),
             );
-            "SET #s = :sess, families.#f.live = :newhash ADD families.#f.members :joined"
+            // The family's kind is preserved when the entry already carries
+            // it, and materialized from the live row for a family whose
+            // entry predates the attribute (always first-party).
+            values.insert(
+                ":kind".to_string(),
+                AttributeValue::S(live.session_kind.as_str().to_string()),
+            );
+            "SET #s = :sess, families.#f.live = :newhash, \
+             families.#f.session_kind = if_not_exists(families.#f.session_kind, :kind) \
+             ADD families.#f.members :joined"
                 .to_string()
         };
 
@@ -2153,13 +2255,18 @@ impl SessionRepository for DynamoRepository {
                 continue;
             }
 
+            // `families` is reset to an empty map rather than removed: the
+            // nested `SET families.#f = …` that `store_refresh_token` and a
+            // legacy rotation issue needs the parent map to exist, so removing
+            // it would leave the user unable to sign in again.
             self.client
                 .update_item()
                 .table_name(&self.table_name)
                 .key("pk", AttributeValue::S(format!("USER#{user_id}")))
                 .key("sk", Self::user_sk())
-                .update_expression("REMOVE #s, families")
+                .update_expression("REMOVE #s SET families = :empty")
                 .expression_attribute_names("#s", "sessions")
+                .expression_attribute_values(":empty", AttributeValue::M(HashMap::new()))
                 .condition_expression("attribute_exists(pk)")
                 .send()
                 .await
@@ -2174,6 +2281,228 @@ impl SessionRepository for DynamoRepository {
                  ({REVOCATION_MAX_ATTEMPTS} attempts) racing concurrent session mutations"
             ),
         })
+    }
+
+    /// Revoke every family of one kind the user holds (SR5 scoped to that
+    /// kind), leaving families of the other kind and their retirement records
+    /// untouched. The same converging read-delete-confirm-clear protocol as
+    /// `revoke_all_user_sessions`, driven by the strongly consistent roster:
+    /// each attempt selects the matching families (by their roster
+    /// `session_kind`) plus — for `FirstParty` only — any pre-rotation live
+    /// hash no family claims, deletes exactly the `SESSION#`/`RETIRED#` items
+    /// they name, and re-reads the roster. Only when the matching selection
+    /// is unchanged are its family keys and live hashes removed from the
+    /// roster; a mutation touching a matching family retries (bounded by
+    /// [`REVOCATION_MAX_ATTEMPTS`]), while mutations confined to the other
+    /// kind are ignored.
+    ///
+    /// The count is deduplicated across attempts by family id (and legacy
+    /// hash), so a retry that re-names an already-deleted family cannot
+    /// double-report it. Live-less families are removed but never counted.
+    #[instrument(skip(self), fields(user_id, session_kind = %session_kind))]
+    async fn revoke_user_sessions_by_kind(
+        &self,
+        user_id: &str,
+        session_kind: SessionKind,
+    ) -> Result<u64> {
+        assert!(
+            !user_id.is_empty(),
+            "revoke_user_sessions_by_kind: user_id must not be empty"
+        );
+
+        // Live sessions whose deletion has been counted across attempts:
+        // `FAM#<family_id>` for a family with a live generation and
+        // `SESSION#<hash>` for an unclaimed pre-rotation row.
+        let mut counted: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for _attempt in 1..=REVOCATION_MAX_ATTEMPTS {
+            let roster = self.get_user_roster(user_id).await?;
+            let selection = KindSelection::of(&roster, session_kind);
+            if selection.is_empty() {
+                // Nothing (left) of this kind; also the steady state after a
+                // completed call, so a repeat is a cheap no-op.
+                return Ok(counted.len() as u64);
+            }
+
+            let mut delete_keys: Vec<(AttributeValue, AttributeValue)> = Vec::new();
+            for (family_id, family) in &selection.families {
+                assert!(
+                    family.live.is_empty() || roster.sessions.contains(&family.live),
+                    "roster corruption: family {family_id}'s live pointer must name a live session"
+                );
+                if !family.live.is_empty() {
+                    delete_keys.push((Self::session_pk(&family.live), Self::session_sk()));
+                    counted.insert(format!("FAM#{family_id}"));
+                }
+                for hash in &family.members {
+                    if *hash != family.live {
+                        delete_keys.push((
+                            Self::retired_pk(hash),
+                            AttributeValue::S(RETIRED_SK.to_string()),
+                        ));
+                    }
+                }
+            }
+            for hash in &selection.legacy {
+                delete_keys.push((Self::session_pk(hash), Self::session_sk()));
+                counted.insert(format!("SESSION#{hash}"));
+            }
+
+            for chunk in delete_keys.chunks(BATCH_WRITE_MAX_ITEMS) {
+                let requests = chunk
+                    .iter()
+                    .map(|(pk, sk)| {
+                        WriteRequest::builder()
+                            .delete_request(
+                                DeleteRequest::builder()
+                                    .key("pk", pk.clone())
+                                    .key("sk", sk.clone())
+                                    .build()
+                                    .expect("valid delete request"),
+                            )
+                            .build()
+                    })
+                    .collect();
+                self.batch_write_with_retry(requests).await?;
+            }
+
+            // Confirm the matching selection did not change mid-flight before
+            // clearing its roster state; unrelated other-kind mutations are
+            // invisible to this comparison by construction.
+            let fresh = self.get_user_roster(user_id).await?;
+            if !KindSelection::of(&fresh, session_kind).same_as(&selection) {
+                continue;
+            }
+
+            // Remove only the confirmed matching roster state: each matching
+            // family's key and every non-empty live hash (a `DELETE` operand
+            // must be a non-empty string set). Chunked so the expression stays
+            // bounded however many families match.
+            let mut removals: Vec<(Option<&str>, Option<&str>)> = selection
+                .families
+                .iter()
+                .map(|(id, family)| {
+                    (
+                        Some(id.as_str()),
+                        (!family.live.is_empty()).then_some(family.live.as_str()),
+                    )
+                })
+                .collect();
+            removals.extend(
+                selection
+                    .legacy
+                    .iter()
+                    .map(|hash| (None, Some(hash.as_str()))),
+            );
+
+            for chunk in removals.chunks(ROSTER_REMOVAL_CHUNK) {
+                let mut update = self
+                    .client
+                    .update_item()
+                    .table_name(&self.table_name)
+                    .key("pk", AttributeValue::S(format!("USER#{user_id}")))
+                    .key("sk", Self::user_sk())
+                    .condition_expression("attribute_exists(pk)");
+                let mut family_paths: Vec<String> = Vec::new();
+                let mut live_hashes: Vec<String> = Vec::new();
+                for (index, (family_id, live)) in chunk.iter().enumerate() {
+                    if let Some(family_id) = family_id {
+                        let placeholder = format!("#f{index}");
+                        family_paths.push(format!("families.{placeholder}"));
+                        update = update.expression_attribute_names(placeholder, *family_id);
+                    }
+                    if let Some(live) = live {
+                        live_hashes.push(live.to_string());
+                    }
+                }
+
+                let mut clauses: Vec<String> = Vec::new();
+                if !live_hashes.is_empty() {
+                    clauses.push("DELETE #s :live".to_string());
+                    update = update
+                        .expression_attribute_names("#s", "sessions")
+                        .expression_attribute_values(":live", AttributeValue::Ss(live_hashes));
+                }
+                if !family_paths.is_empty() {
+                    clauses.push(format!("REMOVE {}", family_paths.join(", ")));
+                }
+                assert!(
+                    !clauses.is_empty(),
+                    "every roster removal names a family key or a live hash"
+                );
+
+                update
+                    .update_expression(clauses.join(" "))
+                    .send()
+                    .await
+                    .map_err(Self::store_err)?;
+            }
+
+            return Ok(counted.len() as u64);
+        }
+
+        Err(Error::StoreError {
+            detail: format!(
+                "revoke_user_sessions_by_kind ({session_kind}) for {user_id} exhausted its retry \
+                 budget ({REVOCATION_MAX_ATTEMPTS} attempts) racing concurrent session mutations"
+            ),
+        })
+    }
+
+    /// Compare-and-swap the live generation's granted scopes: one `UpdateItem`
+    /// on `SESSION#<hash>` / `SESSION` conditioned on the item existing,
+    /// belonging to `family_id`, and still holding exactly `expected_scopes`
+    /// (an absent `scopes` attribute matching only an empty expectation). A
+    /// failed condition — the hash rotated away or was revoked, the family
+    /// differs, or a concurrent narrowing already landed — writes nothing and
+    /// returns `false`. The roster is untouched: neither the live hash nor
+    /// family membership changes.
+    #[instrument(skip(self, token_hash, expected_scopes, new_scopes), fields(family_id))]
+    async fn update_session_scopes(
+        &self,
+        token_hash: &Secret<String>,
+        family_id: &str,
+        expected_scopes: &[String],
+        new_scopes: &[String],
+    ) -> Result<bool> {
+        let token_hash = token_hash.expose().as_str();
+        assert!(
+            !token_hash.is_empty(),
+            "update_session_scopes: token_hash must not be empty"
+        );
+
+        let outcome = self
+            .client
+            .update_item()
+            .table_name(&self.table_name)
+            .key("pk", Self::session_pk(token_hash))
+            .key("sk", Self::session_sk())
+            .update_expression("SET #scopes = :new")
+            .condition_expression(Self::scopes_condition(
+                "attribute_exists(pk) AND family_id = :family_id",
+                expected_scopes,
+            ))
+            .expression_attribute_names("#scopes", "scopes")
+            .expression_attribute_values(":new", scopes_attribute(new_scopes))
+            .expression_attribute_values(":scopes", scopes_attribute(expected_scopes))
+            .expression_attribute_values(":family_id", AttributeValue::S(family_id.to_string()))
+            .send()
+            .await;
+
+        match outcome {
+            Ok(_) => Ok(true),
+            Err(err) => {
+                let lost_race = matches!(
+                    err.as_service_error(),
+                    Some(aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(_))
+                );
+                if lost_race {
+                    Ok(false)
+                } else {
+                    Err(Self::store_err(err))
+                }
+            }
+        }
     }
 
     #[instrument(skip(self, key))]
@@ -2217,18 +2546,38 @@ impl SessionRepository for DynamoRepository {
 
         // Delete-and-inspect in one atomic call: ALL_OLD returns the deleted item, so
         // liveness of what this call removed is decided from its stored `expires_at`.
-        // An absent key returns no attributes; an expired one (TTL not yet fired)
-        // returns attributes whose expiry has passed — both report false.
-        let result = self
+        // An absent key reports false; an expired one (TTL not yet fired) returns
+        // attributes whose expiry has passed, which also reports false.
+        //
+        // The delete is conditioned on the item existing so that exactly one of N
+        // racing consumers can remove it: the losers fail the condition instead of
+        // relying on every store to hand ALL_OLD only to the first unconditional
+        // delete (local emulators do not all guarantee that).
+        let outcome = self
             .client
             .delete_item()
             .table_name(&self.table_name)
             .key("pk", AttributeValue::S(single_use_pk(key)))
             .key("sk", AttributeValue::S(schema::SINGLE_USE_SK.to_string()))
+            .condition_expression("attribute_exists(pk)")
             .return_values(aws_sdk_dynamodb::types::ReturnValue::AllOld)
             .send()
-            .await
-            .map_err(Self::store_err)?;
+            .await;
+
+        let result = match outcome {
+            Ok(result) => result,
+            Err(err) => {
+                let absent = matches!(
+                    err.as_service_error(),
+                    Some(aws_sdk_dynamodb::operation::delete_item::DeleteItemError::ConditionalCheckFailedException(_))
+                );
+                return if absent {
+                    Ok(false)
+                } else {
+                    Err(Self::store_err(err))
+                };
+            }
+        };
 
         match result.attributes {
             Some(item) => {
@@ -2244,7 +2593,7 @@ impl SessionRepository for DynamoRepository {
 }
 
 // ---------------------------------------------------------------------------
-// Unit tests for the BatchWriteItem retry helper (no DynamoDB Local required)
+// Unit tests for the BatchWriteItem retry helper (no DynamoDB emulator required)
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -2433,7 +2782,7 @@ mod retry_tests {
 }
 
 // ---------------------------------------------------------------------------
-// Integration tests (require DynamoDB Local)
+// Integration tests (require a DynamoDB emulator: floci, see `aws_test_endpoint`)
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -2455,9 +2804,16 @@ mod tests {
     /// admin listing paths.
     const GSI1_NAME: &str = "GSI1";
 
+    /// Endpoint of the AWS emulator the `#[ignore]`d tests run against:
+    /// `AWS_TEST_ENDPOINT`, defaulting to a local floci
+    /// (`docker run -p 4566:4566 floci/floci`).
+    fn aws_test_endpoint() -> String {
+        std::env::var("AWS_TEST_ENDPOINT").unwrap_or_else(|_| "http://localhost:4566".to_string())
+    }
+
     async fn create_test_client() -> aws_sdk_dynamodb::Client {
         let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .endpoint_url("http://localhost:8000")
+            .endpoint_url(aws_test_endpoint())
             .region(aws_config::Region::new("us-east-1"))
             .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
                 "fakeAccessKey",
@@ -2566,7 +2922,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn dynamo_repository_crud() {
         let table_name = "oidc-exchange-test";
         let client = create_test_client().await;
@@ -2670,6 +3026,11 @@ mod tests {
             ip_address: Some("10.0.0.1".to_string()),
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
 
         // Store session
@@ -2711,6 +3072,11 @@ mod tests {
             ip_address: None,
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
         repo.store_refresh_token(&session2)
             .await
@@ -2759,7 +3125,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn create_user_writes_profile_and_guard_items() {
         let table_name = "oidc-exchange-test-guard-write";
         let client = create_test_client().await;
@@ -2821,7 +3187,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn concurrent_create_user_same_identity_yields_one_user_and_one_conflict() {
         let table_name = "oidc-exchange-test-guard-conflict";
         let client = create_test_client().await;
@@ -2924,7 +3290,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn create_user_non_conditional_failure_maps_to_store_error() {
         // Point the repository at a table that was never created, so `TransactWriteItems`
         // fails with `ResourceNotFoundException` — a transaction failure that is not a
@@ -2957,7 +3323,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn backfill_writes_guards_for_legacy_users_and_is_idempotent() {
         let table_name = "oidc-exchange-test-guard-backfill";
         let client = create_test_client().await;
@@ -3068,7 +3434,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn get_user_by_external_id_resolves_through_guard_then_profile() {
         let table_name = "oidc-exchange-test-guard-lookup";
         let client = create_test_client().await;
@@ -3110,7 +3476,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn get_user_by_external_id_with_no_guard_item_returns_none() {
         let table_name = "oidc-exchange-test-guard-lookup-miss";
         let client = create_test_client().await;
@@ -3149,7 +3515,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn racing_suspend_and_claims_patch_ends_suspended() {
         let table_name = "oidc-exchange-test-version-race";
         let client = create_test_client().await;
@@ -3240,7 +3606,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn delete_user_removes_guard_and_frees_identity_for_recreation() {
         let table_name = "oidc-exchange-test-delete-frees-identity";
         let client = create_test_client().await;
@@ -3338,7 +3704,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn retried_delete_of_already_deleted_user_does_not_evict_a_recreated_users_guard() {
         // Regression test: create A -> delete A -> recreate B for the same identity ->
         // delete_user(A.id) again (simulating a retried DELETE /internal/users/:id or a
@@ -3565,13 +3931,13 @@ mod tests {
         }
     }
 
-    /// A client wired to DynamoDB Local through a [`ProbeHandle`], returned
+    /// A client wired to the DynamoDB emulator through a [`ProbeHandle`], returned
     /// alongside the handle so tests can reset and read captured traffic.
     async fn create_probed_client() -> (aws_sdk_dynamodb::Client, ProbeHandle) {
         let probe = ProbeHandle(Arc::new(CapacityProbe::default()));
         let config = aws_sdk_dynamodb::config::Builder::new()
             .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
-            .endpoint_url("http://localhost:8000")
+            .endpoint_url(aws_test_endpoint())
             .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
             .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
                 "fakeAccessKey",
@@ -3630,7 +3996,7 @@ mod tests {
     }
 
     /// Users seeded by the bounded-list test. Sized so the whole listing's
-    /// capacity measurably exceeds one page under DynamoDB Local's
+    /// capacity measurably exceeds one page under the emulator's
     /// size-based accounting (0.5 RCUs per started 4KB of returned items).
     const LIST_TEST_USERS: usize = 120;
     /// Page size requested by the bounded-list test.
@@ -3663,9 +4029,9 @@ mod tests {
     /// The list page must be ONE bounded scan whose reported capacity matches
     /// a replicated page-shaped scan and sits strictly below walking every
     /// profile, and following cursors to exhaustion must be duplicate-free and
-    /// skip-free regardless of DynamoDB Local's key order.
+    /// skip-free regardless of the emulator's key order.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn list_users_executes_one_bounded_scan_per_page_measured_by_consumed_capacity() {
         let table_name = "oidc-exchange-test-capacity-list";
         let (client, probe) = create_probed_client().await;
@@ -3756,7 +4122,7 @@ mod tests {
     /// consumed capacity, not wall clock — and the transactionally-maintained
     /// counters must track create/status/delete transitions exactly.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn stats_counter_costs_one_item_read_and_tracks_status_transitions() {
         let table_name = "oidc-exchange-test-capacity-stats";
         let (client, probe) = create_probed_client().await;
@@ -3879,7 +4245,7 @@ mod tests {
     /// cache, calls inside the window are served without touching DynamoDB,
     /// and expiry forces exactly one refresh that sees newer sessions.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn active_session_cache_serves_within_ttl_and_refreshes_after_expiry() {
         let table_name = "oidc-exchange-test-capacity-session-cache";
         let (client, probe) = create_probed_client().await;
@@ -3910,6 +4276,11 @@ mod tests {
             ip_address: None,
             location: None,
             created_at: Utc::now(),
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
         repo.store_refresh_token(&session_for("cache_hash_a".to_string()))
             .await
@@ -4013,7 +4384,8 @@ mod tests {
     }
 
     /// Write a pre-rotation session item exactly as a pre-rotation deployment
-    /// would have: no `family_id`, no `generation`, no `rotated_at`.
+    /// would have: no `family_id`, no `generation`, no `rotated_at`, and none
+    /// of the later multi-audience attributes.
     async fn seed_legacy_session(
         client: &aws_sdk_dynamodb::Client,
         table: &str,
@@ -4035,6 +4407,7 @@ mod tests {
         assert!(item.remove("family_id").is_some());
         assert!(item.remove("generation").is_some());
         assert!(item.remove("rotated_at").is_none(), "gen 0 has none");
+        strip_multi_audience_attributes(&mut item);
         client
             .put_item()
             .table_name(table)
@@ -4043,6 +4416,19 @@ mod tests {
             .send()
             .await
             .expect("seed legacy session item");
+    }
+
+    /// Remove the attributes a pre-multi-audience deployment never wrote.
+    fn strip_multi_audience_attributes(item: &mut HashMap<String, AttributeValue>) {
+        for field in [
+            "session_kind",
+            "audience",
+            "client_id",
+            "client_name",
+            "scopes",
+        ] {
+            item.remove(field);
+        }
     }
 
     async fn retired_item_count(client: &aws_sdk_dynamodb::Client, table: &str) -> u64 {
@@ -4063,7 +4449,7 @@ mod tests {
     /// namespaces every fixture the suite creates; each test gets its own
     /// table so concurrent ignored runs cannot collide.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn dynamo_session_store_meets_sr1_through_sr5() {
         let table_name = "oidc-exchange-test-session-conformance";
         let client = create_test_client().await;
@@ -4079,13 +4465,32 @@ mod tests {
             ],
         )
         .await;
+        // The multi-audience assertions derive their owners from the tag.
+        let tag = "dynamo-session-conformance";
+        let multi_audience_users: Vec<String> = [
+            ("binding", "owner"),
+            ("bykind", "owner"),
+            ("bykind", "other"),
+            ("scopes", "owner"),
+            ("scoperace", "owner"),
+        ]
+        .iter()
+        .map(|(suffix, label)| session_contract::fixture_user_id(&format!("{tag}:{suffix}"), label))
+        .collect();
+        let multi_audience_refs: Vec<&str> =
+            multi_audience_users.iter().map(String::as_str).collect();
+        seed_fixture_users(&client, table_name, &multi_audience_refs).await;
 
+        // The suite reads `count_active_sessions` before and after a
+        // revocation within one second; a minimal stats-cache TTL keeps that
+        // read a fresh walk instead of the cached pre-revocation count.
         let repo = DynamoRepository::new(
             client.clone(),
             table_name.to_string(),
             TEST_REUSE_RETENTION_SECS,
-        );
-        session_contract::assert_full_conformance(&repo, "dynamo-session-conformance").await;
+        )
+        .with_stats_cache_ttl(MIN_STATS_CACHE_TTL);
+        session_contract::assert_full_conformance(&repo, tag).await;
 
         // Clean up
         let _ = client.delete_table().table_name(table_name).send().await;
@@ -4097,7 +4502,7 @@ mod tests {
     /// replacement carries the caller's newly-minted family; nothing here
     /// synthesizes one.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn legacy_row_first_redemption_swaps_without_retirement_record() {
         let table_name = "oidc-exchange-test-dynamo-legacy-first-redemption";
         let client = create_test_client().await;
@@ -4178,7 +4583,7 @@ mod tests {
 
     /// Negative space: a losing CAS against a legacy row writes nothing at all.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn legacy_row_failed_cas_leaves_store_untouched() {
         let table_name = "oidc-exchange-test-dynamo-legacy-failed-cas";
         let client = create_test_client().await;
@@ -4206,6 +4611,11 @@ mod tests {
             location: None,
             created_at: base,
             generation: 0,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
 
         let won = repo
@@ -4243,7 +4653,7 @@ mod tests {
     /// retirement record exists, and — per the DoD — only the *live*
     /// generation's cancellation maps to `false`; this one is a store error.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn failed_replacement_insert_rolls_back_delete_and_retirement() {
         let table_name = "oidc-exchange-test-dynamo-rollback";
         let client = create_test_client().await;
@@ -4317,7 +4727,7 @@ mod tests {
     /// their retained retirement records from the authoritative roster,
     /// leaving other users untouched.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn revoke_all_user_sessions_sweeps_retired_records_of_that_user_only() {
         let table_name = "oidc-exchange-test-dynamo-revoke-all";
         let client = create_test_client().await;
@@ -4398,11 +4808,11 @@ mod tests {
     /// implementation (`g3-dynamo-revoke-all-gsi-incompleteness`): owner
     /// discovery scans the base table under strong consistency and member
     /// enumeration reads the user-item roster, so index freshness is
-    /// irrelevant to completeness. (DynamoDB Local cannot *manufacture* real
+    /// irrelevant to completeness. (An emulator cannot *manufacture* real
     /// replication lag; what it proves is that nothing in the implementation
     /// depends on waiting one out.)
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn revoke_immediately_after_writes_is_complete_despite_gsi_lag_window() {
         let table_name = "oidc-exchange-test-dynamo-gsi-staleness";
         let client = create_test_client().await;
@@ -4484,7 +4894,7 @@ mod tests {
     /// roster arm's condition cancels the transaction) rather than writing an
     /// unfindable credential.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn session_mutations_leave_storage_and_roster_mutually_consistent() {
         let table_name = "oidc-exchange-test-dynamo-roster-consistency";
         let client = create_test_client().await;
@@ -4595,51 +5005,368 @@ mod tests {
         let _ = client.delete_table().table_name(table_name).send().await;
     }
 
+    /// Add `hash` to the user item's `sessions` set without any `families`
+    /// entry — the roster shape a pre-rotation row backfilled into the
+    /// roster has (DynamoDB's `store_refresh_token` refuses to store a row
+    /// without a family id, so the shape is written directly).
+    async fn add_unclaimed_roster_hash(
+        client: &aws_sdk_dynamodb::Client,
+        table: &str,
+        user_id: &str,
+        hash: &str,
+    ) {
+        client
+            .update_item()
+            .table_name(table)
+            .key("pk", AttributeValue::S(format!("USER#{user_id}")))
+            .key("sk", DynamoRepository::user_sk())
+            .update_expression("ADD sessions :h")
+            .expression_attribute_values(":h", AttributeValue::Ss(vec![hash.to_string()]))
+            .condition_expression("attribute_exists(pk)")
+            .send()
+            .await
+            .expect("add unclaimed roster hash");
+    }
+
+    /// A pre-rotation row (no `family_id`, no roster family, no
+    /// multi-audience attributes) is first-party by construction: an
+    /// `OauthClient` kind revocation leaves it live, and a `FirstParty` one
+    /// removes and counts it alongside the user's first-party families.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn kind_revocation_treats_pre_rotation_rows_as_first_party() {
+        let table_name = "oidc-exchange-test-dynamo-kind-legacy";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let repo = DynamoRepository::new(
+            client.clone(),
+            table_name.to_string(),
+            TEST_REUSE_RETENTION_SECS,
+        );
+        let user = "usr_kind_legacy";
+
+        let legacy_hash = session_contract::fixture_hash("dynamo-kind:legacy");
+        seed_legacy_session(&client, table_name, &legacy_hash, user).await;
+        add_unclaimed_roster_hash(&client, table_name, user, &legacy_hash).await;
+
+        let fp = session_contract::family_chain("dynamo-kind", 0, user);
+        let oc = session_contract::family_chain("dynamo-kind", 1, user);
+        repo.store_refresh_token(&fp.gen0).await.expect("store fp");
+        repo.store_refresh_token(&session_contract::as_oauth_client(
+            oc.gen0.clone(),
+            &["mcp:read"],
+        ))
+        .await
+        .expect("store oauth");
+
+        match repo
+            .resolve_refresh_token(&legacy_hash)
+            .await
+            .expect("resolve legacy")
+        {
+            RefreshResolution::Live(session) => {
+                assert_eq!(session.family_id, "");
+                assert_eq!(session.session_kind, SessionKind::FirstParty);
+                assert_eq!(session.audience, "");
+                assert!(session.scopes.is_empty());
+            }
+            other => panic!("legacy row must resolve Live, got {other:?}"),
+        }
+
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::OauthClient)
+                .await
+                .expect("revoke oauth"),
+            1,
+            "only the oauth family matches OauthClient"
+        );
+        assert!(
+            matches!(
+                repo.resolve_refresh_token(&legacy_hash)
+                    .await
+                    .expect("resolve legacy"),
+                RefreshResolution::Live(_)
+            ),
+            "a pre-rotation row must survive an OauthClient revocation"
+        );
+        let roster = repo.get_user_roster(user).await.expect("roster");
+        assert!(roster.sessions.contains(&legacy_hash));
+        assert!(roster.families.contains_key(&fp.family_id));
+        assert!(!roster.families.contains_key(&oc.family_id));
+
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::FirstParty)
+                .await
+                .expect("revoke first-party"),
+            2,
+            "the legacy row and the first-party family both count"
+        );
+        assert_eq!(
+            repo.resolve_refresh_token(&legacy_hash)
+                .await
+                .expect("resolve legacy after revoke"),
+            RefreshResolution::Unknown
+        );
+        assert_eq!(
+            repo.resolve_refresh_token(fp.gen0.refresh_token_hash.expose())
+                .await
+                .expect("resolve fp after revoke"),
+            RefreshResolution::Unknown
+        );
+        let roster = repo.get_user_roster(user).await.expect("roster");
+        assert!(roster.sessions.is_empty(), "every live hash is cleared");
+        assert!(roster.families.is_empty(), "every family key is cleared");
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::FirstParty)
+                .await
+                .expect("repeat"),
+            0
+        );
+
+        // Clean up
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    /// A family stored before multi-audience sessions existed — session item
+    /// and roster entry both without the new attributes — reads back with
+    /// the defaults, matches only `FirstParty`, rotates (the absent `scopes`
+    /// attribute matching an empty replacement grant), and has its roster
+    /// `session_kind` materialized by that rotation; the retirement record
+    /// carries the live row's kind.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn pre_migration_family_defaults_rotates_and_materializes_roster_kind() {
+        let table_name = "oidc-exchange-test-dynamo-kind-premigration";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let user = "usr_premigration";
+        seed_fixture_users(&client, table_name, &[user]).await;
+        let repo = DynamoRepository::new(
+            client.clone(),
+            table_name.to_string(),
+            TEST_REUSE_RETENTION_SECS,
+        );
+
+        let chain = session_contract::family_chain("dynamo-premigration", 0, user);
+        repo.store_refresh_token(&chain.gen0).await.expect("store");
+
+        // Rewrite both the session item and its roster entry into the
+        // pre-migration shape.
+        let mut item = session_to_item(&chain.gen0);
+        strip_multi_audience_attributes(&mut item);
+        client
+            .put_item()
+            .table_name(table_name)
+            .set_item(Some(item))
+            .send()
+            .await
+            .expect("rewrite legacy session item");
+        client
+            .update_item()
+            .table_name(table_name)
+            .key("pk", AttributeValue::S(format!("USER#{user}")))
+            .key("sk", DynamoRepository::user_sk())
+            .update_expression("REMOVE families.#f.session_kind")
+            .expression_attribute_names("#f", chain.family_id.as_str())
+            .send()
+            .await
+            .expect("strip roster kind");
+
+        let roster_kind_attribute = |client: aws_sdk_dynamodb::Client| {
+            let family_id = chain.family_id.clone();
+            async move {
+                let item = client
+                    .get_item()
+                    .table_name(table_name)
+                    .key("pk", AttributeValue::S(format!("USER#{user}")))
+                    .key("sk", DynamoRepository::user_sk())
+                    .consistent_read(true)
+                    .send()
+                    .await
+                    .expect("read user item")
+                    .item
+                    .expect("user item exists");
+                item.get("families")
+                    .and_then(|f| f.as_m().ok())
+                    .and_then(|f| f.get(&family_id))
+                    .and_then(|entry| entry.as_m().ok())
+                    .and_then(|entry| entry.get("session_kind"))
+                    .cloned()
+            }
+        };
+        assert_eq!(roster_kind_attribute(client.clone()).await, None);
+        assert_eq!(
+            repo.get_user_roster(user).await.expect("roster").families[&chain.family_id]
+                .session_kind,
+            SessionKind::FirstParty,
+            "an entry without session_kind reads as first-party"
+        );
+
+        let live = repo
+            .get_session_by_refresh_token(&chain.gen0.refresh_token_hash)
+            .await
+            .expect("read")
+            .expect("present");
+        assert_eq!(live.session_kind, SessionKind::FirstParty);
+        assert!(live.scopes.is_empty());
+
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::OauthClient)
+                .await
+                .expect("revoke oauth"),
+            0,
+            "a pre-migration family never matches OauthClient"
+        );
+
+        assert!(
+            repo.rotate_refresh_token(chain.gen0.refresh_token_hash.expose(), &chain.gen1)
+                .await
+                .expect("rotate"),
+            "an absent scopes attribute matches the empty replacement grant"
+        );
+        assert_eq!(
+            roster_kind_attribute(client.clone()).await,
+            Some(AttributeValue::S("first_party".to_string())),
+            "rotation materializes the roster kind"
+        );
+        let retired = repo
+            .get_retired_record(chain.gen0.refresh_token_hash.expose())
+            .await
+            .expect("read retired")
+            .expect("retirement record written");
+        assert_eq!(retired.session_kind, SessionKind::FirstParty);
+
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::FirstParty)
+                .await
+                .expect("revoke first-party"),
+            1
+        );
+        assert_eq!(retired_item_count(&client, table_name).await, 0);
+
+        // Clean up
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    /// The scope-narrowing CAS and the rotation condition treat a row
+    /// without a `scopes` attribute as the empty grant, and only as that: a
+    /// non-empty expectation fails against it, an empty one succeeds.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn absent_scopes_attribute_matches_only_the_empty_grant() {
+        let table_name = "oidc-exchange-test-dynamo-absent-scopes";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let user = "usr_absent_scopes";
+        seed_fixture_users(&client, table_name, &[user]).await;
+        let repo = DynamoRepository::new(
+            client.clone(),
+            table_name.to_string(),
+            TEST_REUSE_RETENTION_SECS,
+        );
+
+        let chain = session_contract::family_chain("dynamo-absent-scopes", 0, user);
+        repo.store_refresh_token(&chain.gen0).await.expect("store");
+        let mut item = session_to_item(&chain.gen0);
+        assert!(item.remove("scopes").is_some());
+        client
+            .put_item()
+            .table_name(table_name)
+            .set_item(Some(item))
+            .send()
+            .await
+            .expect("rewrite without scopes");
+
+        let hash = &chain.gen0.refresh_token_hash;
+        let one = vec!["mcp:read".to_string()];
+        assert!(
+            !repo
+                .update_session_scopes(hash, &chain.family_id, &one, &[])
+                .await
+                .expect("non-empty expectation"),
+            "an absent attribute is not a non-empty grant"
+        );
+        let stale_replacement = Session {
+            scopes: one.clone(),
+            ..chain.gen1.clone()
+        };
+        assert!(
+            !repo
+                .rotate_refresh_token(hash.expose(), &stale_replacement)
+                .await
+                .expect("rotate with non-empty grant"),
+            "an absent attribute does not match a non-empty replacement grant"
+        );
+        assert!(
+            repo.update_session_scopes(hash, &chain.family_id, &[], &[])
+                .await
+                .expect("empty expectation"),
+            "an absent attribute matches the empty expectation"
+        );
+        assert!(repo
+            .get_session_by_refresh_token(hash)
+            .await
+            .expect("read")
+            .expect("still live")
+            .scopes
+            .is_empty());
+
+        // Clean up
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
     // -- Single-use conformance (shared suite in test-utils) --------------------
     // DynamoDB expires single-use records natively via the numeric `ttl` attribute, so
     // the cleanup-sweep scenario does not apply and is deliberately not invoked here.
 
     use oidc_exchange_test_utils::single_use_conformance as conformance;
 
-    async fn create_single_use_test_repo() -> DynamoRepository {
-        let table_name = "oidc-exchange-single-use-test";
+    /// Each test gets its own table: `create_test_table` drops and recreates the
+    /// table it is given, so tests sharing one name would wipe each other's
+    /// records when they run in parallel.
+    async fn create_single_use_test_repo(test_name: &str) -> DynamoRepository {
+        let table_name = format!("oidc-exchange-single-use-test-{test_name}");
         let client = create_test_client().await;
-        create_test_table(&client, table_name).await;
-        DynamoRepository::new(client, table_name.to_string(), 3600)
+        create_test_table(&client, &table_name).await;
+        DynamoRepository::new(client, table_name, 3600)
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn single_use_first_claim_wins_duplicate_loses() {
-        let repo = create_single_use_test_repo().await;
+        let repo = create_single_use_test_repo("first-claim-wins-duplicate-loses").await;
         conformance::first_claim_wins_duplicate_loses(&repo).await;
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn single_use_consume_live_record_exactly_once() {
-        let repo = create_single_use_test_repo().await;
+        let repo = create_single_use_test_repo("consume-live-record-exactly-once").await;
         conformance::consume_live_record_exactly_once(&repo).await;
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn single_use_expired_record_is_absent_to_put_and_take() {
-        let repo = create_single_use_test_repo().await;
+        let repo = create_single_use_test_repo("expired-record-is-absent-to-put-and-take").await;
         conformance::expired_record_is_absent_to_put_and_take(&repo).await;
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn single_use_concurrent_put_has_exactly_one_winner() {
-        let repo = std::sync::Arc::new(create_single_use_test_repo().await);
+        let repo = std::sync::Arc::new(
+            create_single_use_test_repo("concurrent-put-has-exactly-one-winner").await,
+        );
         conformance::concurrent_put_has_exactly_one_winner(repo).await;
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn single_use_concurrent_take_has_exactly_one_winner() {
-        let repo = std::sync::Arc::new(create_single_use_test_repo().await);
+        let repo = std::sync::Arc::new(
+            create_single_use_test_repo("concurrent-take-has-exactly-one-winner").await,
+        );
         conformance::concurrent_take_has_exactly_one_winner(repo).await;
     }
 }

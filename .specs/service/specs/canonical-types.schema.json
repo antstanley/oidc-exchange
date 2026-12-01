@@ -146,10 +146,26 @@
         }
       }
     },
+    "SessionKind": {
+      "type": "string",
+      "enum": ["first_party", "oauth_client"],
+      "description": "Whether a session family was created by the first-party exchange path or an OAuth 2.1 client flow."
+    },
     "Session": {
       "type": "object",
       "description": "One generation of a refresh-token family.",
-      "required": ["user_id", "refresh_token_hash", "family_id", "generation", "provider", "expires_at", "created_at"],
+      "required": [
+        "user_id",
+        "refresh_token_hash",
+        "family_id",
+        "generation",
+        "provider",
+        "expires_at",
+        "session_kind",
+        "audience",
+        "scopes",
+        "created_at"
+      ],
       "properties": {
         "user_id": { "$ref": "../../canonical-types.schema.json#/$defs/Id" },
         "refresh_token_hash": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString", "description": "SHA-256 hex of the opaque refresh token." },
@@ -164,6 +180,37 @@
         "location": {
           "oneOf": [{ "$ref": "#/$defs/SessionLocation" }, { "type": "null" }],
           "description": "Caller-supplied location; null for rows written before the field existed. Copied unchanged into every replacement generation."
+        },
+        "session_kind": {
+          "$ref": "#/$defs/SessionKind",
+          "default": "first_party",
+          "description": "Immutable family kind; older rows without this field read as first_party."
+        },
+        "audience": {
+          "type": "string",
+          "default": "",
+          "description": "Stored audience. oauth_client: the bound resource URI, fixed at creation. first_party: the token.audience in force when this generation was written (empty on pre-migration rows); core always reads a first_party family's audience as the current token.audience."
+        },
+        "client_id": {
+          "type": ["string", "null"],
+          "description": "Bound OAuth 2.1 client identifier; null for first_party and pre-migration rows."
+        },
+        "client_name": {
+          "type": ["string", "null"],
+          "description": "Optional OAuth 2.1 client display name; null for first_party and pre-migration rows."
+        },
+        "scopes": {
+          "type": "array",
+          "default": [],
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[\\x21\\x23-\\x5B\\x5D-\\x7E]+$"
+          },
+          "description": "Deduplicated, lexicographically sorted RFC 6749 §3.3 scope tokens granted to this family; empty for first_party and pre-migration rows."
         },
         "created_at": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp", "description": "When the family was created." }
       }
@@ -189,9 +236,9 @@
     },
     "SessionSummary": {
       "type": "object",
-      "description": "Read model of one live session family, returned by GET /internal/users/{id}/sessions. Carries no refresh-token hash, device_id, or family_id.",
+      "description": "Read model of one live session family, returned by GET /internal/users/{id}/sessions and PATCH /internal/users/{id}/sessions/{sessionId}/scopes. Carries no refresh-token hash, device_id, or family_id.",
       "additionalProperties": false,
-      "required": ["id", "provider", "created_at", "expires_at"],
+      "required": ["id", "provider", "session_kind", "audience", "scopes", "created_at", "expires_at"],
       "properties": {
         "id": {
           "type": "string",
@@ -199,6 +246,24 @@
           "description": "ses_ + unpadded base64url of the first 16 bytes of SHA-256('oidc-exchange/session-id/v1:' || family_id); opaque and stable per family."
         },
         "provider": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
+        "session_kind": { "$ref": "#/$defs/SessionKind" },
+        "audience": {
+          "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString",
+          "description": "Effective audience: the current token.audience for first_party sessions, the bound resource URI for oauth_client sessions."
+        },
+        "client_id": { "type": ["string", "null"] },
+        "client_name": { "type": ["string", "null"] },
+        "scopes": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[\\x21\\x23-\\x5B\\x5D-\\x7E]+$"
+          }
+        },
         "user_agent": { "type": ["string", "null"] },
         "ip_address": { "type": ["string", "null"] },
         "location": { "$ref": "#/$defs/SessionLocation" },
@@ -206,16 +271,40 @@
         "expires_at": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp" }
       }
     },
+    "NarrowSessionScopesRequest": {
+      "type": "object",
+      "description": "Request body for PATCH /internal/users/{id}/sessions/{sessionId}/scopes.",
+      "additionalProperties": false,
+      "required": ["scopes"],
+      "properties": {
+        "scopes": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[\\x21\\x23-\\x5B\\x5D-\\x7E]+$"
+          },
+          "description": "Replacement granted scope set; must be a subset of the session family's current scopes."
+        }
+      }
+    },
     "RetiredRefreshToken": {
       "type": "object",
       "description": "A retired refresh-token generation, retained so that its re-presentation is detectable as reuse.",
-      "required": ["refresh_token_hash", "family_id", "user_id", "successor_hash", "retired_at", "expires_at"],
+      "required": ["refresh_token_hash", "family_id", "user_id", "successor_hash", "session_kind", "retired_at", "expires_at"],
       "additionalProperties": false,
       "properties": {
         "refresh_token_hash": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
         "family_id": { "$ref": "../../canonical-types.schema.json#/$defs/Id" },
         "user_id": { "$ref": "../../canonical-types.schema.json#/$defs/Id" },
         "successor_hash": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString", "description": "The generation that replaced this one. Grace applies only while this is still the family's live generation." },
+        "session_kind": {
+          "$ref": "#/$defs/SessionKind",
+          "default": "first_party",
+          "description": "Copied from the retired live generation; pre-migration records without this field read as first_party."
+        },
         "retired_at": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp" },
         "expires_at": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp", "description": "min(retired_at + token.refresh_reuse_retention, family expires_at)." }
       }
@@ -234,44 +323,29 @@
     },
     "TokenResponse": {
       "type": "object",
-      "required": [
-        "access_token",
-        "token_type",
-        "expires_in"
-      ],
+      "required": ["access_token", "token_type", "expires_in"],
       "properties": {
-        "access_token": {
-          "type": "string"
-        },
+        "access_token": { "type": "string" },
         "refresh_token": {
-          "type": [
-            "string",
-            "null"
-          ],
+          "type": ["string", "null"],
           "description": "Present on exchange and on refresh; null on refresh only when token.refresh_rotation is false."
         },
-        "token_type": {
-          "type": "string",
-          "const": "Bearer"
-        },
+        "token_type": { "type": "string", "const": "Bearer" },
         "expires_in": {
           "type": "integer",
           "minimum": 0,
           "description": "Seconds until the access token expires."
+        },
+        "scope": {
+          "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString",
+          "description": "Space-delimited granted scopes; present on oauth_client responses when non-empty and omitted on first_party responses."
         }
       }
     },
     "AccessTokenClaims": {
       "type": "object",
-      "description": "JWT payload. custom claims are flattened alongside the registered claims.",
-      "required": [
-        "sub",
-        "iss",
-        "aud",
-        "iat",
-        "exp",
-        "sid"
-      ],
+      "description": "JWT payload. Custom claims are flattened alongside the registered claims.",
+      "required": ["sub", "iss", "aud", "iat", "exp", "sid"],
       "properties": {
         "sub": { "$ref": "../../canonical-types.schema.json#/$defs/Id" },
         "iss": {
@@ -282,12 +356,20 @@
         "aud": {
           "type": "string",
           "minLength": 1,
-          "description": "Single audience string (no array). token.audience; required non-empty at config load."
+          "description": "Single audience string (never an array): token.audience for first_party sessions, or [oauth21.resources.<name>].uri for oauth_client sessions."
         },
         "sid": {
           "type": "string",
-          "pattern": "^fam_[0-9a-z]{26}$",
-          "description": "Session identifier: the family_id of the session this access token was minted for. Stable across refresh-token rotation; names the only session (token family) the token may revoke."
+          "pattern": "^(fam_[0-9a-z]{26}|ses_[A-Za-z0-9_-]{22})$",
+          "description": "Session identifier: family_id (fam_) for first_party tokens, or opaque session_id_for_family (ses_) for oauth_client tokens. Stable across refresh-token rotation."
+        },
+        "client_id": {
+          "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString",
+          "description": "OAuth 2.1 client identifier; present on oauth_client tokens and omitted on first_party tokens."
+        },
+        "scope": {
+          "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString",
+          "description": "Space-delimited granted scopes; present on oauth_client tokens when non-empty and omitted on first_party tokens or empty scope sets."
         },
         "iat": { "type": "integer" },
         "exp": { "type": "integer" }
@@ -424,6 +506,7 @@
         "token_revocation",
         "session_revoked",
         "all_sessions_revoked",
+        "session_scopes_narrowed",
         "user_created",
         "user_updated",
         "user_suspended",
@@ -703,6 +786,42 @@
         "unknown"
       ],
       "description": "Provenance of AuditEvent.ip_address. peer is observed by the server or runtime platform; forwarded is selected from X-Forwarded-For only behind server.trusted_proxies; reported is read from session.location.ip_header behind server.trusted_proxies and is rate-limit eligible; asserted is client-controlled and never a rate-limit key; unknown has no usable address."
+    },
+    "ResourceProfileConfig": {
+      "type": "object",
+      "description": "Resolved configuration for one named [oauth21.resources.<name>] profile.",
+      "additionalProperties": false,
+      "required": ["uri", "scopes"],
+      "properties": {
+        "uri": {
+          "$ref": "../../canonical-types.schema.json#/$defs/Url",
+          "description": "Canonical RFC 8707 https resource URI stamped verbatim as the single JWT aud claim; no userinfo, query, or fragment; lowercase scheme and host, no explicit default port, no dot segments.",
+          "maxLength": 2048
+        },
+        "access_token_ttl": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Optional access-token TTL override in seconds; falls back to token.access_token_ttl when null."
+        },
+        "refresh_token_ttl": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Optional refresh-token TTL override in seconds; falls back to token.refresh_token_ttl when null."
+        },
+        "scopes": {
+          "type": "array",
+          "default": [],
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[\\x21\\x23-\\x5B\\x5D-\\x7E]+$"
+          },
+          "description": "Allowed RFC 6749 §3.3 scope tokens for this resource."
+        }
+      }
     }
   }
 }

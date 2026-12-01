@@ -208,7 +208,7 @@ The repo is jj-managed (`.jj/` over a Git backend).
 - `cargo nextest run --workspace`; the CI profile (`--profile ci`) adds retries and fail-fast.
 - **Test pyramid.** In-module unit tests; core tests in `crates/core/tests/` using the
   `crates/test-utils` mocks (no network/filesystem); adapter integration tests in
-  `crates/adapters/tests/` (HTTP adapters use `wiremock`, DynamoDB uses DynamoDB Local,
+  `crates/adapters/tests/` (HTTP adapters use `wiremock`, DynamoDB and KMS use the floci AWS emulator,
   external ones marked `#[ignore]`); server E2E in `crates/server/tests/` driving a full axum
   router with mock adapters.
 - **Positive and negative space** — every accepted input has a paired rejected input.

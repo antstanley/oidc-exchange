@@ -4,8 +4,8 @@ use std::future::Future;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use oidc_exchange_core::domain::{
-    is_valid_family_id, NewUser, RefreshResolution, RetiredRefreshToken, Session, User, UserPatch,
-    UserStatus, INITIAL_USER_VERSION,
+    is_valid_family_id, NewUser, RefreshResolution, RetiredRefreshToken, Session, SessionKind,
+    User, UserPatch, UserStatus, INITIAL_USER_VERSION,
 };
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -53,7 +53,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     user_agent          TEXT,
     ip_address          TEXT,
     location            TEXT,
-    created_at          TEXT NOT NULL
+    created_at          TEXT NOT NULL,
+    session_kind        TEXT NOT NULL DEFAULT 'first_party',
+    audience            TEXT NOT NULL DEFAULT '',
+    client_id           TEXT,
+    client_name         TEXT,
+    scopes              TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
@@ -63,6 +68,7 @@ CREATE TABLE IF NOT EXISTS retired_refresh_tokens (
     family_id           TEXT NOT NULL,
     user_id             TEXT NOT NULL,
     successor_hash      TEXT NOT NULL,
+    session_kind        TEXT NOT NULL DEFAULT 'first_party',
     retired_at          TEXT NOT NULL,
     expires_at          TEXT NOT NULL
 );
@@ -135,6 +141,8 @@ pub async fn create_pool(path: &str) -> std::result::Result<SqlitePool, Error> {
     // without them the row mapping in this module cannot round-trip a
     // `Session` (which now carries `family_id`/`generation`/`rotated_at`).
     ensure_session_family_columns(&pool).await?;
+    // And a `retired_refresh_tokens` table that predates `session_kind`.
+    ensure_retired_session_kind_column(&pool).await?;
 
     Ok(pool)
 }
@@ -171,7 +179,11 @@ async fn ensure_version_column(pool: &SqlitePool) -> std::result::Result<(), Err
 /// predates rotation; each is a no-op once present (`pragma_table_info`
 /// probe first — SQLite's `ADD COLUMN` has no `IF NOT EXISTS`). Legacy rows
 /// get NULL `family_id`/`rotated_at` and generation 0.
-const SESSION_FAMILY_COLUMNS: [(&str, &str); 4] = [
+///
+/// Also carries the multi-audience binding columns: legacy rows read back as
+/// `session_kind = 'first_party'`, `audience = ''`, NULL `client_id` /
+/// `client_name`, and `scopes = '[]'` (compact canonical JSON text).
+const SESSION_FAMILY_COLUMNS: [(&str, &str); 9] = [
     (
         "family_id",
         "ALTER TABLE sessions ADD COLUMN family_id TEXT",
@@ -186,13 +198,65 @@ const SESSION_FAMILY_COLUMNS: [(&str, &str); 4] = [
     ),
     // Caller-supplied session location, JSON text; NULL on older rows.
     ("location", "ALTER TABLE sessions ADD COLUMN location TEXT"),
+    (
+        "session_kind",
+        "ALTER TABLE sessions ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'first_party'",
+    ),
+    (
+        "audience",
+        "ALTER TABLE sessions ADD COLUMN audience TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "client_id",
+        "ALTER TABLE sessions ADD COLUMN client_id TEXT",
+    ),
+    (
+        "client_name",
+        "ALTER TABLE sessions ADD COLUMN client_name TEXT",
+    ),
+    (
+        "scopes",
+        "ALTER TABLE sessions ADD COLUMN scopes TEXT NOT NULL DEFAULT '[]'",
+    ),
 ];
+
+/// The `retired_refresh_tokens` columns added after the table shipped, in the
+/// same `(column name, ALTER TABLE statement)` shape as
+/// [`SESSION_FAMILY_COLUMNS`]. Older retirement records read back as
+/// `first_party`.
+const RETIRED_REFRESH_TOKEN_COLUMNS: [(&str, &str); 1] = [(
+    "session_kind",
+    "ALTER TABLE retired_refresh_tokens ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'first_party'",
+)];
 
 /// Idempotently add [`SESSION_FAMILY_COLUMNS`] to a `sessions` table that
 /// predates refresh-token rotation, mirroring [`ensure_version_column`].
 async fn ensure_session_family_columns(pool: &SqlitePool) -> std::result::Result<(), Error> {
-    for (column, ddl) in SESSION_FAMILY_COLUMNS {
-        let has_column = sqlx::query("SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?1")
+    ensure_columns(pool, "sessions", &SESSION_FAMILY_COLUMNS).await
+}
+
+/// Idempotently add [`RETIRED_REFRESH_TOKEN_COLUMNS`] to a
+/// `retired_refresh_tokens` table that predates them.
+async fn ensure_retired_session_kind_column(pool: &SqlitePool) -> std::result::Result<(), Error> {
+    ensure_columns(
+        pool,
+        "retired_refresh_tokens",
+        &RETIRED_REFRESH_TOKEN_COLUMNS,
+    )
+    .await
+}
+
+/// Apply each `(column, ddl)` pair to `table` unless `pragma_table_info`
+/// already lists the column. `table` and every `ddl` are this module's own
+/// constants, never input.
+async fn ensure_columns(
+    pool: &SqlitePool,
+    table: &str,
+    columns: &[(&'static str, &'static str)],
+) -> std::result::Result<(), Error> {
+    for &(column, ddl) in columns {
+        let has_column = sqlx::query("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")
+            .bind(table)
             .bind(column)
             .fetch_optional(pool)
             .await
@@ -374,6 +438,46 @@ fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> Result<Session> {
             None => None,
         },
         created_at,
+        session_kind: decode_session_kind(&try_column::<String>(row, "session_kind")?)?,
+        audience: try_column(row, "audience")?,
+        client_id: try_column(row, "client_id")?,
+        client_name: try_column(row, "client_name")?,
+        scopes: decode_scopes(&try_column::<String>(row, "scopes")?)?,
+    })
+}
+
+/// Read one column, surfacing a missing or mistyped column as a store error
+/// rather than a panic.
+fn try_column<'r, T>(row: &'r sqlx::sqlite::SqliteRow, column: &str) -> Result<T>
+where
+    T: sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>,
+{
+    row.try_get(column).map_err(|e| Error::StoreError {
+        detail: format!("failed to read {column}: {e}"),
+    })
+}
+
+/// Parse a stored `session_kind`. The column is `NOT NULL DEFAULT
+/// 'first_party'`, so an unrecognized spelling is corruption, not absence.
+fn decode_session_kind(value: &str) -> Result<SessionKind> {
+    SessionKind::parse(value).ok_or_else(|| Error::StoreError {
+        detail: format!("unknown session_kind: {value:?}"),
+    })
+}
+
+/// Encode `scopes` as compact canonical JSON array text (`"[]"` when empty).
+/// Every writer goes through this one function, so the text-equality CAS
+/// conditions on `scopes` compare like with like.
+fn encode_scopes(scopes: &[String]) -> Result<String> {
+    serde_json::to_string(scopes).map_err(|e| Error::StoreError {
+        detail: format!("failed to encode session scopes: {e}"),
+    })
+}
+
+/// Parse stored `scopes` JSON text back into the domain list.
+fn decode_scopes(text: &str) -> Result<Vec<String>> {
+    serde_json::from_str(text).map_err(|e| Error::StoreError {
+        detail: format!("failed to parse session scopes: {e}"),
     })
 }
 
@@ -399,6 +503,7 @@ fn row_to_retired(row: &sqlx::sqlite::SqliteRow) -> Result<RetiredRefreshToken> 
         successor_hash: row.get("successor_hash"),
         retired_at: parse_rfc3339(&retired_at_str, "retired_at")?,
         expires_at: parse_rfc3339(&expires_at_str, "expires_at")?,
+        session_kind: decode_session_kind(&try_column::<String>(row, "session_kind")?)?,
     })
 }
 
@@ -434,6 +539,7 @@ fn retirement_record(
             reuse_retention_secs,
             replacement.expires_at,
         ),
+        session_kind: live.session_kind,
     }
 }
 
@@ -461,12 +567,14 @@ where
         .map_err(|e| Error::StoreError {
             detail: format!("failed to encode session location: {e}"),
         })?;
+    let scopes_json = encode_scopes(&session.scopes)?;
 
     let conflict_clause = if replace { "OR REPLACE" } else { "" };
     sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT {conflict_clause} INTO sessions \
-             (refresh_token_hash, user_id, family_id, generation, provider, expires_at, rotated_at, device_id, user_agent, ip_address, created_at, location) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+             (refresh_token_hash, user_id, family_id, generation, provider, expires_at, rotated_at, device_id, user_agent, ip_address, created_at, location, \
+              session_kind, audience, client_id, client_name, scopes) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
         )))
     .bind(session.refresh_token_hash.expose())
     .bind(&session.user_id)
@@ -480,6 +588,11 @@ where
     .bind(&session.ip_address)
     .bind(&created_at_str)
     .bind(&location_json)
+    .bind(session.session_kind.as_str())
+    .bind(&session.audience)
+    .bind(&session.client_id)
+    .bind(&session.client_name)
+    .bind(&scopes_json)
     .execute(executor)
     .await
     .map_err(|e| Error::StoreError {
@@ -847,9 +960,11 @@ impl SessionRepository for SqliteRepository {
 
     /// One `BEGIN … COMMIT` performing all rotation effects — delete the live
     /// row, write the retirement record, install the replacement — conditioned
-    /// on the live row still existing (SR2/SR3/SR4). The condition is the
-    /// delete's affected-row count: zero rows means a concurrent redemption
-    /// moved the live generation first, so the transaction rolls back having
+    /// on the live row still existing with its stored `scopes` equal to
+    /// `replacement.scopes` (SR2/SR3/SR4). The condition is the delete's
+    /// affected-row count: zero rows means a concurrent redemption moved the
+    /// live generation first, or a concurrent `update_session_scopes` narrowed
+    /// it after the caller read it, so the transaction rolls back having
     /// written nothing and this returns `false`.
     ///
     /// A live row carrying the empty-family sentinel is a pre-rotation legacy
@@ -906,16 +1021,23 @@ impl SessionRepository for SqliteRepository {
             "rotate_refresh_token: user mismatch between live and replacement"
         );
 
-        let deleted = sqlx::query("DELETE FROM sessions WHERE refresh_token_hash = ?1")
-            .bind(live_hash)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Error::StoreError {
-                detail: e.to_string(),
-            })?;
+        // Both writers of `scopes` encode through `encode_scopes`, so text
+        // equality is element-wise equality of the canonical lists.
+        let replacement_scopes = encode_scopes(&replacement.scopes)?;
+        let deleted =
+            sqlx::query("DELETE FROM sessions WHERE refresh_token_hash = ?1 AND scopes = ?2")
+                .bind(live_hash)
+                .bind(&replacement_scopes)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Error::StoreError {
+                    detail: e.to_string(),
+                })?;
         if deleted.rows_affected() == 0 {
-            // The row the SELECT observed was concurrently removed and the
-            // delete lost the race; the transaction must still roll back.
+            // The row the SELECT observed was concurrently removed, or its
+            // stored scopes no longer match the replacement's (a narrowing
+            // landed after the caller read it); the transaction must still
+            // roll back.
             tx.rollback().await.map_err(|e| Error::StoreError {
                 detail: e.to_string(),
             })?;
@@ -932,8 +1054,8 @@ impl SessionRepository for SqliteRepository {
                 now,
             );
             sqlx::query(
-                "INSERT INTO retired_refresh_tokens (refresh_token_hash, family_id, user_id, successor_hash, retired_at, expires_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO retired_refresh_tokens (refresh_token_hash, family_id, user_id, successor_hash, retired_at, expires_at, session_kind) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )
             .bind(&record.refresh_token_hash)
             .bind(&record.family_id)
@@ -941,6 +1063,7 @@ impl SessionRepository for SqliteRepository {
             .bind(&record.successor_hash)
             .bind(record.retired_at.to_rfc3339())
             .bind(record.expires_at.to_rfc3339())
+            .bind(record.session_kind.as_str())
             .execute(&mut *tx)
             .await
             .map_err(|e| Error::StoreError {
@@ -1077,6 +1200,85 @@ impl SessionRepository for SqliteRepository {
         })?;
 
         Ok(live.rows_affected())
+    }
+
+    /// [`revoke_all_user_sessions`](Self::revoke_all_user_sessions) scoped to
+    /// one `session_kind`: the user's matching live rows and retained
+    /// retirement records leave in one transaction, the other kind's stay.
+    /// Pre-migration rows and pre-rotation (NULL/empty `family_id`) rows carry
+    /// the column default `'first_party'`, so they match `FirstParty` only.
+    #[instrument(skip(self), fields(user_id, session_kind = %session_kind))]
+    async fn revoke_user_sessions_by_kind(
+        &self,
+        user_id: &str,
+        session_kind: SessionKind,
+    ) -> Result<u64> {
+        assert!(
+            !user_id.is_empty(),
+            "revoke_user_sessions_by_kind: user_id must not be empty"
+        );
+
+        let mut tx = self.pool.begin().await.map_err(|e| Error::StoreError {
+            detail: e.to_string(),
+        })?;
+        // One live row per family (or one pre-rotation row), so rows removed
+        // from `sessions` is the session count; retirement records are not counted.
+        let live = sqlx::query("DELETE FROM sessions WHERE user_id = ?1 AND session_kind = ?2")
+            .bind(user_id)
+            .bind(session_kind.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })?;
+        sqlx::query("DELETE FROM retired_refresh_tokens WHERE user_id = ?1 AND session_kind = ?2")
+            .bind(user_id)
+            .bind(session_kind.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })?;
+        tx.commit().await.map_err(|e| Error::StoreError {
+            detail: e.to_string(),
+        })?;
+
+        Ok(live.rows_affected())
+    }
+
+    /// Single conditional `UPDATE`: the write lands only on the live row
+    /// `(token_hash, family_id)` whose stored `scopes` text still equals the
+    /// canonical encoding of `expected_scopes`. SQLite serializes writers, so
+    /// of two concurrent narrowings from the same expected set exactly one
+    /// matches.
+    // The digest argument is skipped explicitly; unlike the lookup/revoke
+    // spans this one declares no `token_hash` schema field — `family_id`
+    // identifies the family being narrowed.
+    #[instrument(skip(self, token_hash, expected_scopes, new_scopes), fields(family_id))]
+    async fn update_session_scopes(
+        &self,
+        token_hash: &Secret<String>,
+        family_id: &str,
+        expected_scopes: &[String],
+        new_scopes: &[String],
+    ) -> Result<bool> {
+        let expected_json = encode_scopes(expected_scopes)?;
+        let new_json = encode_scopes(new_scopes)?;
+        let result = sqlx::query(
+            "UPDATE sessions SET scopes = ?1 \
+             WHERE refresh_token_hash = ?2 AND family_id = ?3 AND scopes = ?4",
+        )
+        .bind(&new_json)
+        .bind(token_hash.expose())
+        .bind(family_id)
+        .bind(&expected_json)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::StoreError {
+            detail: e.to_string(),
+        })?;
+
+        Ok(result.rows_affected() == 1)
     }
 
     #[instrument(skip(self))]
@@ -1321,6 +1523,11 @@ mod tests {
             ip_address: Some("10.0.0.1".to_string()),
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
 
         // Store
@@ -1358,6 +1565,11 @@ mod tests {
             ip_address: None,
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
         repo.store_refresh_token(&session2)
             .await
@@ -2079,6 +2291,11 @@ mod tests {
             location: None,
             created_at: base,
             generation: 0,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
 
         let won = repo
@@ -2265,6 +2482,371 @@ mod tests {
             oidc_exchange_core::domain::RefreshResolution::Live(canonical),
             "the upgraded table must accept and classify canonical rows"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Multi-audience session binding (adapter-local)
+    // -----------------------------------------------------------------------
+
+    /// Insert a pre-rotation row whose `family_id` is the empty string rather
+    /// than NULL — the other pre-rotation shape `row_to_session` maps onto
+    /// the empty sentinel — omitting every multi-audience column.
+    async fn seed_empty_family_session(repo: &SqliteRepository, token_hash: &str, user_id: &str) {
+        let now_str = Utc::now().to_rfc3339();
+        let expires_str = (Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+        sqlx::query(
+            "INSERT INTO sessions (refresh_token_hash, user_id, family_id, generation, provider, expires_at, created_at) \
+             VALUES (?1, ?2, '', 0, 'google', ?3, ?4)",
+        )
+        .bind(token_hash)
+        .bind(user_id)
+        .bind(expires_str)
+        .bind(now_str)
+        .execute(&repo.pool)
+        .await
+        .expect("seed empty-family session row");
+    }
+
+    fn assert_multi_audience_defaults(session: &Session, context: &str) {
+        assert_eq!(
+            session.session_kind,
+            SessionKind::FirstParty,
+            "{context}: session_kind"
+        );
+        assert_eq!(session.audience, "", "{context}: audience");
+        assert_eq!(session.client_id, None, "{context}: client_id");
+        assert_eq!(session.client_name, None, "{context}: client_name");
+        assert!(session.scopes.is_empty(), "{context}: scopes");
+    }
+
+    /// Rows written without the multi-audience columns (pre-rotation NULL and
+    /// empty `family_id` rows, and a retirement record without
+    /// `session_kind`) read back with the defaults, match `FirstParty` in
+    /// `revoke_user_sessions_by_kind`, and survive `OauthClient`.
+    #[tokio::test]
+    async fn legacy_rows_default_to_first_party_and_survive_oauth_kind_revocation() {
+        use oidc_exchange_test_utils::session_contract::{
+            as_oauth_client, family_chain, fixture_hash,
+        };
+
+        let repo = create_test_repo().await;
+        let user = "usr_legacy_kind";
+        let null_family = fixture_hash("sqlite-kind:null-family");
+        let empty_family = fixture_hash("sqlite-kind:empty-family");
+        seed_legacy_session(&repo, &null_family, user).await;
+        seed_empty_family_session(&repo, &empty_family, user).await;
+        sqlx::query(
+            "INSERT INTO retired_refresh_tokens (refresh_token_hash, family_id, user_id, successor_hash, retired_at, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(fixture_hash("sqlite-kind:legacy-retired"))
+        .bind(oidc_exchange_test_utils::session_contract::fixture_family_id("sqlite-kind:legacy-fam"))
+        .bind(user)
+        .bind(fixture_hash("sqlite-kind:legacy-successor"))
+        .bind(Utc::now().to_rfc3339())
+        .bind((Utc::now() + chrono::Duration::hours(1)).to_rfc3339())
+        .execute(&repo.pool)
+        .await
+        .expect("seed legacy retirement record");
+
+        for hash in [&null_family, &empty_family] {
+            let session = repo
+                .get_session_by_refresh_token(&Secret::new(hash.clone()))
+                .await
+                .expect("read legacy row")
+                .expect("legacy row present");
+            assert_eq!(session.family_id, "", "pre-rotation sentinel");
+            assert_multi_audience_defaults(&session, "legacy row");
+        }
+        let retired = repo
+            .get_retired_record(&fixture_hash("sqlite-kind:legacy-retired"))
+            .await
+            .expect("read legacy retirement record")
+            .expect("legacy retirement record present");
+        assert_eq!(retired.session_kind, SessionKind::FirstParty);
+
+        // An oauth family of the same user, rotated once so it owns a
+        // retirement record stamped `oauth_client`.
+        let chain = family_chain("sqlite-kind", 0, user);
+        let gen0 = as_oauth_client(chain.gen0.clone(), &["mcp:read"]);
+        let gen1 = as_oauth_client(chain.gen1.clone(), &["mcp:read"]);
+        repo.store_refresh_token(&gen0).await.expect("store oauth");
+        assert!(repo
+            .rotate_refresh_token(gen0.refresh_token_hash.expose(), &gen1)
+            .await
+            .expect("rotate oauth"));
+        let stamped: String = sqlx::query(
+            "SELECT session_kind FROM retired_refresh_tokens WHERE refresh_token_hash = ?1",
+        )
+        .bind(gen0.refresh_token_hash.expose())
+        .fetch_one(&repo.pool)
+        .await
+        .expect("read stamped retirement record")
+        .get("session_kind");
+        assert_eq!(stamped, "oauth_client", "rotation copies live.session_kind");
+        let stored_scopes: String =
+            sqlx::query("SELECT scopes FROM sessions WHERE refresh_token_hash = ?1")
+                .bind(gen1.refresh_token_hash.expose())
+                .fetch_one(&repo.pool)
+                .await
+                .expect("read stored scopes")
+                .get("scopes");
+        assert_eq!(stored_scopes, r#"["mcp:read"]"#, "compact canonical JSON");
+        assert_eq!(retired_count(&repo).await, 2);
+
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::OauthClient)
+                .await
+                .expect("revoke oauth"),
+            1,
+            "only the oauth family is counted"
+        );
+        for hash in [&null_family, &empty_family] {
+            assert!(
+                repo.get_session_by_refresh_token(&Secret::new(hash.clone()))
+                    .await
+                    .expect("read legacy row")
+                    .is_some(),
+                "a pre-rotation row must survive OauthClient revocation"
+            );
+        }
+        assert_eq!(
+            retired_count(&repo).await,
+            1,
+            "only the legacy (first-party) retirement record remains"
+        );
+
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::FirstParty)
+                .await
+                .expect("revoke first-party"),
+            2,
+            "both pre-rotation rows match FirstParty"
+        );
+        assert_eq!(retired_count(&repo).await, 0);
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::FirstParty)
+                .await
+                .expect("repeat"),
+            0
+        );
+    }
+
+    /// An unknown `session_kind` or unparseable `scopes` read from the store
+    /// is corruption and surfaces as `Error::StoreError` — never a panic and
+    /// never a silent default.
+    #[tokio::test]
+    async fn corrupt_multi_audience_columns_surface_as_store_errors() {
+        use oidc_exchange_test_utils::session_contract::family_chain;
+
+        let repo = create_test_repo().await;
+        let chain = family_chain("sqlite-corrupt", 0, "usr_corrupt");
+        repo.store_refresh_token(&chain.gen0).await.expect("store");
+        assert!(repo
+            .rotate_refresh_token(chain.gen0.refresh_token_hash.expose(), &chain.gen1)
+            .await
+            .expect("rotate"));
+        let live = Secret::new(chain.gen1.refresh_token_hash.expose().clone());
+
+        for (column, value) in [
+            ("session_kind", "bogus"),
+            ("session_kind", ""),
+            ("scopes", "not json"),
+            ("scopes", r#"{"a":1}"#),
+            ("scopes", "[1]"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE sessions SET {column} = ?1 WHERE refresh_token_hash = ?2"
+            )))
+            .bind(value)
+            .bind(live.expose())
+            .execute(&repo.pool)
+            .await
+            .expect("corrupt column");
+            match repo.get_session_by_refresh_token(&live).await {
+                Err(Error::StoreError { .. }) => {}
+                other => panic!("{column} = {value:?} must be a store error, got {other:?}"),
+            }
+            sqlx::query(
+                "UPDATE sessions SET session_kind = 'first_party', scopes = '[]' \
+                 WHERE refresh_token_hash = ?1",
+            )
+            .bind(live.expose())
+            .execute(&repo.pool)
+            .await
+            .expect("restore columns");
+        }
+
+        sqlx::query("UPDATE retired_refresh_tokens SET session_kind = 'bogus'")
+            .execute(&repo.pool)
+            .await
+            .expect("corrupt retirement record");
+        match repo
+            .resolve_refresh_token(chain.gen0.refresh_token_hash.expose())
+            .await
+        {
+            Err(Error::StoreError { .. }) => {}
+            other => panic!("an unknown retired session_kind must be a store error, got {other:?}"),
+        }
+    }
+
+    /// `create_pool` upgrades a database whose `sessions` table predates the
+    /// multi-audience columns and whose `retired_refresh_tokens` predates
+    /// `session_kind`: existing rows survive with the defaults, the upgrade is
+    /// idempotent across restarts, and the upgraded schema round-trips and
+    /// rotates `oauth_client` sessions.
+    #[tokio::test]
+    async fn create_pool_upgrades_pre_multi_audience_schema_and_is_idempotent() {
+        use oidc_exchange_test_utils::session_contract::{
+            as_oauth_client, family_chain, fixture_family_id, fixture_hash,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pre-multi-audience.sqlite3");
+        let path_str = path.to_str().expect("utf8 path").to_string();
+        let legacy_family = fixture_family_id("sqlite-upgrade:legacy-fam");
+        let legacy_live = fixture_hash("sqlite-upgrade:live");
+        let legacy_retired = fixture_hash("sqlite-upgrade:retired");
+        {
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    SqliteConnectOptions::new()
+                        .filename(&path_str)
+                        .create_if_missing(true),
+                )
+                .await
+                .expect("create pre-upgrade database");
+            // The schema exactly as it shipped before this change.
+            for ddl in [
+                "CREATE TABLE sessions (
+                    refresh_token_hash  TEXT PRIMARY KEY,
+                    user_id             TEXT NOT NULL,
+                    family_id           TEXT,
+                    generation          INTEGER NOT NULL DEFAULT 0,
+                    provider            TEXT NOT NULL,
+                    expires_at          TEXT NOT NULL,
+                    rotated_at          TEXT,
+                    device_id           TEXT,
+                    user_agent          TEXT,
+                    ip_address          TEXT,
+                    location            TEXT,
+                    created_at          TEXT NOT NULL
+                )",
+                "CREATE TABLE retired_refresh_tokens (
+                    refresh_token_hash  TEXT PRIMARY KEY,
+                    family_id           TEXT NOT NULL,
+                    user_id             TEXT NOT NULL,
+                    successor_hash      TEXT NOT NULL,
+                    retired_at          TEXT NOT NULL,
+                    expires_at          TEXT NOT NULL
+                )",
+            ] {
+                sqlx::query(ddl)
+                    .execute(&pool)
+                    .await
+                    .expect("create pre-upgrade table");
+            }
+            let now = Utc::now();
+            sqlx::query(
+                "INSERT INTO sessions (refresh_token_hash, user_id, family_id, generation, provider, expires_at, created_at) \
+                 VALUES (?1, 'usr_upgrade', ?2, 1, 'google', ?3, ?4)",
+            )
+            .bind(&legacy_live)
+            .bind(&legacy_family)
+            .bind((now + chrono::Duration::hours(1)).to_rfc3339())
+            .bind(now.to_rfc3339())
+            .execute(&pool)
+            .await
+            .expect("insert pre-upgrade session");
+            sqlx::query(
+                "INSERT INTO retired_refresh_tokens (refresh_token_hash, family_id, user_id, successor_hash, retired_at, expires_at) \
+                 VALUES (?1, ?2, 'usr_upgrade', ?3, ?4, ?5)",
+            )
+            .bind(&legacy_retired)
+            .bind(&legacy_family)
+            .bind(&legacy_live)
+            .bind(now.to_rfc3339())
+            .bind((now + chrono::Duration::minutes(30)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .expect("insert pre-upgrade retirement record");
+            pool.close().await;
+        }
+
+        // Two startups: the second must be a no-op.
+        let mut pool = None;
+        for _ in 0..2 {
+            if let Some(previous) = pool.take() {
+                SqlitePool::close(&previous).await;
+            }
+            pool = Some(create_pool(&path_str).await.expect("upgrade on startup"));
+        }
+        let repo = SqliteRepository::new(pool.expect("pool"), TEST_REUSE_RETENTION_SECS);
+
+        let live = repo
+            .get_session_by_refresh_token(&Secret::new(legacy_live.clone()))
+            .await
+            .expect("read upgraded row")
+            .expect("upgraded row survives");
+        assert_eq!(live.family_id, legacy_family);
+        assert_multi_audience_defaults(&live, "upgraded row");
+        match repo
+            .resolve_refresh_token(&legacy_retired)
+            .await
+            .expect("resolve upgraded retirement record")
+        {
+            RefreshResolution::Superseded {
+                live: successor, ..
+            } => {
+                assert_eq!(successor.refresh_token_hash.expose(), &legacy_live)
+            }
+            other => panic!("upgraded retirement record must stay readable, got {other:?}"),
+        }
+        assert_eq!(
+            repo.get_retired_record(&legacy_retired)
+                .await
+                .expect("read retired")
+                .expect("retired present")
+                .session_kind,
+            SessionKind::FirstParty
+        );
+
+        // The upgraded row rotates under the scope-conditioned CAS (its
+        // defaulted `'[]'` matches an empty replacement scope list).
+        let mut next = live.clone();
+        next.refresh_token_hash = Secret::new(fixture_hash("sqlite-upgrade:next"));
+        next.generation = 2;
+        next.rotated_at = Some(Utc::now());
+        assert!(repo
+            .rotate_refresh_token(&legacy_live, &next)
+            .await
+            .expect("rotate upgraded row"));
+
+        // And it round-trips new oauth_client sessions.
+        let chain = family_chain("sqlite-upgrade", 0, "usr_upgrade");
+        let oauth = as_oauth_client(chain.gen0.clone(), &["a", "b"]);
+        repo.store_refresh_token(&oauth).await.expect("store oauth");
+        let read = repo
+            .get_session_by_refresh_token(&oauth.refresh_token_hash)
+            .await
+            .expect("read oauth")
+            .expect("oauth present");
+        assert_eq!(read, oauth);
+
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind("usr_upgrade", SessionKind::OauthClient)
+                .await
+                .expect("revoke oauth"),
+            1
+        );
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind("usr_upgrade", SessionKind::FirstParty)
+                .await
+                .expect("revoke first-party"),
+            1
+        );
+        assert_eq!(retired_count(&repo).await, 0);
     }
 
     /// Cleanup sweeps expired sessions and expired retirement records alike,

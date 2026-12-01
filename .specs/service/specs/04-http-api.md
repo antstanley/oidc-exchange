@@ -1,6 +1,6 @@
 # HTTP API, Roles, and Bootstrap
 
-**Status:** Implemented · **Date:** 2026-11-06 · **Owner:** Ant Stanley · **Scope:** crates/server
+**Status:** Implemented · **Date:** 2026-12-01 · **Owner:** Ant Stanley · **Scope:** crates/server
 
 The axum layer: routes, middleware, the `role`-based route/adapter selection, the
 startup sequence, and the domain-error-to-HTTP mapping. Lives in `crates/server/src/`.
@@ -39,15 +39,12 @@ role. When mounted they sit behind Bearer auth (see Middleware stack).
 | DELETE | `/internal/users/{id}/claims` | clear claims (404 if absent) |
 | GET | `/internal/users/{id}/sessions` | list the user's live sessions, newest first, at most 50; 404 for an unknown or soft-deleted user |
 | DELETE | `/internal/users/{id}/sessions/{sessionId}` | revoke one live session by the opaque id the list returned; `204`; 404 for an unknown or soft-deleted user, or an id that is not one of that user's live sessions |
-| DELETE | `/internal/users/{id}/sessions` | revoke all of the user's live sessions; `200 { "sessions_revoked": <n> }`; 404 for an unknown or soft-deleted user |
+| DELETE | `/internal/users/{id}/sessions` | revoke live sessions of the user — all families when `session_kind` is omitted, or only families matching optional query `session_kind=first_party\|oauth_client` (preserving families of the other kind); `200 { "sessions_revoked": <n> }` (`0` when none matched); `400` (`invalid_request`) for any invalid `session_kind` value (including empty string); `404` for an unknown or soft-deleted user |
+| PATCH | `/internal/users/{id}/sessions/{sessionId}/scopes` | narrow the granted `scopes` of a live `oauth_client` session (`{ "scopes": string[] }`); `200` updated `SessionSummary`; `404` for an unknown or soft-deleted user or an id not among that user's live sessions; `400` (`invalid_request`) for a `first_party` session, malformed scope syntax, more than 64 scopes, or adding any scope not already granted; `409` (`conflict`) if concurrent rotations or narrowings exhaust the update retry budget; a body equal to the current scopes is a `200` no-op that writes and audits nothing |
 
-`GET /internal/users/{id}/sessions` responds `200` with `{ "sessions": [SessionSummary…] }`, with
-`location` omitted when none was recorded. Auth and error behaviour are those of every other internal
-route.
+`GET /internal/users/{id}/sessions` responds `200` with `{ "sessions": [SessionSummary…] }`. Each item carries `id`, `provider`, `session_kind`, `audience`, `client_id` (`null` for `first_party`), `client_name` (`null` for `first_party`), `scopes` (`[]` for `first_party`), `user_agent`, `ip_address`, optional `location` (omitted when none was recorded), `created_at`, and `expires_at`. `PATCH /internal/users/{id}/sessions/{sessionId}/scopes` returns the same `SessionSummary` object (`200`) reflecting the narrowed `scopes`, which take effect on the next refresh immediately.
 
-Repeating the single revocation route after success is `404`. Repeating the bulk route returns
-`{ "sessions_revoked": 0 }`. An id belonging to another user is `404`. Auth and other error behaviour
-are those of every internal route. The `404` body is the existing `not_found` error.
+`DELETE /internal/users/{id}/sessions/{sessionId}` revokes only that family (`204`; repeating after success or targeting another user's id is `404`). `DELETE /internal/users/{id}/sessions?session_kind=<kind>` validates `session_kind` (`first_party` or `oauth_client`) before user lookup, returning `400` (`invalid_request`) on any unrecognized or empty value without probing user existence; when valid, it revokes only live sessions (and retained retirement records) of that kind while preserving families of the other kind and returns `200 { "sessions_revoked": <n> }` (repeating or matching none returns `{ "sessions_revoked": 0 }`). Unfiltered `DELETE /internal/users/{id}/sessions` and `DELETE /internal/users/{id}` revoke every family of the user regardless of `session_kind`. Auth and other error behaviour are those of every internal route; the `404` body is the existing `not_found` error.
 
 ### POST /nonce
 
@@ -67,17 +64,25 @@ selects the flow, and a request may carry only the parameters its declared grant
 # direct token:   grant_type=id_token & id_token=… & provider=google
 #                 [& provider_access_token=…]
 # refresh:        grant_type=refresh_token & refresh_token=…
+#                 [& resource=…] [& client_id=…] [& scope=…]
 ```
 
-| `grant_type` | Required parameters | Rejected if present |
-|---|---|---|
-| `authorization_code` | `provider`, `code`, `redirect_uri` | `id_token`, `refresh_token` |
-| `id_token` | `provider`, `id_token` | `code`, `redirect_uri`, `refresh_token` |
-| `refresh_token` | `refresh_token` | `provider`, `code`, `redirect_uri`, `id_token` |
+| `grant_type` | Required parameters | Optional parameters | Rejected if present |
+|---|---|---|---|
+| `authorization_code` | `provider`, `code`, `redirect_uri` | — | `id_token`, `refresh_token`, `provider_access_token`, `resource` (`invalid_target`), `client_id`, `scope` |
+| `id_token` | `provider`, `id_token` | `provider_access_token` | `code`, `redirect_uri`, `refresh_token`, `resource` (`invalid_target`), `client_id`, `scope` |
+| `refresh_token` | `refresh_token` | `resource`, `client_id`, `scope` | `provider`, `code`, `redirect_uri`, `id_token`, `provider_access_token` |
 
 A parameter this server knows but that belongs to another grant is **rejected**, not ignored
 — RFC 6749 §3.2's "MUST ignore unrecognized request parameters" covers parameters the server
 does not recognise, which these are not. Parameters outside this set entirely are ignored.
+
+`resource`, `client_id`, and `scope` join the set of parameters this server knows. Before this
+change they were outside that set and silently ignored on every grant; a first-party caller
+that sent any of them now gets the rejection tabulated above on the exchange grants, and on
+`refresh_token` gets `invalid_grant` for `client_id`, `invalid_scope` for `scope`, and
+`invalid_target` for a `resource` other than `[token].audience`. A caller that sends none of
+them sees no change.
 
 The client names the provider (`provider=google`), not a raw issuer URL. The handler parses
 the form into a `TokenGrant` before calling the service, so a request whose fields do not
@@ -104,6 +109,10 @@ Token-endpoint errors, in the RFC 6749 §5.2 envelope:
 | an `id_token` field present while `grants.id_token = false` | 400 | `unsupported_grant_type` | `The grant_type parameter is not supported` |
 | a required parameter of the declared grant absent | 400 | `invalid_request` | `missing required parameter: <name>` |
 | a parameter of another grant present | 400 | `invalid_request` | `<name> is not a parameter of the <grant_type> grant` |
+| `resource` present on an exchange grant (`authorization_code` or `id_token`) | 400 | `invalid_target` | `the requested resource target is invalid or not permitted for this grant` |
+| `resource` on `refresh_token` does not match the family's bound `audience`, or the family's resource profile was removed from config | 400 | `invalid_target` | `the requested resource target is invalid or not permitted for this grant` |
+| `client_id` on `refresh_token` is present for a `first_party` family, or absent/mismatched for an `oauth_client` family | 400 | `invalid_grant` | `the provided grant could not be validated` |
+| `scope` on `refresh_token` is malformed, or names any scope not in the family's granted `scopes` or no longer allowed by its resource profile | 400 | `invalid_scope` | `the requested scope is invalid, unknown, or exceeds the granted scopes` |
 
 Every `/token` response — success and error alike — carries `Cache-Control: no-store` and
 `Pragma: no-cache` (RFC 6749 §5.1 and §5.2; OpenID Connect Core §3.1.3.3). The body of a
@@ -259,6 +268,8 @@ beyond RFC 6749 §5.2 (`not_found`) use the same shape:
 | `NotFound` | 404 | `not_found` |
 | `InvalidToken` | 401 | `invalid_token` |
 | `InvalidRequest`, `UnknownProvider` | 400 | `invalid_request` |
+| `InvalidTarget` | 400 | `invalid_target` |
+| `InvalidScope` | 400 | `invalid_scope` |
 | `AccessDenied`, `UserSuspended` | 403 | `access_denied` |
 | `Unauthorized` | 401 | `unauthorized` |
 | `UnsupportedGrantType` | 400 | `unsupported_grant_type` |

@@ -7,7 +7,7 @@
 - **Rust** — stable toolchain, 1.75 or later. Install via [rustup](https://rustup.rs/).
 - **cargo-nextest** — test runner. Install with `cargo install cargo-nextest`.
 - **cargo-lambda** — required only for building Lambda binaries. Install with `cargo install cargo-lambda`.
-- **Docker** — required for DynamoDB Local integration tests.
+- **Docker** — required for the AWS integration tests, which run against the [floci](https://hub.docker.com/r/floci/floci) emulator.
 - **jj (Jujutsu)** — version control. Install from [martinvonz/jj](https://github.com/martinvonz/jj). This project uses jj exclusively; do not use git CLI commands.
 - **Node.js 22+** — required for Node.js bindings development.
 - **pnpm** — Node.js package manager. Install with `npm install -g pnpm`.
@@ -208,8 +208,9 @@ uv run pytest      # runs pytest via uv-managed virtualenv
 Some adapter tests require external services and are marked `#[ignore]`. To run them:
 
 ```bash
-# Start DynamoDB Local
-docker run -d -p 8000:8000 amazon/dynamodb-local
+# Start floci, the local AWS emulator the DynamoDB and KMS tests use
+# (override its endpoint with AWS_TEST_ENDPOINT; default http://localhost:4566)
+docker run -d -p 4566:4566 floci/floci
 
 # Run ignored tests
 cargo nextest run -p oidc-exchange-adapters -- --ignored
@@ -221,7 +222,7 @@ The codebase uses the hexagonal architecture to make testing straightforward:
 
 - **`crates/test-utils/`** — provides mock implementations of all port traits (`MockRepository`, `MockKeyManager`, `MockAuditLog`, `MockIdentityProvider`, `MockUserSync`). These are in-memory implementations used by core service tests and server E2E tests.
 - **Core tests** (`crates/core/tests/`) — test business logic in isolation using mocks. No network, no filesystem.
-- **Adapter tests** (`crates/adapters/tests/`) — test infrastructure integrations. HTTP-based adapters use [wiremock](https://crates.io/crates/wiremock) for deterministic HTTP mocking. DynamoDB tests require DynamoDB Local.
+- **Adapter tests** (`crates/adapters/tests/`) — test infrastructure integrations. HTTP-based adapters use [wiremock](https://crates.io/crates/wiremock) for deterministic HTTP mocking. DynamoDB and KMS tests require floci.
 - **Server E2E tests** (`crates/server/tests/`) — spin up a full axum router with mock adapters and issue real HTTP requests.
 
 ### Writing tests
@@ -510,10 +511,10 @@ duplicate-version push.
 
 The `examples/aws-web/` directory contains a complete demo application (SvelteKit + CDK). For local development without AWS:
 
-1. Start DynamoDB Local:
+1. Start floci, a local AWS emulator that provides DynamoDB:
 
    ```bash
-   docker run -d -p 8000:8000 amazon/dynamodb-local
+   docker run -d -p 4566:4566 floci/floci
    ```
 
 2. Generate a local signing key:
@@ -522,7 +523,7 @@ The `examples/aws-web/` directory contains a complete demo application (SvelteKi
    openssl genpkey -algorithm ed25519 -out keys/dev.pem
    ```
 
-3. Create `config/local.toml` with `adapter = "local"` for key manager and DynamoDB pointed at `http://localhost:8000`.
+3. Create `config/local.toml` with `adapter = "local"` for key manager and DynamoDB pointed at `http://localhost:4566`.
 
 4. Run:
 

@@ -8,9 +8,14 @@
 use serde_json::{json, Value};
 
 /// Keys a `SessionSummary` may carry; `location` is omitted when none was recorded.
-pub const SUMMARY_KEYS: [&str; 7] = [
+pub const SUMMARY_KEYS: [&str; 12] = [
     "id",
     "provider",
+    "session_kind",
+    "audience",
+    "client_id",
+    "client_name",
+    "scopes",
     "user_agent",
     "ip_address",
     "location",
@@ -26,13 +31,19 @@ pub const FORBIDDEN_KEYS: [&str; 4] = [
     "refresh_token",
 ];
 
-/// A canonical response: one located session and one without a location.
+/// A canonical response: one located first-party session and one OAuth client
+/// session without a location.
 pub fn canonical_response() -> Value {
     json!({
         "sessions": [
             {
                 "id": "ses_AAAAAAAAAAAAAAAAAAAAAA",
                 "provider": "google",
+                "session_kind": "first_party",
+                "audience": "https://api.example.com",
+                "client_id": null,
+                "client_name": null,
+                "scopes": [],
                 "user_agent": "agent/1",
                 "ip_address": "203.0.113.9",
                 "location": { "city": "Cape Town", "region": "Western Cape", "country": "ZA" },
@@ -42,6 +53,11 @@ pub fn canonical_response() -> Value {
             {
                 "id": "ses_BBBBBBBBBBBBBBBBBBBBBB",
                 "provider": "google",
+                "session_kind": "oauth_client",
+                "audience": "https://mcp.example.com",
+                "client_id": "https://client.example.com/oauth/metadata.json",
+                "client_name": "Example Client",
+                "scopes": ["mcp:read"],
                 "user_agent": null,
                 "ip_address": null,
                 "created_at": "2026-11-04T10:00:00Z",
@@ -66,8 +82,39 @@ pub fn assert_listing_contract(body: &Value) {
                 "forbidden key {key}"
             );
         }
-        for required in ["id", "provider", "created_at", "expires_at"] {
+        for required in [
+            "id",
+            "provider",
+            "session_kind",
+            "audience",
+            "scopes",
+            "created_at",
+            "expires_at",
+        ] {
             assert!(entry.contains_key(required), "missing {required}");
+        }
+        let kind = entry["session_kind"]
+            .as_str()
+            .expect("session_kind is a string");
+        assert!(
+            ["first_party", "oauth_client"].contains(&kind),
+            "session_kind is first_party or oauth_client"
+        );
+        assert!(
+            !entry["audience"]
+                .as_str()
+                .expect("audience is a string")
+                .is_empty(),
+            "audience is never empty"
+        );
+        let scopes = entry["scopes"].as_array().expect("scopes is an array");
+        assert!(scopes.len() <= 64, "at most 64 scopes");
+        if kind == "first_party" {
+            assert!(scopes.is_empty(), "first-party sessions carry no scopes");
+            assert!(
+                entry["client_id"].is_null(),
+                "first-party client_id is null"
+            );
         }
         let id = entry["id"].as_str().expect("id is a string");
         let body = id.strip_prefix("ses_").expect("ses_ prefix");

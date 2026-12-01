@@ -29,9 +29,9 @@
 //!
 //! ```text
 //! #[tokio::test]
-//! #[ignore = "requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local"]
+//! #[ignore = "requires an AWS emulator: docker run -p 4566:4566 floci/floci"]
 //! async fn dynamodb_session_store_meets_sr1_through_sr5() {
-//!     let store = DynamoDbSessionStore::from_env().await.expect("dynamodb-local");
+//!     let store = DynamoDbSessionStore::from_env().await.expect("dynamodb emulator");
 //!     oidc_exchange_test_utils::session_contract::assert_full_conformance(
 //!         &store,
 //!         "dynamo-session-conformance",
@@ -60,11 +60,17 @@
 //! | [`assert_listing_returns_live_generations_newest_first`] | listing |
 //! | [`assert_location_round_trips_and_survives_rotation`] | location |
 //! | [`assert_bulk_revocation_returns_session_count`] | SR5 (bulk count) |
+//! | [`assert_multi_audience_fields_round_trip_and_survive_rotation`] | multi-audience binding |
+//! | [`assert_kind_filtered_revocation_is_isolated`] | SR5 (kind-filtered) |
+//! | [`assert_update_session_scopes_is_compare_and_swap`] | scope narrowing CAS |
+//! | [`assert_rotation_refused_after_scope_narrowing`] | SR2 (scope preservation) |
 
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use oidc_exchange_core::domain::{is_valid_family_id, RefreshResolution, Session, SessionLocation};
+use oidc_exchange_core::domain::{
+    is_valid_family_id, RefreshResolution, Session, SessionKind, SessionLocation,
+};
 use oidc_exchange_core::ports::SessionRepository;
 use oidc_exchange_core::secret::Secret;
 use sha2::{Digest, Sha256};
@@ -154,6 +160,11 @@ pub fn generation_session(
         ip_address: None,
         location: None,
         created_at,
+        session_kind: Default::default(),
+        audience: String::new(),
+        client_id: None,
+        client_name: None,
+        scopes: Vec::new(),
     }
 }
 
@@ -1171,4 +1182,502 @@ pub async fn assert_full_conformance<S: SessionRepository + Send + Sync + ?Sized
     assert_listing_returns_live_generations_newest_first(repo, &format!("{tag}:listing")).await;
     assert_location_round_trips_and_survives_rotation(repo, &format!("{tag}:location")).await;
     assert_bulk_revocation_returns_session_count(repo, &format!("{tag}:bulkcount")).await;
+    assert_multi_audience_fields_round_trip_and_survive_rotation(repo, &format!("{tag}:binding"))
+        .await;
+    assert_kind_filtered_revocation_is_isolated(repo, &format!("{tag}:bykind")).await;
+    assert_update_session_scopes_is_compare_and_swap(repo, &format!("{tag}:scopes")).await;
+    assert_rotation_refused_after_scope_narrowing(repo, &format!("{tag}:scoperace")).await;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-audience session binding
+// ---------------------------------------------------------------------------
+
+/// The resource URI multi-audience fixtures bind `oauth_client` families to.
+pub const FIXTURE_RESOURCE_URI: &str = "https://mcp.example.com";
+
+/// The client identifier multi-audience fixtures bind `oauth_client` families to.
+pub const FIXTURE_CLIENT_ID: &str = "https://client.example.com/oauth/metadata.json";
+
+/// A user id derived from `tag`, so suites sharing one physical backend never
+/// see each other's per-user state.
+pub fn fixture_user_id(tag: &str, label: &str) -> String {
+    format!(
+        "usr_{}",
+        &fixture_hash(&format!("{tag}:user:{label}"))[..16]
+    )
+}
+
+/// Turn a fixture generation into an `oauth_client` generation bound to
+/// [`FIXTURE_RESOURCE_URI`] and [`FIXTURE_CLIENT_ID`] with `scopes`.
+pub fn as_oauth_client(mut session: Session, scopes: &[&str]) -> Session {
+    session.session_kind = SessionKind::OauthClient;
+    session.audience = FIXTURE_RESOURCE_URI.to_string();
+    session.client_id = Some(FIXTURE_CLIENT_ID.to_string());
+    session.client_name = Some("Fixture Client".to_string());
+    session.scopes = scopes.iter().map(|s| s.to_string()).collect();
+    session
+}
+
+/// The successor of `live` at `generation`, inheriting every family field.
+fn successor_of(live: &Session, generation: u32, token_hash: String) -> Session {
+    let mut next = live.clone();
+    next.refresh_token_hash = Secret::new(token_hash);
+    next.generation = generation;
+    next.rotated_at = Some(live.created_at + chrono::Duration::seconds(generation as i64));
+    next
+}
+
+fn assert_binding_eq(actual: &Session, expected: &Session, context: &str) {
+    assert_eq!(
+        actual.session_kind, expected.session_kind,
+        "{context}: session_kind"
+    );
+    assert_eq!(actual.audience, expected.audience, "{context}: audience");
+    assert_eq!(actual.client_id, expected.client_id, "{context}: client_id");
+    assert_eq!(
+        actual.client_name, expected.client_name,
+        "{context}: client_name"
+    );
+    assert_eq!(actual.scopes, expected.scopes, "{context}: scopes");
+}
+
+async fn expect_live<S: SessionRepository + ?Sized>(
+    repo: &S,
+    hash: &str,
+    context: &str,
+) -> Session {
+    match repo.resolve_refresh_token(hash).await.expect("resolve") {
+        RefreshResolution::Live(session) => session,
+        other => panic!("{context}: expected Live, got {other:?}"),
+    }
+}
+
+async fn expect_unknown<S: SessionRepository + ?Sized>(repo: &S, hash: &str, context: &str) {
+    match repo.resolve_refresh_token(hash).await.expect("resolve") {
+        RefreshResolution::Unknown => {}
+        other => panic!("{context}: expected Unknown, got {other:?}"),
+    }
+}
+
+/// **Multi-audience binding.** `session_kind`, `audience`, `client_id`,
+/// `client_name`, and `scopes` round-trip through `store_refresh_token`,
+/// `resolve_refresh_token`, `get_session_by_refresh_token`, and
+/// `list_live_sessions`, and survive `rotate_refresh_token` (on both the live
+/// successor and the `Superseded` view). A first-party row written with the
+/// defaults reads back with them.
+pub async fn assert_multi_audience_fields_round_trip_and_survive_rotation<
+    S: SessionRepository + ?Sized,
+>(
+    repo: &S,
+    tag: &str,
+) {
+    let user = fixture_user_id(tag, "owner");
+    let chain = family_chain(tag, 0, &user);
+    let gen0 = as_oauth_client(chain.gen0.clone(), &["mcp:read", "mcp:write"]);
+    let gen1 = as_oauth_client(chain.gen1.clone(), &["mcp:read", "mcp:write"]);
+    repo.store_refresh_token(&gen0)
+        .await
+        .expect("store oauth gen0");
+
+    let live = expect_live(repo, gen0.refresh_token_hash.expose(), "oauth gen0").await;
+    assert_binding_eq(&live, &gen0, "resolve");
+    let got = repo
+        .get_session_by_refresh_token(&gen0.refresh_token_hash)
+        .await
+        .expect("get")
+        .expect("present");
+    assert_binding_eq(&got, &gen0, "get_session_by_refresh_token");
+    let listed = repo
+        .list_live_sessions(&user, capture_base_instant(), 50)
+        .await
+        .expect("list");
+    let listed = listed
+        .iter()
+        .find(|s| s.family_id == gen0.family_id)
+        .expect("listed");
+    assert_binding_eq(listed, &gen0, "list_live_sessions");
+
+    assert!(
+        repo.rotate_refresh_token(gen0.refresh_token_hash.expose(), &gen1)
+            .await
+            .expect("rotate"),
+        "rotation with unchanged scopes must win"
+    );
+    let live = expect_live(repo, gen1.refresh_token_hash.expose(), "oauth gen1").await;
+    assert_binding_eq(&live, &gen1, "rotated successor");
+    match repo
+        .resolve_refresh_token(gen0.refresh_token_hash.expose())
+        .await
+        .expect("resolve gen0")
+    {
+        RefreshResolution::Superseded { live, .. } => {
+            assert_binding_eq(&live, &gen1, "superseded view")
+        }
+        other => panic!("rotated gen0 must be Superseded, got {other:?}"),
+    }
+
+    // A first-party row with the defaults.
+    let fp_chain = family_chain(tag, 1, &user);
+    let fp = fp_chain.gen0.clone();
+    assert_eq!(fp.session_kind, SessionKind::FirstParty);
+    repo.store_refresh_token(&fp)
+        .await
+        .expect("store first-party");
+    let live = expect_live(repo, fp.refresh_token_hash.expose(), "first-party").await;
+    assert_binding_eq(&live, &fp, "first-party defaults");
+
+    repo.revoke_all_user_sessions(&user).await.expect("cleanup");
+}
+
+/// **SR5 (kind-filtered).** `revoke_user_sessions_by_kind` removes only the
+/// named user's live generations and retirement records of the given kind:
+/// rotated matching families count once, live-less matching families count
+/// `0` (but lose their retirement records), a repeated call returns `0`, and
+/// families and retirement records of the other kind and of other users stay
+/// intact. Default-kind (first-party) rows match only `FirstParty`.
+pub async fn assert_kind_filtered_revocation_is_isolated<S: SessionRepository + ?Sized>(
+    repo: &S,
+    tag: &str,
+) {
+    let user = fixture_user_id(tag, "owner");
+    let other = fixture_user_id(tag, "other");
+
+    // First-party: one plain, one rotated twice.
+    let fp_plain = family_chain(tag, 0, &user);
+    let fp_rot = family_chain(tag, 1, &user);
+    // OAuth: one plain, one rotated once, one live-less (rotated, then its
+    // live generation revoked).
+    let oc_plain = family_chain(tag, 2, &user);
+    let oc_rot = family_chain(tag, 3, &user);
+    let oc_orphan = family_chain(tag, 4, &user);
+    // Another user's OAuth family.
+    let oc_other = family_chain(tag, 5, &other);
+
+    let scopes = ["mcp:read"];
+    let oc = |s: &Session| as_oauth_client(s.clone(), &scopes);
+
+    repo.store_refresh_token(&fp_plain.gen0)
+        .await
+        .expect("store");
+    repo.store_refresh_token(&fp_rot.gen0).await.expect("store");
+    repo.store_refresh_token(&oc(&oc_plain.gen0))
+        .await
+        .expect("store");
+    repo.store_refresh_token(&oc(&oc_rot.gen0))
+        .await
+        .expect("store");
+    repo.store_refresh_token(&oc(&oc_orphan.gen0))
+        .await
+        .expect("store");
+    repo.store_refresh_token(&oc(&oc_other.gen0))
+        .await
+        .expect("store");
+
+    for (presented, next) in [(&fp_rot.gen0, &fp_rot.gen1), (&fp_rot.gen1, &fp_rot.gen2)] {
+        assert!(
+            repo.rotate_refresh_token(presented.refresh_token_hash.expose(), next)
+                .await
+                .expect("rotate fp"),
+            "first-party rotation must win"
+        );
+    }
+    assert!(
+        repo.rotate_refresh_token(oc_rot.gen0.refresh_token_hash.expose(), &oc(&oc_rot.gen1))
+            .await
+            .expect("rotate oc"),
+        "oauth rotation must win"
+    );
+    assert!(
+        repo.rotate_refresh_token(
+            oc_orphan.gen0.refresh_token_hash.expose(),
+            &oc(&oc_orphan.gen1)
+        )
+        .await
+        .expect("rotate orphan"),
+        "oauth rotation must win"
+    );
+    repo.revoke_session(&oc_orphan.gen1.refresh_token_hash)
+        .await
+        .expect("revoke orphan live");
+
+    let removed = repo
+        .revoke_user_sessions_by_kind(&user, SessionKind::OauthClient)
+        .await
+        .expect("revoke oauth");
+    assert_eq!(
+        removed, 2,
+        "oauth plain + oauth rotated (once); the live-less family is not counted"
+    );
+
+    // Every oauth generation of the user is gone, retired ones included.
+    for hash in [
+        oc_plain.gen0.refresh_token_hash.expose(),
+        oc_rot.gen0.refresh_token_hash.expose(),
+        oc_rot.gen1.refresh_token_hash.expose(),
+        oc_orphan.gen0.refresh_token_hash.expose(),
+        oc_orphan.gen1.refresh_token_hash.expose(),
+    ] {
+        expect_unknown(repo, hash, "oauth generation after kind revocation").await;
+    }
+    // First-party families and their retirement records survive.
+    expect_live(repo, fp_plain.gen0.refresh_token_hash.expose(), "fp plain").await;
+    expect_live(
+        repo,
+        fp_rot.gen2.refresh_token_hash.expose(),
+        "fp rotated live",
+    )
+    .await;
+    match repo
+        .resolve_refresh_token(fp_rot.gen0.refresh_token_hash.expose())
+        .await
+        .expect("resolve fp gen0")
+    {
+        RefreshResolution::Retired { .. } => {}
+        other => panic!("first-party retirement record must survive, got {other:?}"),
+    }
+    match repo
+        .resolve_refresh_token(fp_rot.gen1.refresh_token_hash.expose())
+        .await
+        .expect("resolve fp gen1")
+    {
+        RefreshResolution::Superseded { .. } => {}
+        other => panic!("first-party retirement record must survive, got {other:?}"),
+    }
+    // Another user's oauth family survives.
+    expect_live(
+        repo,
+        oc_other.gen0.refresh_token_hash.expose(),
+        "other user",
+    )
+    .await;
+
+    assert_eq!(
+        repo.revoke_user_sessions_by_kind(&user, SessionKind::OauthClient)
+            .await
+            .expect("repeat"),
+        0,
+        "a repeated call removes nothing"
+    );
+
+    let removed = repo
+        .revoke_user_sessions_by_kind(&user, SessionKind::FirstParty)
+        .await
+        .expect("revoke first-party");
+    assert_eq!(removed, 2, "first-party plain + rotated (once)");
+    for hash in [
+        fp_plain.gen0.refresh_token_hash.expose(),
+        fp_rot.gen0.refresh_token_hash.expose(),
+        fp_rot.gen1.refresh_token_hash.expose(),
+        fp_rot.gen2.refresh_token_hash.expose(),
+    ] {
+        expect_unknown(repo, hash, "first-party generation after kind revocation").await;
+    }
+    assert_eq!(
+        repo.revoke_user_sessions_by_kind(&user, SessionKind::FirstParty)
+            .await
+            .expect("repeat"),
+        0
+    );
+    expect_live(
+        repo,
+        oc_other.gen0.refresh_token_hash.expose(),
+        "other user",
+    )
+    .await;
+    assert_eq!(
+        repo.revoke_user_sessions_by_kind(&other, SessionKind::FirstParty)
+            .await
+            .expect("other user first-party"),
+        0,
+        "an oauth family never matches FirstParty"
+    );
+    assert_eq!(
+        repo.revoke_user_sessions_by_kind(&other, SessionKind::OauthClient)
+            .await
+            .expect("other user oauth"),
+        1
+    );
+}
+
+/// **Scope narrowing CAS.** `update_session_scopes` replaces the live
+/// generation's scopes and returns `true` only when hash, family, and the
+/// expected scopes all match; any mismatch (wrong hash, wrong family, a
+/// retired hash, stale expected scopes) returns `false` and changes nothing.
+/// Of two concurrent narrowings from the same expected set, exactly one wins.
+pub async fn assert_update_session_scopes_is_compare_and_swap<S: SessionRepository + ?Sized>(
+    repo: &S,
+    tag: &str,
+) {
+    let user = fixture_user_id(tag, "owner");
+    let chain = family_chain(tag, 0, &user);
+    let other_family = family_chain(tag, 1, &user).family_id;
+    let to_vec = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let abc = to_vec(&["a", "b", "c"]);
+    let ab = to_vec(&["a", "b"]);
+    let gen0 = as_oauth_client(chain.gen0.clone(), &["a", "b", "c"]);
+    repo.store_refresh_token(&gen0).await.expect("store");
+    let hash = gen0.refresh_token_hash.clone();
+
+    assert!(
+        repo.update_session_scopes(&hash, &gen0.family_id, &abc, &ab)
+            .await
+            .expect("narrow"),
+        "matching CAS must apply"
+    );
+    let live = expect_live(repo, hash.expose(), "after narrowing").await;
+    assert_eq!(live.scopes, ab);
+    assert_eq!(
+        live.session_kind,
+        SessionKind::OauthClient,
+        "other fields untouched"
+    );
+    assert_eq!(live.audience, FIXTURE_RESOURCE_URI);
+
+    let a = to_vec(&["a"]);
+    assert!(
+        !repo
+            .update_session_scopes(&hash, &gen0.family_id, &abc, &a)
+            .await
+            .expect("stale expected"),
+        "stale expected scopes must not apply"
+    );
+    assert!(
+        !repo
+            .update_session_scopes(&hash, &other_family, &ab, &a)
+            .await
+            .expect("wrong family"),
+        "a wrong family must not apply"
+    );
+    let unknown = Secret::new(fixture_hash(&format!("{tag}:never-stored")));
+    assert!(
+        !repo
+            .update_session_scopes(&unknown, &gen0.family_id, &ab, &a)
+            .await
+            .expect("unknown hash"),
+        "an unknown hash must not apply"
+    );
+    assert_eq!(
+        expect_live(repo, hash.expose(), "after refused CAS")
+            .await
+            .scopes,
+        ab,
+        "refused CAS calls leave the store unchanged"
+    );
+
+    // Two concurrent narrowings from the same expected set: exactly one wins.
+    let only_a = to_vec(&["a"]);
+    let only_b = to_vec(&["b"]);
+    let (first, second) = timeout(RACE_JOIN_TIMEOUT, async {
+        tokio::join!(
+            repo.update_session_scopes(&hash, &gen0.family_id, &ab, &only_a),
+            repo.update_session_scopes(&hash, &gen0.family_id, &ab, &only_b),
+        )
+    })
+    .await
+    .expect("concurrent narrowings must complete");
+    let (first, second) = (first.expect("first"), second.expect("second"));
+    assert!(first ^ second, "exactly one concurrent narrowing must win");
+    let winner = if first { &only_a } else { &only_b };
+    assert_eq!(
+        &expect_live(repo, hash.expose(), "after race").await.scopes,
+        winner
+    );
+
+    // After rotation the old hash is retired: narrowing through it fails.
+    let gen1 = successor_of(
+        &expect_live(repo, hash.expose(), "pre-rotation").await,
+        1,
+        chain.gen1.refresh_token_hash.expose().clone(),
+    );
+    assert!(
+        repo.rotate_refresh_token(hash.expose(), &gen1)
+            .await
+            .expect("rotate"),
+        "rotation with the stored scopes must win"
+    );
+    assert!(
+        !repo
+            .update_session_scopes(&hash, &gen0.family_id, winner, &[])
+            .await
+            .expect("retired hash"),
+        "a retired hash is not live"
+    );
+    assert!(
+        repo.update_session_scopes(&gen1.refresh_token_hash, &gen0.family_id, winner, &[])
+            .await
+            .expect("narrow to empty"),
+        "narrowing to the empty set is allowed"
+    );
+    assert!(
+        expect_live(repo, gen1.refresh_token_hash.expose(), "emptied")
+            .await
+            .scopes
+            .is_empty()
+    );
+
+    repo.revoke_all_user_sessions(&user).await.expect("cleanup");
+}
+
+/// **SR2 (scope preservation).** A rotation prepared from scopes read before
+/// a concurrent narrowing must lose: `rotate_refresh_token` returns `false`
+/// and leaves the store byte-identical (the narrowed live generation still
+/// live, no retirement record, no replacement), and a retry carrying the
+/// narrowed scopes then wins.
+pub async fn assert_rotation_refused_after_scope_narrowing<S: SessionRepository + ?Sized>(
+    repo: &S,
+    tag: &str,
+) {
+    let user = fixture_user_id(tag, "owner");
+    let chain = family_chain(tag, 0, &user);
+    let gen0 = as_oauth_client(chain.gen0.clone(), &["a", "b"]);
+    repo.store_refresh_token(&gen0).await.expect("store");
+
+    // The refresh flow read `[a, b]` and prepared its replacement...
+    let stale_gen1 = as_oauth_client(chain.gen1.clone(), &["a", "b"]);
+    // ...but an operator narrowed the family first.
+    let narrowed = vec!["a".to_string()];
+    assert!(
+        repo.update_session_scopes(
+            &gen0.refresh_token_hash,
+            &gen0.family_id,
+            &gen0.scopes,
+            &narrowed
+        )
+        .await
+        .expect("narrow"),
+        "narrowing must apply"
+    );
+
+    assert!(
+        !repo
+            .rotate_refresh_token(gen0.refresh_token_hash.expose(), &stale_gen1)
+            .await
+            .expect("stale rotate"),
+        "a rotation carrying pre-narrowing scopes must lose the CAS"
+    );
+    let live = expect_live(repo, gen0.refresh_token_hash.expose(), "after lost CAS").await;
+    assert_eq!(live.scopes, narrowed, "the narrowing must survive");
+    expect_unknown(
+        repo,
+        stale_gen1.refresh_token_hash.expose(),
+        "the losing replacement must not be installed",
+    )
+    .await;
+
+    let gen1 = as_oauth_client(chain.gen1.clone(), &["a"]);
+    assert!(
+        repo.rotate_refresh_token(gen0.refresh_token_hash.expose(), &gen1)
+            .await
+            .expect("retry rotate"),
+        "a retry carrying the narrowed scopes must win"
+    );
+    assert_eq!(
+        expect_live(repo, gen1.refresh_token_hash.expose(), "retried")
+            .await
+            .scopes,
+        narrowed
+    );
+
+    repo.revoke_all_user_sessions(&user).await.expect("cleanup");
 }

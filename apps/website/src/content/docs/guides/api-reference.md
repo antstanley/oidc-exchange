@@ -39,6 +39,8 @@ grant_type=authorization_code
 | `provider` | Yes | Provider name as configured (e.g., `google`, `apple`) |
 | `redirect_uri` | Yes | The redirect URI used in the original authorization request |
 
+The exchange grants always create a first-party session bound to `[token].audience`. A `resource` parameter on either exchange grant is rejected with `invalid_target`; `client_id` or `scope` is rejected with `invalid_request`.
+
 **Response (200 OK):**
 
 ```json
@@ -70,6 +72,9 @@ grant_type=refresh_token
 |---|---|---|
 | `grant_type` | Yes | Must be `refresh_token` |
 | `refresh_token` | Yes | The refresh token from a previous exchange |
+| `resource` | No | RFC 8707 resource indicator. When present it must equal the session's bound audience, otherwise `invalid_target`. Omit it to reuse the bound audience. |
+| `client_id` | OAuth client sessions only | Required for an `oauth_client` session and must equal the session's `client_id`. Rejected (`invalid_grant`) on a first-party session. |
+| `scope` | No | Space-delimited subset of the session's granted scopes, to mint a narrower access token. Malformed values, or any scope not granted (or no longer allowed by the resource profile), are rejected with `invalid_scope`. Any `scope` on a first-party session is rejected. |
 
 **Response (200 OK):**
 
@@ -83,6 +88,10 @@ grant_type=refresh_token
 ```
 
 By default (`[token] refresh_rotation = true`), each refresh rotates the token: the response carries a new `refresh_token`, the presented token is retired, and re-presenting a retired token is rejected as reuse (a short grace window covers a retried request). Setting `[token] refresh_rotation = false` is the only opt-out; it returns no new `refresh_token` and keeps the presented token valid until it expires or is revoked.
+
+Each session is bound for its whole life to one audience: first-party sessions to `[token].audience`, OAuth client sessions to one [`[oauth21.resources.<name>]`](/guides/configuration/#oauth-21-resource-profiles) URI. A refresh can never switch audience, and a failed binding check rotates nothing. Every access token carries a single `aud` string. Tokens for an OAuth client session also carry `client_id`, a `ses_…` `sid`, and a space-delimited `scope` when any scopes are granted; the refresh response then includes the same `scope` field. A `scope` parameter narrows only the returned access token; the session keeps its granted scopes.
+
+**Compatibility:** `resource`, `client_id`, and `scope` were previously ignored on every grant. A first-party caller that sends any of them is now rejected: on the exchange grants as described above, and on `refresh_token` with `invalid_grant` (`client_id`), `invalid_scope` (`scope`), or `invalid_target` (a `resource` other than `[token].audience`). Callers that send none of them see no change.
 
 ### POST /token (direct ID-token assertion)
 
@@ -224,8 +233,9 @@ shared_secret = "${INTERNAL_API_SECRET}"
 | PATCH | `/internal/users/{id}` | Update a user |
 | DELETE | `/internal/users/{id}` | Soft-delete a user (revokes all sessions) |
 | GET | `/internal/users/{id}/sessions` | List the user's live sessions, newest first, at most 50 (404 for an unknown or soft-deleted user) |
-| DELETE | `/internal/users/{id}/sessions` | Revoke all of the user's live sessions; returns `{ "sessions_revoked": <n> }` (404 for an unknown or soft-deleted user) |
+| DELETE | `/internal/users/{id}/sessions` | Revoke all of the user's live sessions, or only one kind with `?session_kind=first_party\|oauth_client`; returns `{ "sessions_revoked": <n> }` (400 for an invalid `session_kind`, 404 for an unknown or soft-deleted user) |
 | DELETE | `/internal/users/{id}/sessions/{sessionId}` | Revoke one live session by the `ses_…` id the list returned; `204` (404 for an unknown or soft-deleted user, or an id that is not one of that user's live sessions) |
+| PATCH | `/internal/users/{id}/sessions/{sessionId}/scopes` | Permanently narrow an OAuth client session's granted scopes; returns the updated session |
 | GET | `/internal/users/{id}/claims` | Get a user's private claims |
 | PUT | `/internal/users/{id}/claims` | Replace all of a user's private claims |
 | PATCH | `/internal/users/{id}/claims` | Merge into a user's private claims |
@@ -234,9 +244,12 @@ shared_secret = "${INTERNAL_API_SECRET}"
 ### GET /internal/users/{id}/sessions
 
 Returns `{ "sessions": [...] }`, one entry per live refresh-token family. Each entry has an
-opaque `id` (`ses_…`, stable across rotation), `provider`, `user_agent`, `ip_address`,
-`created_at`, `expires_at`, and a `location` (`city`, `region`, `country`) that is omitted
-when none was recorded. Refresh-token hashes, device ids, and family ids are never returned.
+opaque `id` (`ses_…`, stable across rotation), `provider`, `session_kind` (`first_party` or
+`oauth_client`), `audience` (the session's bound `aud`), `client_id` and `client_name` (`null`
+for first-party sessions), `scopes` (`[]` for first-party sessions), `user_agent`,
+`ip_address`, `created_at`, `expires_at`, and a `location` (`city`, `region`, `country`) that
+is omitted when none was recorded. Refresh-token hashes, device ids, and family ids are never
+returned.
 See [Session location](/guides/configuration/#session-location) for how locations are recorded.
 
 ### DELETE /internal/users/{id}/sessions/{sessionId}
@@ -253,10 +266,32 @@ Revokes every live session of the user and answers `200 { "sessions_revoked": <n
 stays active. Repeating the call returns `{ "sessions_revoked": 0 }`. If the user has more than 50
 live sessions, this is the way to clear the ones beyond the list window.
 
+Add `?session_kind=first_party` or `?session_kind=oauth_client` to revoke only sessions of that
+kind, leaving the other kind intact. Any other value (including an empty one) is `400
+invalid_request`, checked before the user is looked up.
+
 Both routes record an operator-attributed audit event (`SessionRevoked` with
-`detail.session_id`; `AllSessionsRevoked` with `detail.sessions_revoked`). Revocation ends
-refresh-token families only: access tokens issued before the call stay valid until they expire,
-exactly as with `POST /revoke`.
+`detail.session_id`; `AllSessionsRevoked` with `detail.sessions_revoked`, plus
+`detail.session_kind` when filtered). Revocation ends refresh-token families only: access tokens
+issued before the call stay valid until they expire, exactly as with `POST /revoke`.
+
+### PATCH /internal/users/{id}/sessions/{sessionId}/scopes
+
+Permanently narrows the granted scopes of one live `oauth_client` session. The body is the new
+scope set, which must be a subset of the scopes the session holds now (`[]` removes them all):
+
+```json
+{ "scopes": ["mcp:read"] }
+```
+
+Answers `200` with the updated session entry. The narrowed scopes apply from the session's next
+refresh; access tokens already issued stay valid until they expire. A body equal to the current
+scopes is a `200` no-op. Errors: `400 invalid_request` for a first-party session, malformed scope
+syntax, more than 64 scopes, or any scope not already granted; `404` for an unknown or
+soft-deleted user or an id that is not one of that user's live sessions; `409 conflict` if
+concurrent refreshes or narrowings keep winning the race. A successful change records an
+operator-attributed `SessionScopesNarrowed` audit event with the previous, new, and removed
+scopes.
 
 ### POST /internal/users
 
@@ -331,6 +366,8 @@ All error responses follow the OAuth 2.0 error format (RFC 6749 Section 5.2):
 |---|---|---|
 | `invalid_grant` | 400 | Expired or invalid authorization code or refresh token |
 | `invalid_request` | 400 | Missing required parameter or unknown provider |
+| `invalid_target` | 400 | `resource` sent on an exchange grant, or on refresh a `resource` that does not match the session's audience (or whose resource profile was removed) |
+| `invalid_scope` | 400 | `scope` on refresh is malformed or exceeds the session's granted scopes |
 | `unsupported_grant_type` | 400 | Unknown or empty `grant_type`, or an `id_token` field when the direct grant is disabled |
 | `invalid_token` | 401 | Malformed or expired token |
 | `unauthorized` | 401 | Missing or invalid authentication |

@@ -873,6 +873,26 @@ impl SessionRepository for SingleUseFailRepo {
     async fn revoke_all_user_sessions(&self, user_id: &str) -> Result<u64> {
         self.inner.revoke_all_user_sessions(user_id).await
     }
+    async fn revoke_user_sessions_by_kind(
+        &self,
+        user_id: &str,
+        session_kind: oidc_exchange_core::domain::SessionKind,
+    ) -> Result<u64> {
+        self.inner
+            .revoke_user_sessions_by_kind(user_id, session_kind)
+            .await
+    }
+    async fn update_session_scopes(
+        &self,
+        token_hash: &oidc_exchange_core::Secret<String>,
+        family_id: &str,
+        expected_scopes: &[String],
+        new_scopes: &[String],
+    ) -> Result<bool> {
+        self.inner
+            .update_session_scopes(token_hash, family_id, expected_scopes, new_scopes)
+            .await
+    }
 
     async fn list_live_sessions(
         &self,

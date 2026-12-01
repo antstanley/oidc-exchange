@@ -4,8 +4,8 @@ use std::future::Future;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use oidc_exchange_core::domain::{
-    is_valid_family_id, NewUser, RefreshResolution, RetiredRefreshToken, Session, User, UserPatch,
-    UserStatus,
+    is_valid_family_id, NewUser, RefreshResolution, RetiredRefreshToken, Session, SessionKind,
+    User, UserPatch, UserStatus,
 };
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
@@ -57,7 +57,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     user_agent          TEXT,
     ip_address          TEXT,
     location            JSONB,
-    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    session_kind        TEXT NOT NULL DEFAULT 'first_party',
+    audience            TEXT NOT NULL DEFAULT '',
+    client_id           TEXT,
+    client_name         TEXT,
+    scopes              JSONB NOT NULL DEFAULT '[]'::jsonb
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions (user_id);
@@ -71,14 +76,28 @@ ALTER TABLE sessions ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS rotated_at TIMESTAMPTZ;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS location JSONB;
 
+-- Multi-audience session binding. Legacy rows read back as a first-party session with
+-- an empty stored audience (resolved in core to `[token].audience`), no client, and no
+-- scopes.
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS session_kind TEXT NOT NULL DEFAULT 'first_party';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS audience TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS client_id TEXT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS client_name TEXT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS scopes JSONB NOT NULL DEFAULT '[]'::jsonb;
+
 CREATE TABLE IF NOT EXISTS retired_refresh_tokens (
     refresh_token_hash  TEXT PRIMARY KEY,
     family_id           TEXT NOT NULL,
     user_id             TEXT NOT NULL,
     successor_hash      TEXT NOT NULL,
+    session_kind        TEXT NOT NULL DEFAULT 'first_party',
     retired_at          TIMESTAMPTZ NOT NULL,
     expires_at          TIMESTAMPTZ NOT NULL
 );
+
+-- A `retired_refresh_tokens` table that predates `session_kind`: older records are
+-- first-party.
+ALTER TABLE retired_refresh_tokens ADD COLUMN IF NOT EXISTS session_kind TEXT NOT NULL DEFAULT 'first_party';
 
 CREATE INDEX IF NOT EXISTS idx_retired_family ON retired_refresh_tokens (family_id);
 CREATE INDEX IF NOT EXISTS idx_retired_expires_at ON retired_refresh_tokens (expires_at);
@@ -184,6 +203,19 @@ fn is_insufficient_privilege_code(code: Option<&str>) -> bool {
     code == Some(INSUFFICIENT_PRIVILEGE_SQLSTATE)
 }
 
+/// The multi-audience `(table, column)` pairs [`MIGRATIONS`] adds and the
+/// [`migration_invariants_hold`] probe requires: without them every session
+/// read and write in this module fails, so a schema missing any of them must
+/// not be accepted on the degraded `42501` path.
+const MULTI_AUDIENCE_COLUMNS: [(&str, &str); 6] = [
+    ("sessions", "session_kind"),
+    ("sessions", "audience"),
+    ("sessions", "client_id"),
+    ("sessions", "client_name"),
+    ("sessions", "scopes"),
+    ("retired_refresh_tokens", "session_kind"),
+];
+
 /// Builds the Postgres connection pool and, unless `run_migrations` is `false`, executes the
 /// adapter's idempotent [`MIGRATIONS`] DDL before returning — mirroring the SQLite adapter's
 /// `create_pool`. `MIGRATIONS` is a multi-statement block, which Postgres refuses to accept as
@@ -195,7 +227,8 @@ fn is_insufficient_privilege_code(code: Option<&str>) -> bool {
 /// A migration failure whose database error carries [`INSUFFICIENT_PRIVILEGE_SQLSTATE`]
 /// (`42501`, the role lacks DDL rights) degrades only after a probe proves the pre-provisioned
 /// schema provides every invariant established by [`MIGRATIONS`]: the `users` and `sessions`
-/// tables, the unique partial `idx_users_external_id_provider` index, and `users.version`.
+/// tables, the unique partial `idx_users_external_id_provider` index, `users.version`, and
+/// the multi-audience columns ([`MULTI_AUDIENCE_COLUMNS`]).
 /// Every missing, malformed, or unreadable probe result returns the *original* migration error.
 /// Every other migration error fails fast unchanged.
 async fn migration_invariants_hold(pool: &PgPool) -> bool {
@@ -217,9 +250,27 @@ async fn migration_invariants_hold(pool: &PgPool) -> bool {
               AND column_definition.attname = 'version' \
               AND column_definition.attnum > 0 \
               AND NOT column_definition.attisdropped \
-        ) AS users_version_exists";
+        ) AS users_version_exists, \
+        ( \
+            SELECT count(*) \
+            FROM unnest($1::text[], $2::text[]) AS required(table_name, column_name) \
+            WHERE NOT EXISTS ( \
+                SELECT 1 \
+                FROM pg_attribute column_definition \
+                WHERE column_definition.attrelid = to_regclass(required.table_name) \
+                  AND column_definition.attname = required.column_name \
+                  AND column_definition.attnum > 0 \
+                  AND NOT column_definition.attisdropped \
+            ) \
+        ) AS missing_multi_audience_columns";
 
-    let Ok(row) = sqlx::query(INVARIANT_PROBE).fetch_one(pool).await else {
+    let (tables, columns): (Vec<&str>, Vec<&str>) = MULTI_AUDIENCE_COLUMNS.iter().copied().unzip();
+    let Ok(row) = sqlx::query(INVARIANT_PROBE)
+        .bind(tables)
+        .bind(columns)
+        .fetch_one(pool)
+        .await
+    else {
         return false;
     };
 
@@ -237,8 +288,17 @@ async fn migration_invariants_hold(pool: &PgPool) -> bool {
     let Ok(users_version_exists) = row.try_get::<bool, _>("users_version_exists") else {
         return false;
     };
+    let Ok(missing_multi_audience_columns) =
+        row.try_get::<i64, _>("missing_multi_audience_columns")
+    else {
+        return false;
+    };
 
-    users_exists && sessions_exists && external_id_provider_index_valid && users_version_exists
+    users_exists
+        && sessions_exists
+        && external_id_provider_index_valid
+        && users_version_exists
+        && missing_multi_audience_columns == 0
 }
 
 pub async fn create_pool(
@@ -392,7 +452,42 @@ fn row_to_session(row: &sqlx::postgres::PgRow) -> Result<Session> {
         created_at: row
             .try_get("created_at")
             .map_err(PostgresRepository::store_err)?,
+        session_kind: decode_session_kind(
+            row.try_get::<&str, _>("session_kind")
+                .map_err(PostgresRepository::store_err)?,
+        )?,
+        audience: row
+            .try_get("audience")
+            .map_err(PostgresRepository::store_err)?,
+        client_id: row
+            .try_get("client_id")
+            .map_err(PostgresRepository::store_err)?,
+        client_name: row
+            .try_get("client_name")
+            .map_err(PostgresRepository::store_err)?,
+        scopes: serde_json::from_value(
+            row.try_get::<Value, _>("scopes")
+                .map_err(PostgresRepository::store_err)?,
+        )
+        .map_err(|e| Error::StoreError {
+            detail: format!("failed to parse session scopes: {e}"),
+        })?,
     })
+}
+
+/// Parse a stored `session_kind`. The column is `NOT NULL DEFAULT
+/// 'first_party'`, so an unrecognized spelling is corruption, not absence.
+fn decode_session_kind(value: &str) -> Result<SessionKind> {
+    SessionKind::parse(value).ok_or_else(|| Error::StoreError {
+        detail: format!("unknown session_kind: {value:?}"),
+    })
+}
+
+/// Encode `scopes` as a `jsonb` array of strings. `jsonb` equality is
+/// element-wise and order-sensitive, which is exactly the port's equality for
+/// the canonical (deduplicated, sorted) scope lists.
+fn scopes_to_jsonb(scopes: &[String]) -> Value {
+    Value::Array(scopes.iter().cloned().map(Value::String).collect())
 }
 
 fn row_to_retired(row: &sqlx::postgres::PgRow) -> Result<RetiredRefreshToken> {
@@ -418,6 +513,10 @@ fn row_to_retired(row: &sqlx::postgres::PgRow) -> Result<RetiredRefreshToken> {
         expires_at: row
             .try_get("expires_at")
             .map_err(PostgresRepository::store_err)?,
+        session_kind: decode_session_kind(
+            row.try_get::<&str, _>("session_kind")
+                .map_err(PostgresRepository::store_err)?,
+        )?,
     })
 }
 
@@ -453,6 +552,7 @@ fn retirement_record(
             reuse_retention_secs,
             replacement.expires_at,
         ),
+        session_kind: live.session_kind,
     }
 }
 
@@ -482,14 +582,17 @@ where
          expires_at = EXCLUDED.expires_at, rotated_at = EXCLUDED.rotated_at, \
          device_id = EXCLUDED.device_id, user_agent = EXCLUDED.user_agent, \
          ip_address = EXCLUDED.ip_address, created_at = EXCLUDED.created_at, \
-         location = EXCLUDED.location"
+         location = EXCLUDED.location, session_kind = EXCLUDED.session_kind, \
+         audience = EXCLUDED.audience, client_id = EXCLUDED.client_id, \
+         client_name = EXCLUDED.client_name, scopes = EXCLUDED.scopes"
     } else {
         ""
     };
 
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO sessions (refresh_token_hash, user_id, family_id, generation, provider, expires_at, rotated_at, device_id, user_agent, ip_address, created_at, location) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) {conflict_clause}"
+        "INSERT INTO sessions (refresh_token_hash, user_id, family_id, generation, provider, expires_at, rotated_at, device_id, user_agent, ip_address, created_at, location, \
+         session_kind, audience, client_id, client_name, scopes) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) {conflict_clause}"
     )))
     .bind(session.refresh_token_hash.expose())
     .bind(&session.user_id)
@@ -503,6 +606,11 @@ where
     .bind(&session.ip_address)
     .bind(session.created_at)
     .bind(location_json)
+    .bind(session.session_kind.as_str())
+    .bind(&session.audience)
+    .bind(&session.client_id)
+    .bind(&session.client_name)
+    .bind(scopes_to_jsonb(&session.scopes))
     .execute(executor)
     .await
     .map_err(PostgresRepository::store_err)?;
@@ -839,10 +947,12 @@ impl SessionRepository for PostgresRepository {
 
     /// One `BEGIN … COMMIT` performing all rotation effects — delete the live
     /// row, write the retirement record, install the replacement — conditioned
-    /// on the live row still existing (SR2/SR3/SR4). The condition is the
-    /// delete's affected-row count: zero rows means a concurrent redemption
-    /// moved the live generation first (Postgres READ COMMITTED evaluates each
-    /// statement against the latest committed snapshot), so the transaction
+    /// on the live row still existing with its stored `scopes` equal to
+    /// `replacement.scopes` (SR2/SR3/SR4). The condition is the delete's
+    /// affected-row count: zero rows means a concurrent redemption moved the
+    /// live generation first, or a concurrent `update_session_scopes` narrowed
+    /// it after the caller read it (Postgres READ COMMITTED re-evaluates the
+    /// `WHERE` against the latest committed row version), so the transaction
     /// rolls back having written nothing and this returns `false`.
     ///
     /// A live row carrying the empty-family sentinel is a pre-rotation legacy
@@ -893,14 +1003,18 @@ impl SessionRepository for PostgresRepository {
             "rotate_refresh_token: user mismatch between live and replacement"
         );
 
-        let deleted = sqlx::query("DELETE FROM sessions WHERE refresh_token_hash = $1")
-            .bind(live_hash)
-            .execute(&mut *tx)
-            .await
-            .map_err(Self::store_err)?;
+        let deleted =
+            sqlx::query("DELETE FROM sessions WHERE refresh_token_hash = $1 AND scopes = $2")
+                .bind(live_hash)
+                .bind(scopes_to_jsonb(&replacement.scopes))
+                .execute(&mut *tx)
+                .await
+                .map_err(Self::store_err)?;
         if deleted.rows_affected() == 0 {
-            // The row the SELECT observed was concurrently removed and the
-            // delete lost the race; the transaction must still roll back.
+            // The row the SELECT observed was concurrently removed, or its
+            // stored scopes no longer match the replacement's (a narrowing
+            // landed after the caller read it); the transaction must still
+            // roll back.
             tx.rollback().await.map_err(Self::store_err)?;
             return Ok(false);
         }
@@ -915,8 +1029,8 @@ impl SessionRepository for PostgresRepository {
                 now,
             );
             sqlx::query(
-                "INSERT INTO retired_refresh_tokens (refresh_token_hash, family_id, user_id, successor_hash, retired_at, expires_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                "INSERT INTO retired_refresh_tokens (refresh_token_hash, family_id, user_id, successor_hash, retired_at, expires_at, session_kind) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
             )
             .bind(&record.refresh_token_hash)
             .bind(&record.family_id)
@@ -924,6 +1038,7 @@ impl SessionRepository for PostgresRepository {
             .bind(&record.successor_hash)
             .bind(record.retired_at)
             .bind(record.expires_at)
+            .bind(record.session_kind.as_str())
             .execute(&mut *tx)
             .await
             .map_err(Self::store_err)?;
@@ -1032,6 +1147,74 @@ impl SessionRepository for PostgresRepository {
         tx.commit().await.map_err(Self::store_err)?;
 
         Ok(live.rows_affected())
+    }
+
+    /// [`revoke_all_user_sessions`](Self::revoke_all_user_sessions) scoped to
+    /// one `session_kind`: the user's matching live rows and retained
+    /// retirement records leave in one transaction, the other kind's stay.
+    /// Pre-migration rows and pre-rotation (NULL `family_id`) rows carry the
+    /// column default `'first_party'`, so they match `FirstParty` only.
+    #[instrument(skip(self), fields(user_id, session_kind = %session_kind))]
+    async fn revoke_user_sessions_by_kind(
+        &self,
+        user_id: &str,
+        session_kind: SessionKind,
+    ) -> Result<u64> {
+        assert!(
+            !user_id.is_empty(),
+            "revoke_user_sessions_by_kind: user_id must not be empty"
+        );
+
+        let mut tx = self.pool.begin().await.map_err(Self::store_err)?;
+        // One live row per family (or one pre-rotation row), so rows removed
+        // from `sessions` is the session count; retirement records are not counted.
+        let live = sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND session_kind = $2")
+            .bind(user_id)
+            .bind(session_kind.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(Self::store_err)?;
+        sqlx::query("DELETE FROM retired_refresh_tokens WHERE user_id = $1 AND session_kind = $2")
+            .bind(user_id)
+            .bind(session_kind.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(Self::store_err)?;
+        tx.commit().await.map_err(Self::store_err)?;
+
+        Ok(live.rows_affected())
+    }
+
+    /// Single conditional `UPDATE`: the write lands only on the live row
+    /// `(token_hash, family_id)` whose stored `scopes` still equal
+    /// `expected_scopes` (`jsonb` equality). Under READ COMMITTED a second
+    /// concurrent narrowing blocks on the first's row lock and then
+    /// re-evaluates its `WHERE` against the updated row, so of two narrowings
+    /// from the same expected set exactly one matches.
+    // The digest argument is skipped explicitly; unlike the lookup/revoke
+    // spans this one declares no `token_hash` schema field — `family_id`
+    // identifies the family being narrowed.
+    #[instrument(skip(self, token_hash, expected_scopes, new_scopes), fields(family_id))]
+    async fn update_session_scopes(
+        &self,
+        token_hash: &Secret<String>,
+        family_id: &str,
+        expected_scopes: &[String],
+        new_scopes: &[String],
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE sessions SET scopes = $1 \
+             WHERE refresh_token_hash = $2 AND family_id = $3 AND scopes = $4",
+        )
+        .bind(scopes_to_jsonb(new_scopes))
+        .bind(token_hash.expose())
+        .bind(family_id)
+        .bind(scopes_to_jsonb(expected_scopes))
+        .execute(&self.pool)
+        .await
+        .map_err(Self::store_err)?;
+
+        Ok(result.rows_affected() == 1)
     }
 
     #[instrument(skip(self))]
@@ -1859,8 +2042,8 @@ mod tests {
     // -----------------------------------------------------------------
 
     /// The migration-invariant probe must accept precisely the schema that `MIGRATIONS`
-    /// guarantees: both tables, a unique partial identity index, and the optimistic-locking
-    /// `version` column. This test requires a local Postgres service via `DATABASE_URL`.
+    /// guarantees: both tables, a unique partial identity index, the optimistic-locking
+    /// `version` column, and each of the six multi-audience columns. This test requires a local Postgres service via `DATABASE_URL`.
     #[tokio::test]
     async fn migration_invariant_probe_rejects_incomplete_or_wrong_indexes() {
         let Ok(base_url) = std::env::var("DATABASE_URL") else {
@@ -1962,6 +2145,29 @@ mod tests {
             !migration_invariants_hold(&pool).await,
             "a schema without users.version must fail the probe"
         );
+
+        // Each multi-audience column is required on its own: a schema migrated
+        // out of band up to (but not including) this change must not pass.
+        for (table, column) in MULTI_AUDIENCE_COLUMNS {
+            sqlx::raw_sql(MIGRATIONS)
+                .execute(&pool)
+                .await
+                .expect("restore complete migration schema");
+            assert!(
+                migration_invariants_hold(&pool).await,
+                "the restored schema must satisfy the probe before dropping {table}.{column}"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE {table} DROP COLUMN {column}"
+            )))
+            .execute(&pool)
+            .await
+            .expect("drop multi-audience column");
+            assert!(
+                !migration_invariants_hold(&pool).await,
+                "a schema without {table}.{column} must fail the probe"
+            );
+        }
     }
 
     /// [`is_insufficient_privilege_code`] must route on the exact SQLSTATE, not "some error
@@ -2168,7 +2374,22 @@ mod tests {
             ],
         )
         .await;
-        session_contract::assert_full_conformance(&repo, "postgres-session-conformance").await;
+        // The multi-audience assertions derive per-user ids from their
+        // sub-tags; `sessions.user_id` references `users(id)`, so seed them.
+        let tag = "postgres-session-conformance";
+        let derived: Vec<String> = [
+            ("binding", "owner"),
+            ("bykind", "owner"),
+            ("bykind", "other"),
+            ("scopes", "owner"),
+            ("scoperace", "owner"),
+        ]
+        .iter()
+        .map(|(sub, label)| session_contract::fixture_user_id(&format!("{tag}:{sub}"), label))
+        .collect();
+        let derived: Vec<&str> = derived.iter().map(String::as_str).collect();
+        seed_fixture_users(&repo, &derived).await;
+        session_contract::assert_full_conformance(&repo, tag).await;
     }
 
     /// A legacy row's first redemption swaps atomically but writes no
@@ -2507,6 +2728,331 @@ mod tests {
         );
     }
 
+    // -----------------------------------------------------------------
+    // Multi-audience session binding (adapter-local)
+    // -----------------------------------------------------------------
+
+    fn assert_multi_audience_defaults(session: &Session, context: &str) {
+        assert_eq!(
+            session.session_kind,
+            SessionKind::FirstParty,
+            "{context}: session_kind"
+        );
+        assert_eq!(session.audience, "", "{context}: audience");
+        assert_eq!(session.client_id, None, "{context}: client_id");
+        assert_eq!(session.client_name, None, "{context}: client_name");
+        assert!(session.scopes.is_empty(), "{context}: scopes");
+    }
+
+    /// Rows written without the multi-audience columns (pre-rotation NULL and
+    /// empty `family_id` rows, and a retirement record without
+    /// `session_kind`) read back with the defaults, match `FirstParty` in
+    /// `revoke_user_sessions_by_kind`, and survive `OauthClient`.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn legacy_rows_default_to_first_party_and_survive_oauth_kind_revocation() {
+        let repo = create_isolated_schema_repo("oidc_pg_legacy_kind").await;
+        let user = "usr_pg_legacy_kind";
+        let null_family = session_contract::fixture_hash("postgres-kind:null-family");
+        let empty_family = session_contract::fixture_hash("postgres-kind:empty-family");
+        let legacy_retired = session_contract::fixture_hash("postgres-kind:legacy-retired");
+        seed_legacy_session(&repo, &null_family, user).await;
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO sessions (refresh_token_hash, user_id, family_id, generation, provider, expires_at, created_at) \
+             VALUES ($1, $2, '', 0, 'google', $3, $4)",
+        )
+        .bind(&empty_family)
+        .bind(user)
+        .bind(now + chrono::Duration::hours(24))
+        .bind(now)
+        .execute(&repo.pool)
+        .await
+        .expect("seed empty-family session row");
+        sqlx::query(
+            "INSERT INTO retired_refresh_tokens (refresh_token_hash, family_id, user_id, successor_hash, retired_at, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(&legacy_retired)
+        .bind(session_contract::fixture_family_id("postgres-kind:legacy-fam"))
+        .bind(user)
+        .bind(session_contract::fixture_hash("postgres-kind:legacy-successor"))
+        .bind(now)
+        .bind(now + chrono::Duration::hours(1))
+        .execute(&repo.pool)
+        .await
+        .expect("seed legacy retirement record");
+
+        for hash in [&null_family, &empty_family] {
+            let session = repo
+                .get_session_by_refresh_token(&Secret::new(hash.clone()))
+                .await
+                .expect("read legacy row")
+                .expect("legacy row present");
+            assert_eq!(session.family_id, "", "pre-rotation sentinel");
+            assert_multi_audience_defaults(&session, "legacy row");
+        }
+        assert_eq!(
+            repo.get_retired_record(&legacy_retired)
+                .await
+                .expect("read legacy retirement record")
+                .expect("legacy retirement record present")
+                .session_kind,
+            SessionKind::FirstParty
+        );
+
+        // An oauth family of the same user, rotated once so it owns a
+        // retirement record stamped `oauth_client`.
+        let chain = session_contract::family_chain("postgres-kind", 0, user);
+        let gen0 = session_contract::as_oauth_client(chain.gen0.clone(), &["mcp:read"]);
+        let gen1 = session_contract::as_oauth_client(chain.gen1.clone(), &["mcp:read"]);
+        repo.store_refresh_token(&gen0).await.expect("store oauth");
+        assert!(repo
+            .rotate_refresh_token(gen0.refresh_token_hash.expose(), &gen1)
+            .await
+            .expect("rotate oauth"));
+        let stamped: String = sqlx::query(
+            "SELECT session_kind FROM retired_refresh_tokens WHERE refresh_token_hash = $1",
+        )
+        .bind(gen0.refresh_token_hash.expose())
+        .fetch_one(&repo.pool)
+        .await
+        .expect("read stamped retirement record")
+        .get("session_kind");
+        assert_eq!(stamped, "oauth_client", "rotation copies live.session_kind");
+        assert_eq!(retired_count(&repo).await, 2);
+
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::OauthClient)
+                .await
+                .expect("revoke oauth"),
+            1,
+            "only the oauth family is counted"
+        );
+        for hash in [&null_family, &empty_family] {
+            assert!(
+                repo.get_session_by_refresh_token(&Secret::new(hash.clone()))
+                    .await
+                    .expect("read legacy row")
+                    .is_some(),
+                "a pre-rotation row must survive OauthClient revocation"
+            );
+        }
+        assert_eq!(
+            retired_count(&repo).await,
+            1,
+            "only the legacy (first-party) retirement record remains"
+        );
+
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::FirstParty)
+                .await
+                .expect("revoke first-party"),
+            2,
+            "both pre-rotation rows match FirstParty"
+        );
+        assert_eq!(retired_count(&repo).await, 0);
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::FirstParty)
+                .await
+                .expect("repeat"),
+            0
+        );
+    }
+
+    /// An unknown `session_kind` or a `scopes` value that is not a JSON array
+    /// of strings surfaces as `Error::StoreError` — never a panic and never a
+    /// silent default.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn corrupt_multi_audience_columns_surface_as_store_errors() {
+        let repo = create_isolated_schema_repo("oidc_pg_corrupt_binding").await;
+        seed_fixture_users(&repo, &["usr_pg_corrupt"]).await;
+        let chain = session_contract::family_chain("postgres-corrupt", 0, "usr_pg_corrupt");
+        repo.store_refresh_token(&chain.gen0).await.expect("store");
+        assert!(repo
+            .rotate_refresh_token(chain.gen0.refresh_token_hash.expose(), &chain.gen1)
+            .await
+            .expect("rotate"));
+        let live = Secret::new(chain.gen1.refresh_token_hash.expose().clone());
+
+        for (column, value) in [
+            ("session_kind", "'bogus'"),
+            ("session_kind", "''"),
+            ("scopes", r#"'{"a":1}'::jsonb"#),
+            ("scopes", "'[1]'::jsonb"),
+            ("scopes", "'\"a\"'::jsonb"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE sessions SET {column} = {value} WHERE refresh_token_hash = $1"
+            )))
+            .bind(live.expose())
+            .execute(&repo.pool)
+            .await
+            .expect("corrupt column");
+            match repo.get_session_by_refresh_token(&live).await {
+                Err(Error::StoreError { .. }) => {}
+                other => panic!("{column} = {value} must be a store error, got {other:?}"),
+            }
+            sqlx::query(
+                "UPDATE sessions SET session_kind = 'first_party', scopes = '[]'::jsonb \
+                 WHERE refresh_token_hash = $1",
+            )
+            .bind(live.expose())
+            .execute(&repo.pool)
+            .await
+            .expect("restore columns");
+        }
+
+        sqlx::query("UPDATE retired_refresh_tokens SET session_kind = 'bogus'")
+            .execute(&repo.pool)
+            .await
+            .expect("corrupt retirement record");
+        match repo
+            .resolve_refresh_token(chain.gen0.refresh_token_hash.expose())
+            .await
+        {
+            Err(Error::StoreError { .. }) => {}
+            other => panic!("an unknown retired session_kind must be a store error, got {other:?}"),
+        }
+    }
+
+    /// `MIGRATIONS` upgrades a schema whose `sessions` table predates the
+    /// multi-audience columns and whose `retired_refresh_tokens` predates
+    /// `session_kind`: existing rows survive with the defaults, re-running is
+    /// idempotent, the upgraded schema satisfies the `42501` probe, and it
+    /// round-trips and rotates `oauth_client` sessions.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn multi_audience_column_migration_upgrades_legacy_tables_and_is_idempotent() {
+        let repo = create_isolated_schema_repo("oidc_pg_multi_audience_migration").await;
+        let user = "usr_pg_upgrade";
+        seed_fixture_users(&repo, &[user]).await;
+        let legacy_family = session_contract::fixture_family_id("postgres-upgrade:legacy-fam");
+        let legacy_live = session_contract::fixture_hash("postgres-upgrade:live");
+        let legacy_retired = session_contract::fixture_hash("postgres-upgrade:retired");
+
+        // Simulate the pre-change schema: drop the new columns, then write
+        // rows the way the old adapter would have.
+        for (table, column) in MULTI_AUDIENCE_COLUMNS {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE {table} DROP COLUMN {column}"
+            )))
+            .execute(&repo.pool)
+            .await
+            .expect("drop multi-audience column");
+        }
+        assert!(
+            !migration_invariants_hold(&repo.pool).await,
+            "the pre-change schema must fail the probe"
+        );
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO sessions (refresh_token_hash, user_id, family_id, generation, provider, expires_at, created_at) \
+             VALUES ($1, $2, $3, 1, 'google', $4, $5)",
+        )
+        .bind(&legacy_live)
+        .bind(user)
+        .bind(&legacy_family)
+        .bind(now + chrono::Duration::hours(1))
+        .bind(now)
+        .execute(&repo.pool)
+        .await
+        .expect("insert pre-upgrade session");
+        sqlx::query(
+            "INSERT INTO retired_refresh_tokens (refresh_token_hash, family_id, user_id, successor_hash, retired_at, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(&legacy_retired)
+        .bind(&legacy_family)
+        .bind(user)
+        .bind(&legacy_live)
+        .bind(now)
+        .bind(now + chrono::Duration::minutes(30))
+        .execute(&repo.pool)
+        .await
+        .expect("insert pre-upgrade retirement record");
+
+        for _ in 0..2 {
+            sqlx::raw_sql(MIGRATIONS)
+                .execute(&repo.pool)
+                .await
+                .expect("re-running the migration block should not error");
+        }
+        assert!(
+            migration_invariants_hold(&repo.pool).await,
+            "the upgraded schema must satisfy the probe"
+        );
+
+        let live = repo
+            .get_session_by_refresh_token(&Secret::new(legacy_live.clone()))
+            .await
+            .expect("read upgraded row")
+            .expect("upgraded row survives");
+        assert_eq!(live.family_id, legacy_family);
+        assert_multi_audience_defaults(&live, "upgraded row");
+        assert_eq!(
+            repo.get_retired_record(&legacy_retired)
+                .await
+                .expect("read retired")
+                .expect("retired present")
+                .session_kind,
+            SessionKind::FirstParty
+        );
+
+        // The upgraded row rotates under the scope-conditioned CAS (its
+        // defaulted `'[]'::jsonb` matches an empty replacement scope list).
+        let mut next = live.clone();
+        next.refresh_token_hash =
+            Secret::new(session_contract::fixture_hash("postgres-upgrade:next"));
+        next.generation = 2;
+        next.rotated_at = Some(Utc::now());
+        assert!(repo
+            .rotate_refresh_token(&legacy_live, &next)
+            .await
+            .expect("rotate upgraded row"));
+
+        // And it round-trips new oauth_client sessions.
+        let chain = session_contract::family_chain("postgres-upgrade", 0, user);
+        let oauth = session_contract::as_oauth_client(chain.gen0.clone(), &["a", "b"]);
+        repo.store_refresh_token(&oauth).await.expect("store oauth");
+        let read = repo
+            .get_session_by_refresh_token(&oauth.refresh_token_hash)
+            .await
+            .expect("read oauth")
+            .expect("oauth present");
+        assert_eq!(
+            (
+                read.session_kind,
+                read.audience,
+                read.client_id,
+                read.client_name,
+                read.scopes
+            ),
+            (
+                oauth.session_kind,
+                oauth.audience.clone(),
+                oauth.client_id.clone(),
+                oauth.client_name.clone(),
+                oauth.scopes.clone()
+            )
+        );
+
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::OauthClient)
+                .await
+                .expect("revoke oauth"),
+            1
+        );
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::FirstParty)
+                .await
+                .expect("revoke first-party"),
+            1
+        );
+        assert_eq!(retired_count(&repo).await, 0);
+    }
+
     // -- Single-use conformance (shared suite in test-utils) --------------------
 
     use oidc_exchange_test_utils::single_use_conformance as conformance;
@@ -2549,7 +3095,11 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires a live Postgres: see `test_database_url`.
     async fn single_use_cleanup_sweeps_expired_records_and_counts_both_kinds() {
-        let repo = create_test_repo().await;
+        // The sweep's counts cover the whole table, so this needs its own schema rather
+        // than the shared one other tests write to; and `sessions.user_id` references
+        // `users(id)`, so the sessions' owner must exist first.
+        let repo = create_isolated_schema_repo("oidc_pg_single_use_cleanup").await;
+        seed_fixture_users(&repo, &[conformance::CLEANUP_USER]).await;
         conformance::cleanup_sweeps_expired_single_use_records(&repo).await;
     }
 }

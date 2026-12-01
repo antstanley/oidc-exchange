@@ -20,6 +20,9 @@ toml.workspace = true
 # its bearer-check comparison.
 subtle = "2"
 ipnet.workspace = true
+# Secondary structural check for canonical RFC 8707 resource URIs (and, later,
+# pre-network client-metadata URL validation).
+url = "2"
 
 [dev-dependencies]
 tokio.workspace = true

@@ -24,6 +24,11 @@ async fn cleanup_expired_sessions_removes_stale_entries() {
         ip_address: None,
         location: None,
         created_at: now - chrono::Duration::hours(25),
+        session_kind: Default::default(),
+        audience: String::new(),
+        client_id: None,
+        client_name: None,
+        scopes: Vec::new(),
     };
     repo.store_refresh_token(&expired_session).await.unwrap();
 
@@ -41,6 +46,11 @@ async fn cleanup_expired_sessions_removes_stale_entries() {
         ip_address: None,
         location: None,
         created_at: now,
+        session_kind: Default::default(),
+        audience: String::new(),
+        client_id: None,
+        client_name: None,
+        scopes: Vec::new(),
     };
     repo.store_refresh_token(&active_session).await.unwrap();
 
@@ -76,6 +86,11 @@ async fn cleanup_no_expired_sessions_returns_zero() {
         ip_address: None,
         location: None,
         created_at: now,
+        session_kind: Default::default(),
+        audience: String::new(),
+        client_id: None,
+        client_name: None,
+        scopes: Vec::new(),
     };
     repo.store_refresh_token(&active_session).await.unwrap();
 

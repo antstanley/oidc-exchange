@@ -884,6 +884,11 @@ async fn suspended_to_suspended_is_a_noop_and_does_not_re_revoke() {
         ip_address: None,
         location: None,
         created_at: chrono::Utc::now(),
+        session_kind: Default::default(),
+        audience: String::new(),
+        client_id: None,
+        client_name: None,
+        scopes: Vec::new(),
     };
     repo_clone
         .store_refresh_token(&sentinel)
@@ -1843,6 +1848,26 @@ mod session_revocation {
         async fn revoke_all_user_sessions(&self, user_id: &str) -> Result<u64> {
             self.inner.revoke_all_user_sessions(user_id).await
         }
+        async fn revoke_user_sessions_by_kind(
+            &self,
+            user_id: &str,
+            session_kind: oidc_exchange_core::domain::SessionKind,
+        ) -> Result<u64> {
+            self.inner
+                .revoke_user_sessions_by_kind(user_id, session_kind)
+                .await
+        }
+        async fn update_session_scopes(
+            &self,
+            token_hash: &oidc_exchange_core::Secret<String>,
+            family_id: &str,
+            expected_scopes: &[String],
+            new_scopes: &[String],
+        ) -> Result<bool> {
+            self.inner
+                .update_session_scopes(token_hash, family_id, expected_scopes, new_scopes)
+                .await
+        }
         async fn list_live_sessions(
             &self,
             user_id: &str,
@@ -1873,6 +1898,11 @@ mod session_revocation {
             ip_address: None,
             location: None,
             created_at: chrono::Utc::now(),
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
         repo.store_refresh_token(&session).await.expect("store");
         session
@@ -1932,13 +1962,13 @@ mod session_revocation {
         seed(&repo, 'b', &user_id).await;
 
         assert_eq!(
-            svc.admin_revoke_user_sessions(&operator(), &user_id)
+            svc.admin_revoke_user_sessions(&operator(), &user_id, None)
                 .await
                 .expect("first"),
             2
         );
         assert_eq!(
-            svc.admin_revoke_user_sessions(&operator(), &user_id)
+            svc.admin_revoke_user_sessions(&operator(), &user_id, None)
                 .await
                 .expect("second"),
             0
@@ -2000,7 +2030,7 @@ mod session_revocation {
             make_config(),
         );
         assert!(matches!(
-            svc.admin_revoke_user_sessions(&operator(), "usr_missing")
+            svc.admin_revoke_user_sessions(&operator(), "usr_missing", None)
                 .await,
             Err(Error::NotFound { .. })
         ));
@@ -2014,7 +2044,8 @@ mod session_revocation {
         let session = seed(&repo, 'a', &user_id).await;
         repo.delete_user(&user_id).await.expect("soft delete");
         assert!(matches!(
-            svc.admin_revoke_user_sessions(&operator(), &user_id).await,
+            svc.admin_revoke_user_sessions(&operator(), &user_id, None)
+                .await,
             Err(Error::NotFound { .. })
         ));
         assert!(matches!(

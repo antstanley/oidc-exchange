@@ -11,7 +11,9 @@ use serde_json::Value;
 use crate::error::ApiError;
 use crate::middleware::internal_auth::internal_auth_layer;
 use crate::state::AppState;
-use oidc_exchange_core::domain::{NewUser, OperatorPrincipal, UserPatch};
+use oidc_exchange_core::domain::{
+    NarrowSessionScopesRequest, NewUser, OperatorPrincipal, SessionKind, UserPatch,
+};
 use oidc_exchange_core::error::Error;
 
 /// Build the internal API surface with relative route paths, behind the
@@ -46,6 +48,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route(
             "/users/{id}/sessions/{session_id}",
             axum::routing::delete(revoke_user_session),
+        )
+        .route(
+            "/users/{id}/sessions/{session_id}/scopes",
+            axum::routing::patch(narrow_user_session_scopes),
         )
         .route(
             "/users/{id}/claims",
@@ -179,19 +185,67 @@ pub async fn revoke_user_session(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `DELETE /internal/users/{id}/sessions`: revoke every live session of the
-/// user. `200 { "sessions_revoked": n }`; the user stays active. `404` for an
-/// unknown or soft-deleted user.
+/// Query string of `DELETE /internal/users/{id}/sessions`. `session_kind`
+/// is read as a raw string and validated by hand so every malformed value
+/// renders the JSON `invalid_request` envelope, never Axum's plain-text
+/// rejection.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct RevokeUserSessionsQuery {
+    pub session_kind: Option<String>,
+}
+
+/// Curated, input-free reason for any unusable `session_kind` query.
+const INVALID_SESSION_KIND_REASON: &str = "session_kind must be one of: first_party, oauth_client";
+
+/// `DELETE /internal/users/{id}/sessions[?session_kind=first_party|oauth_client]`:
+/// revoke every live session of the user, or only those of one kind.
+/// `200 { "sessions_revoked": n }`; the user stays active. The filter is
+/// validated before the user is looked up (`400 invalid_request` for any
+/// other value, including empty or repeated); `404` for an unknown or
+/// soft-deleted user.
 pub async fn revoke_user_sessions(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
     Path(id): Path<String>,
+    query: std::result::Result<
+        axum::extract::Query<RevokeUserSessionsQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> Result<impl IntoResponse, ApiError> {
+    let invalid = || {
+        ApiError::from(Error::InvalidRequest {
+            reason: INVALID_SESSION_KIND_REASON.to_string(),
+        })
+    };
+    let axum::extract::Query(query) = query.map_err(|_| invalid())?;
+    let session_kind = match query.session_kind.as_deref() {
+        None => None,
+        Some(raw) => Some(SessionKind::parse(raw).ok_or_else(invalid)?),
+    };
     let sessions_revoked = state
         .service
-        .admin_revoke_user_sessions(&operator, &id)
+        .admin_revoke_user_sessions(&operator, &id, session_kind)
         .await?;
     Ok(Json(SessionsRevokedResponse { sessions_revoked }))
+}
+
+/// `PATCH /internal/users/{id}/sessions/{session_id}/scopes`: permanently
+/// narrow a live `oauth_client` session's granted scopes. `200` with the
+/// updated `SessionSummary`; `404` for an unknown user or session; `400` for
+/// a `first_party` session, malformed or too many scopes, or any scope not
+/// already granted; `409` when concurrent changes exhaust the retry budget.
+/// A body equal to the current scopes is a `200` no-op.
+pub async fn narrow_user_session_scopes(
+    State(state): State<AppState>,
+    Extension(operator): Extension<OperatorPrincipal>,
+    Path((id, session_id)): Path<(String, String)>,
+    Json(request): Json<NarrowSessionScopesRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let summary = state
+        .service
+        .admin_narrow_user_session_scopes(&operator, &id, &session_id, &request)
+        .await?;
+    Ok(Json(summary))
 }
 
 // ---------------------------------------------------------------------------

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use aws_sdk_dynamodb::types::AttributeValue;
 use chrono::{DateTime, Utc};
 use oidc_exchange_core::domain::{
-    RetiredRefreshToken, Session, User, UserStatus, INITIAL_USER_VERSION,
+    RetiredRefreshToken, Session, SessionKind, User, UserStatus, INITIAL_USER_VERSION,
 };
 use oidc_exchange_core::error::{Error, Result};
 use oidc_exchange_core::Secret;
@@ -233,6 +233,32 @@ pub fn session_to_item(session: &Session) -> HashMap<String, AttributeValue> {
         item.insert("location".to_string(), AttributeValue::M(map));
     }
 
+    // Multi-audience binding. `scopes` is a List (`L` of `S`), never a
+    // String Set: DynamoDB forbids empty `SS` attributes, and a list keeps
+    // the canonical sorted order that the rotation and scope-narrowing
+    // conditions compare element-wise.
+    item.insert(
+        "session_kind".to_string(),
+        AttributeValue::S(session.session_kind.as_str().to_string()),
+    );
+    item.insert(
+        "audience".to_string(),
+        AttributeValue::S(session.audience.clone()),
+    );
+    if let Some(ref client_id) = session.client_id {
+        item.insert(
+            "client_id".to_string(),
+            AttributeValue::S(client_id.clone()),
+        );
+    }
+    if let Some(ref client_name) = session.client_name {
+        item.insert(
+            "client_name".to_string(),
+            AttributeValue::S(client_name.clone()),
+        );
+    }
+    item.insert("scopes".to_string(), scopes_attribute(&session.scopes));
+
     // TTL for DynamoDB automatic expiration (epoch seconds)
     item.insert(
         "ttl".to_string(),
@@ -240,6 +266,13 @@ pub fn session_to_item(session: &Session) -> HashMap<String, AttributeValue> {
     );
 
     item
+}
+
+/// Encode a scope list as the `L`-of-`S` attribute session items carry. The
+/// order is preserved exactly, so callers that pass the canonical (sorted,
+/// deduplicated) list get element-wise equality in condition expressions.
+pub fn scopes_attribute(scopes: &[String]) -> AttributeValue {
+    AttributeValue::L(scopes.iter().cloned().map(AttributeValue::S).collect())
 }
 
 pub fn item_to_session(item: &HashMap<String, AttributeValue>) -> Result<Session> {
@@ -281,6 +314,15 @@ pub fn item_to_session(item: &HashMap<String, AttributeValue>) -> Result<Session
             None => None,
         },
         created_at: parse_datetime(&get_s(item, "created_at")?)?,
+        // Items written before multi-audience sessions existed omit all five
+        // attributes and read back as a first-party session with an empty
+        // stored audience (core resolves it to `[token].audience`), no client,
+        // and no scopes. A present-but-mistyped attribute is corruption.
+        session_kind: get_session_kind_or_default(item, "session item")?,
+        audience: get_s_strict(item, "audience")?.unwrap_or_default(),
+        client_id: get_s_strict(item, "client_id")?,
+        client_name: get_s_strict(item, "client_name")?,
+        scopes: get_scopes_or_default(item)?,
     })
 }
 
@@ -341,6 +383,10 @@ pub fn retired_to_item(record: &RetiredRefreshToken) -> HashMap<String, Attribut
         "expires_at".to_string(),
         AttributeValue::S(record.expires_at.to_rfc3339()),
     );
+    item.insert(
+        "session_kind".to_string(),
+        AttributeValue::S(record.session_kind.as_str().to_string()),
+    );
     // TTL for DynamoDB automatic expiration (epoch seconds).
     item.insert(
         "ttl".to_string(),
@@ -362,6 +408,9 @@ pub fn item_to_retired(item: &HashMap<String, AttributeValue>) -> Result<Retired
         successor_hash: get_s(item, "successor_hash")?,
         retired_at: parse_datetime(&get_s(item, "retired_at")?)?,
         expires_at: parse_datetime(&get_s(item, "expires_at")?)?,
+        // Records retired before multi-audience sessions existed omit the
+        // kind; every family of that era was first-party.
+        session_kind: get_session_kind_or_default(item, "retirement item")?,
     })
 }
 
@@ -438,6 +487,60 @@ fn get_s_opt(item: &HashMap<String, AttributeValue>, key: &str) -> Option<String
         .map(|s| s.to_string())
 }
 
+/// Reads an optional string attribute strictly: absent reads as `None`, but a
+/// present attribute of any type other than `S` is corruption and errors
+/// rather than silently reading as absent.
+fn get_s_strict(item: &HashMap<String, AttributeValue>, key: &str) -> Result<Option<String>> {
+    match item.get(key) {
+        Some(value) => value
+            .as_s()
+            .map(|s| Some(s.clone()))
+            .map_err(|_| Error::StoreError {
+                detail: format!("invalid attribute: {key} is not a string"),
+            }),
+        None => Ok(None),
+    }
+}
+
+/// Parses a stored `session_kind` spelling; an unknown value is corruption.
+fn parse_session_kind(raw: &str, owner: &str) -> Result<SessionKind> {
+    SessionKind::parse(raw).ok_or_else(|| Error::StoreError {
+        detail: format!("{owner} carries an unknown session_kind: {raw:?}"),
+    })
+}
+
+/// Reads the `session_kind` attribute, treating a missing attribute (an item
+/// written before multi-audience sessions existed) as
+/// [`SessionKind::FirstParty`]. A mistyped or unknown value is rejected.
+fn get_session_kind_or_default(
+    item: &HashMap<String, AttributeValue>,
+    owner: &str,
+) -> Result<SessionKind> {
+    match get_s_strict(item, "session_kind")? {
+        Some(raw) => parse_session_kind(&raw, owner),
+        None => Ok(SessionKind::FirstParty),
+    }
+}
+
+/// Reads the session item's `scopes` list (`L` of `S`), treating a missing
+/// attribute as the empty list. Any other attribute type, or a non-string
+/// element, is corruption and errors rather than truncating the grant.
+fn get_scopes_or_default(item: &HashMap<String, AttributeValue>) -> Result<Vec<String>> {
+    let Some(value) = item.get("scopes") else {
+        return Ok(Vec::new());
+    };
+    let list = value.as_l().map_err(|_| Error::StoreError {
+        detail: "invalid attribute: scopes is not a list".to_string(),
+    })?;
+    list.iter()
+        .map(|element| {
+            element.as_s().cloned().map_err(|_| Error::StoreError {
+                detail: "invalid attribute: scopes holds a non-string element".to_string(),
+            })
+        })
+        .collect()
+}
+
 /// Reads the `version` attribute, treating a missing attribute (an item written before
 /// the field existed) as [`INITIAL_USER_VERSION`] — the migration default.
 fn get_version_or_default(item: &HashMap<String, AttributeValue>) -> Result<u64> {
@@ -502,11 +605,21 @@ pub struct FamilyRoster {
     /// Every generation hash of this family still remembered: the live one
     /// plus each retained retirement record.
     pub members: Vec<String>,
+    /// The family's kind, fixed at creation. Lets kind-filtered revocation
+    /// select matching families straight from the strongly consistent
+    /// roster, including live-less families with only retirement records.
+    /// Entries written before the attribute existed read as
+    /// [`SessionKind::FirstParty`].
+    pub session_kind: SessionKind,
 }
 
 impl FamilyRoster {
-    pub fn new(live: String, members: Vec<String>) -> Self {
-        Self { live, members }
+    pub fn new(live: String, members: Vec<String>, session_kind: SessionKind) -> Self {
+        Self {
+            live,
+            members,
+            session_kind,
+        }
     }
 
     /// Serialize to the nested map attribute stored under `families.<id>`.
@@ -516,6 +629,10 @@ impl FamilyRoster {
             (
                 "members".to_string(),
                 AttributeValue::Ss(self.members.clone()),
+            ),
+            (
+                "session_kind".to_string(),
+                AttributeValue::S(self.session_kind.as_str().to_string()),
             ),
         ]))
     }
@@ -541,7 +658,12 @@ impl FamilyRoster {
                 detail: "roster families entry is missing its member set".to_string(),
             })?
             .clone();
-        Ok(Self { live, members })
+        let session_kind = get_session_kind_or_default(map, "roster families entry")?;
+        Ok(Self {
+            live,
+            members,
+            session_kind,
+        })
     }
 }
 
@@ -678,6 +800,11 @@ mod tests {
             ip_address: Some("127.0.0.1".to_string()),
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         }
     }
 
@@ -911,6 +1038,11 @@ mod tests {
             ip_address: None,
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
 
         let item = session_to_item(&session);
@@ -965,6 +1097,7 @@ mod tests {
             successor_hash: "sha256_live_gen1".to_string(),
             retired_at: now,
             expires_at: now + chrono::Duration::hours(24),
+            session_kind: Default::default(),
         }
     }
 
@@ -1044,6 +1177,153 @@ mod tests {
             assert!(item.remove(field).is_some(), "field {field} should exist");
             let result = item_to_retired(&item);
             assert!(result.is_err(), "removing {field} must fail the parse");
+        }
+    }
+
+    fn oauth_session() -> Session {
+        let mut session = sample_session();
+        session.session_kind = SessionKind::OauthClient;
+        session.audience = "https://mcp.example.com".to_string();
+        session.client_id = Some("https://client.example.com/metadata.json".to_string());
+        session.client_name = Some("Example Client".to_string());
+        session.scopes = vec![
+            "mcp:read".to_string(),
+            "mcp:write".to_string(),
+            "profile".to_string(),
+        ];
+        session
+    }
+
+    /// The multi-audience binding round trips through the item: kind,
+    /// audience, client identity, and scopes (in their canonical order).
+    /// `session_kind` is stored as `S` and `scopes` as `L` of `S` — never an
+    /// `SS`, which could not hold the empty grant.
+    #[test]
+    fn session_round_trip_preserves_multi_audience_fields() {
+        let session = oauth_session();
+        let item = session_to_item(&session);
+
+        assert_eq!(
+            item.get("session_kind").unwrap().as_s().unwrap(),
+            "oauth_client"
+        );
+        let scopes = item
+            .get("scopes")
+            .unwrap()
+            .as_l()
+            .expect("scopes must be stored as a list");
+        assert_eq!(scopes.len(), 3);
+
+        let restored = item_to_session(&item).expect("should parse session from item");
+        assert_eq!(restored.session_kind, SessionKind::OauthClient);
+        assert_eq!(restored.audience, session.audience);
+        assert_eq!(restored.client_id, session.client_id);
+        assert_eq!(restored.client_name, session.client_name);
+        assert_eq!(restored.scopes, session.scopes, "order must be preserved");
+
+        // The first-party defaults round trip too: an empty grant is an
+        // empty list, not an absent attribute, and no client attributes.
+        let first_party = sample_session();
+        let item = session_to_item(&first_party);
+        assert_eq!(item.get("scopes").unwrap().as_l().unwrap().len(), 0);
+        assert!(!item.contains_key("client_id"));
+        assert!(!item.contains_key("client_name"));
+        let restored = item_to_session(&item).expect("parse first-party");
+        assert_eq!(restored.session_kind, SessionKind::FirstParty);
+        assert_eq!(restored.audience, "");
+        assert!(restored.scopes.is_empty());
+    }
+
+    /// A session item written before multi-audience sessions existed omits
+    /// all five attributes and reads back with the migration defaults.
+    #[test]
+    fn item_to_session_missing_multi_audience_attributes_defaults() {
+        let mut item = session_to_item(&oauth_session());
+        for field in [
+            "session_kind",
+            "audience",
+            "client_id",
+            "client_name",
+            "scopes",
+        ] {
+            assert!(item.remove(field).is_some(), "field {field} should exist");
+        }
+
+        let restored = item_to_session(&item).expect("legacy session item must parse");
+        assert_eq!(restored.session_kind, SessionKind::FirstParty);
+        assert_eq!(restored.audience, "");
+        assert_eq!(restored.client_id, None);
+        assert_eq!(restored.client_name, None);
+        assert!(restored.scopes.is_empty());
+    }
+
+    /// Negative-space: a present multi-audience attribute with the wrong
+    /// DynamoDB type, or an unknown kind spelling, is corruption and must be
+    /// rejected rather than silently defaulted.
+    #[test]
+    fn item_to_session_mistyped_multi_audience_attribute_returns_error() {
+        let cases: Vec<(&str, AttributeValue)> = vec![
+            ("session_kind", AttributeValue::N("1".to_string())),
+            ("session_kind", AttributeValue::S("third_party".to_string())),
+            ("session_kind", AttributeValue::S(String::new())),
+            ("audience", AttributeValue::N("1".to_string())),
+            ("client_id", AttributeValue::Bool(true)),
+            ("client_name", AttributeValue::N("1".to_string())),
+            ("scopes", AttributeValue::Ss(vec!["mcp:read".to_string()])),
+            ("scopes", AttributeValue::S("mcp:read".to_string())),
+            (
+                "scopes",
+                AttributeValue::L(vec![
+                    AttributeValue::S("mcp:read".to_string()),
+                    AttributeValue::N("7".to_string()),
+                ]),
+            ),
+        ];
+        for (field, value) in cases {
+            let mut item = session_to_item(&oauth_session());
+            item.insert(field.to_string(), value.clone());
+            let result = item_to_session(&item);
+            assert!(
+                matches!(result, Err(Error::StoreError { .. })),
+                "{field} = {value:?} must fail the parse"
+            );
+        }
+    }
+
+    /// The retirement record carries its family's kind; a record retired
+    /// before the attribute existed reads as first-party, and a mistyped or
+    /// unknown kind is rejected.
+    #[test]
+    fn retired_session_kind_round_trips_defaults_and_rejects_corruption() {
+        let mut record = sample_retired();
+        record.session_kind = SessionKind::OauthClient;
+        let item = retired_to_item(&record);
+        assert_eq!(
+            item.get("session_kind").unwrap().as_s().unwrap(),
+            "oauth_client"
+        );
+        assert_eq!(
+            item_to_retired(&item).expect("parse").session_kind,
+            SessionKind::OauthClient
+        );
+
+        let mut legacy = item.clone();
+        assert!(legacy.remove("session_kind").is_some());
+        assert_eq!(
+            item_to_retired(&legacy).expect("legacy parse").session_kind,
+            SessionKind::FirstParty
+        );
+
+        for value in [
+            AttributeValue::N("1".to_string()),
+            AttributeValue::S("OAUTH_CLIENT".to_string()),
+        ] {
+            let mut corrupt = item.clone();
+            corrupt.insert("session_kind".to_string(), value);
+            assert!(matches!(
+                item_to_retired(&corrupt),
+                Err(Error::StoreError { .. })
+            ));
         }
     }
 
@@ -1135,6 +1415,7 @@ mod tests {
         let family = FamilyRoster::new(
             "hash-gen1".to_string(),
             vec!["hash-gen0".to_string(), "hash-gen1".to_string()],
+            SessionKind::OauthClient,
         );
         let item = roster_item(
             vec!["hash-gen1"],
@@ -1195,6 +1476,40 @@ mod tests {
         let result = UserRoster::from_item(&item);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("member set"));
+    }
+
+    /// A roster family entry carries its kind; an entry written before the
+    /// attribute existed reads as first-party (every pre-migration family
+    /// was), and a mistyped or unknown kind is roster corruption.
+    #[test]
+    fn family_roster_session_kind_defaults_and_rejects_corruption() {
+        let family = FamilyRoster::new(
+            "hash-gen0".to_string(),
+            vec!["hash-gen0".to_string()],
+            SessionKind::OauthClient,
+        );
+        let attribute = family.to_attribute();
+        assert_eq!(
+            FamilyRoster::from_attribute(&attribute).expect("parse"),
+            family
+        );
+
+        let mut legacy = attribute.as_m().unwrap().clone();
+        assert!(legacy.remove("session_kind").is_some());
+        let parsed =
+            FamilyRoster::from_attribute(&AttributeValue::M(legacy.clone())).expect("legacy");
+        assert_eq!(parsed.session_kind, SessionKind::FirstParty);
+        assert_eq!(parsed.live, "hash-gen0");
+
+        for value in [
+            AttributeValue::Bool(true),
+            AttributeValue::S("service_account".to_string()),
+        ] {
+            let mut corrupt = legacy.clone();
+            corrupt.insert("session_kind".to_string(), value);
+            let result = FamilyRoster::from_attribute(&AttributeValue::M(corrupt));
+            assert!(matches!(result, Err(Error::StoreError { .. })));
+        }
     }
 
     #[test]

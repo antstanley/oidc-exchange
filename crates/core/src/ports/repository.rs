@@ -2,7 +2,7 @@ use async_trait::async_trait;
 
 use std::collections::HashMap;
 
-use crate::domain::{NewUser, RefreshResolution, Session, User, UserPage, UserPatch};
+use crate::domain::{NewUser, RefreshResolution, Session, SessionKind, User, UserPage, UserPatch};
 use chrono::{DateTime, Utc};
 
 use crate::error::Result;
@@ -54,10 +54,10 @@ pub trait UserRepository: Send + Sync {
 /// | | Obligation |
 /// |---|---|
 /// | **SR1** | **Consistency.** [`resolve_refresh_token`](Self::resolve_refresh_token) is strongly consistent with the most recent write. Its negative and retired answers *are* security outcomes — an eventually consistent read turns a revoked token into a live one and a reuse alarm into a silent rejection. |
-/// | **SR2** | **Atomicity.** [`rotate_refresh_token`](Self::rotate_refresh_token) applies its three effects — delete the live session, write the retirement record, install the replacement — as one atomic unit conditioned on `live_hash` still being live, or applies none of them. A partial application either strands the old generation as still-valid or locks the holder out of a session they legitimately hold. |
+/// | **SR2** | **Atomicity.** [`rotate_refresh_token`](Self::rotate_refresh_token) applies its three effects — delete the live session, write the retirement record, install the replacement — as one atomic unit conditioned on `live_hash` still being live **and** its stored `scopes` still matching `replacement.scopes`, or applies none of them. A partial application either strands the old generation as still-valid or locks the holder out of a session they legitimately hold; conditioning on `scopes` prevents a concurrent refresh from overwriting a scope narrowing applied by [`update_session_scopes`](Self::update_session_scopes). |
 /// | **SR3** | **Single live generation.** At most one generation of a family is live at any instant, under concurrent redemption. Two callers redeeming the same hash produce exactly one `true` return. |
 /// | **SR4** | **Retirement durability.** By the time a rotation is observable, the retirement record it wrote is readable. A rotation whose replacement is visible before its retirement record leaves a window in which reuse reads as unknown. |
-/// | **SR5** | **Revocation completeness.** [`revoke_family`](Self::revoke_family) removes the family's live generation and every retained retirement record, and returns the count removed, or it errors. [`revoke_all_user_sessions`](Self::revoke_all_user_sessions) gives the same removal guarantee across all of a user's families and returns the number of live sessions (families with a live generation) removed. Neither reports success for work it did not do. |
+/// | **SR5** | **Revocation completeness.** [`revoke_family`](Self::revoke_family) removes the family's live generation and every retained retirement record, and returns the count removed, or it errors. [`revoke_all_user_sessions`](Self::revoke_all_user_sessions) gives the same removal guarantee across all of a user's families and returns the number of live sessions (families with a live generation) removed. [`revoke_user_sessions_by_kind`](Self::revoke_user_sessions_by_kind) gives the same removal guarantee across every family of a user matching the given `SessionKind`, leaves families of the other kind and their retirement records untouched, and returns the number of matching live sessions removed. None reports success for work it did not do. |
 ///
 /// Identifiers passed to this port are minted by core: refresh-token hashes
 /// are SHA-256 hex digests of opaque tokens (never the raw tokens), and family
@@ -98,7 +98,10 @@ pub trait SessionRepository: Send + Sync {
     /// `live_hash`, write a [`RetiredRefreshToken`] for it naming
     /// `replacement.refresh_token_hash` as successor, and install `replacement`
     /// — as one atomic unit conditioned on `live_hash` still being that
-    /// family's live generation (SR2).
+    /// family's live generation **and** its stored `scopes` still equalling
+    /// `replacement.scopes` (SR2), so a concurrent
+    /// [`update_session_scopes`](Self::update_session_scopes) is never
+    /// overwritten by a rotation that read the pre-narrowing scopes.
     ///
     /// Returns `true` when the swap was applied, `false` when the condition
     /// failed because a concurrent redemption moved the live generation first
@@ -126,6 +129,40 @@ pub trait SessionRepository: Send + Sync {
     /// pre-rotation row with no `family_id`, which counts as one). Retirement
     /// records are not counted. Idempotent: no live sessions returns `Ok(0)`.
     async fn revoke_all_user_sessions(&self, user_id: &str) -> Result<u64>;
+
+    /// Remove every live generation and retained retirement record across
+    /// every family of `user_id` whose `session_kind` equals `session_kind`
+    /// (SR5 scoped to that kind), leaving families of the other kind and
+    /// their retirement records untouched. Returns the number of matching
+    /// **sessions** removed — families of that kind with a live generation
+    /// (including one past `expires_at` the reaper has not swept, and a
+    /// pre-rotation row with no `family_id` when `session_kind` is
+    /// `FirstParty`). Retirement records and live-less families are removed
+    /// but never counted. Pre-migration rows without `session_kind` match
+    /// `FirstParty` only. Idempotent: no matching live sessions returns
+    /// `Ok(0)`.
+    async fn revoke_user_sessions_by_kind(
+        &self,
+        user_id: &str,
+        session_kind: SessionKind,
+    ) -> Result<u64>;
+
+    /// Compare-and-swap a live family's granted scopes: atomically replace
+    /// `scopes` with `new_scopes` on the live session `(token_hash,
+    /// family_id)` **only if** its stored `scopes` still equal
+    /// `expected_scopes`, returning `Ok(true)`. Returns `Ok(false)` and
+    /// modifies nothing when no live generation matches (a concurrent
+    /// rotation or revocation) or the stored scopes differ (a concurrent
+    /// narrowing). Both slices are validated, deduplicated, sorted scope
+    /// tokens, so equality is element-wise. The port does not check
+    /// `new_scopes ⊆ expected_scopes`; that policy lives in core.
+    async fn update_session_scopes(
+        &self,
+        token_hash: &Secret<String>,
+        family_id: &str,
+        expected_scopes: &[String],
+        new_scopes: &[String],
+    ) -> Result<bool>;
 
     /// List the live generation of each of `user_id`'s families whose
     /// `expires_at` is after `now`, ordered by `created_at` descending, at most

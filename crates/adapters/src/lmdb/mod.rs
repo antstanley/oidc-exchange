@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use heed::types::{Bytes, Str};
 use heed::{CommitOrAbort, Database, Env, EnvOpenOptions, RwTxn};
 use oidc_exchange_core::domain::{
-    is_valid_family_id, RefreshResolution, RetiredRefreshToken, Session,
+    is_valid_family_id, RefreshResolution, RetiredRefreshToken, Session, SessionKind,
 };
 use oidc_exchange_core::error::Error;
 use oidc_exchange_core::ports::SessionRepository;
@@ -39,7 +39,8 @@ const FAMILY_INDEX_KIND_RETIRED: &str = "retired";
 /// An expired entry queued for deletion by the batched sweep, carrying
 /// everything needed to unhook its index filings.
 enum Expired {
-    Live(Session),
+    /// Boxed: a `Session` is several times larger than a retirement record.
+    Live(Box<Session>),
     Retired(RetiredRefreshToken),
 }
 
@@ -169,6 +170,7 @@ fn retirement_record(
             reuse_retention_secs,
             replacement.expires_at,
         ),
+        session_kind: live.session_kind,
     }
 }
 
@@ -501,6 +503,14 @@ impl SessionRepository for LmdbSessionRepository {
                     return Ok(false);
                 }
             };
+            // Scope-preservation condition (SR2): a concurrent
+            // `update_session_scopes` that narrowed the live generation after
+            // the caller read it must not be overwritten by a replacement
+            // carrying the pre-narrowing set.
+            if live.scopes != replacement.scopes {
+                drop(wtxn);
+                return Ok(false);
+            }
             let legacy_row = live.family_id.is_empty();
             if !legacy_row {
                 // A rotation replaces a generation of the same family —
@@ -740,7 +750,7 @@ impl SessionRepository for LmdbSessionRepository {
                     let (_key, bytes) = result.map_err(Dbs::store_err)?;
                     if let Ok(session) = serde_json::from_slice::<Session>(bytes) {
                         if session.expires_at <= now {
-                            expired.push(Expired::Live(session));
+                            expired.push(Expired::Live(Box::new(session)));
                         }
                     }
                 }
@@ -918,6 +928,146 @@ impl SessionRepository for LmdbSessionRepository {
         })?
     }
 
+    /// The kind-filtered sibling of `revoke_all_user_sessions` (SR5 scoped to
+    /// `session_kind`): one exclusive write transaction reads the user's live
+    /// generations off the `user_sessions` index and their retained
+    /// retirement records off `retired_tokens`, and removes only the entries
+    /// whose `session_kind` matches. Records written before the field existed
+    /// deserialize as `FirstParty`, so legacy and pre-rotation rows match
+    /// only `FirstParty`.
+    #[instrument(skip(self))]
+    async fn revoke_user_sessions_by_kind(
+        &self,
+        user_id: &str,
+        session_kind: SessionKind,
+    ) -> oidc_exchange_core::error::Result<u64> {
+        assert!(
+            !user_id.is_empty(),
+            "revoke_user_sessions_by_kind: user_id must not be empty"
+        );
+
+        let env = self.env.clone();
+        let dbs = self.databases();
+        let user_id = user_id.to_owned();
+
+        tokio::task::spawn_blocking(move || {
+            let mut wtxn = env.write_txn().map_err(Dbs::store_err)?;
+            let prefix = format!("{user_id}:");
+
+            let mut live: Vec<(String, Session)> = Vec::new();
+            {
+                let iter = dbs
+                    .user_sessions
+                    .prefix_iter(&wtxn, &prefix)
+                    .map_err(Dbs::store_err)?;
+                for result in iter {
+                    let (key, _val) = result.map_err(Dbs::store_err)?;
+                    let token_hash = key
+                        .strip_prefix(&prefix)
+                        .expect("prefix_iter keys carry the prefix")
+                        .to_owned();
+                    let bytes = dbs
+                        .sessions
+                        .get(&wtxn, token_hash.as_str())
+                        .map_err(Dbs::store_err)?
+                        .ok_or_else(|| {
+                            Dbs::store_err(format!(
+                                "user_sessions names live session {token_hash} but none is stored"
+                            ))
+                        })?;
+                    let session: Session = serde_json::from_slice(bytes).map_err(Dbs::store_err)?;
+                    assert_eq!(
+                        session.user_id, user_id,
+                        "user_sessions entry must agree with the stored session's owner"
+                    );
+                    if session.session_kind == session_kind {
+                        live.push((token_hash, session));
+                    }
+                }
+            }
+            let mut retired: Vec<RetiredRefreshToken> = Vec::new();
+            {
+                let iter = dbs.retired_tokens.iter(&wtxn).map_err(Dbs::store_err)?;
+                for result in iter {
+                    let (_key, bytes) = result.map_err(Dbs::store_err)?;
+                    let record: RetiredRefreshToken =
+                        serde_json::from_slice(bytes).map_err(Dbs::store_err)?;
+                    if record.user_id == user_id && record.session_kind == session_kind {
+                        retired.push(record);
+                    }
+                }
+            }
+
+            for (token_hash, session) in &live {
+                remove_live_entry(&dbs, &mut wtxn, token_hash, session)?;
+            }
+            for record in &retired {
+                remove_retired_entry(&dbs, &mut wtxn, record)?;
+            }
+
+            wtxn.commit().map_err(Dbs::store_err)?;
+
+            // One live generation per matching family (or one pre-rotation
+            // row): the live entries removed are the sessions removed.
+            Ok(live.len() as u64)
+        })
+        .await
+        .map_err(|e| Error::StoreError {
+            detail: e.to_string(),
+        })?
+    }
+
+    /// Compare-and-swap on the live generation's `scopes`, evaluated inside
+    /// one exclusive write transaction: the row must still be live under
+    /// `token_hash`, belong to `family_id`, and carry exactly
+    /// `expected_scopes`. Any mismatch writes nothing and returns `false`.
+    #[instrument(skip(self, token_hash, expected_scopes, new_scopes))]
+    async fn update_session_scopes(
+        &self,
+        token_hash: &Secret<String>,
+        family_id: &str,
+        expected_scopes: &[String],
+        new_scopes: &[String],
+    ) -> oidc_exchange_core::error::Result<bool> {
+        assert!(
+            !token_hash.expose().is_empty(),
+            "update_session_scopes: token_hash must not be empty"
+        );
+
+        let env = self.env.clone();
+        let dbs = self.databases();
+        let token_hash = token_hash.expose().to_owned();
+        let family_id = family_id.to_owned();
+        let expected_scopes = expected_scopes.to_vec();
+        let new_scopes = new_scopes.to_vec();
+
+        tokio::task::spawn_blocking(move || {
+            let mut wtxn = env.write_txn().map_err(Dbs::store_err)?;
+            let mut session: Session = match dbs
+                .sessions
+                .get(&wtxn, token_hash.as_str())
+                .map_err(Dbs::store_err)?
+            {
+                Some(bytes) => serde_json::from_slice(bytes).map_err(Dbs::store_err)?,
+                None => return Ok(false),
+            };
+            if session.family_id != family_id || session.scopes != expected_scopes {
+                return Ok(false);
+            }
+            session.scopes = new_scopes;
+            let json = serde_json::to_vec(&session).map_err(Dbs::store_err)?;
+            dbs.sessions
+                .put(&mut wtxn, token_hash.as_str(), &json)
+                .map_err(Dbs::store_err)?;
+            wtxn.commit().map_err(Dbs::store_err)?;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| Error::StoreError {
+            detail: e.to_string(),
+        })?
+    }
+
     #[instrument(skip(self, key))]
     async fn put_single_use(
         &self,
@@ -1060,6 +1210,11 @@ mod tests {
             ip_address: None,
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         }
     }
 
@@ -1479,6 +1634,11 @@ mod single_use_tests {
             user_agent: None,
             ip_address: None,
             location: None,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
         repo.store_refresh_token(&legacy)
             .await
@@ -1563,6 +1723,11 @@ mod single_use_tests {
             user_agent: None,
             ip_address: None,
             location: None,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
         repo.store_refresh_token(&legacy)
             .await
@@ -1855,6 +2020,168 @@ mod single_use_tests {
             "exactly the post-sweep session remains active"
         );
     }
+
+    /// Overwrite the stored JSON under `key` in `db` with the same record
+    /// minus `fields`, reproducing a row written before those fields existed.
+    fn strip_json_fields(
+        repo: &LmdbSessionRepository,
+        db: Database<'static, Str, Bytes>,
+        key: &str,
+        fields: &[&str],
+    ) {
+        let mut wtxn = repo.env.write_txn().expect("write txn");
+        let bytes = db.get(&wtxn, key).expect("get").expect("record present");
+        let mut value: serde_json::Value = serde_json::from_slice(bytes).expect("stored JSON");
+        let object = value.as_object_mut().expect("JSON object");
+        for field in fields {
+            assert!(
+                object.remove(*field).is_some(),
+                "fixture must have written {field}"
+            );
+        }
+        let legacy = serde_json::to_vec(&value).expect("encode legacy JSON");
+        db.put(&mut wtxn, key, &legacy).expect("put legacy JSON");
+        wtxn.commit().expect("commit");
+    }
+
+    const MULTI_AUDIENCE_FIELDS: [&str; 5] = [
+        "session_kind",
+        "audience",
+        "client_id",
+        "client_name",
+        "scopes",
+    ];
+
+    /// Session and retirement records serialized before multi-audience
+    /// sessions carry none of the new fields: they deserialize as a
+    /// first-party family with defaults, match only `FirstParty` in
+    /// kind-filtered revocation, and are removed (live and retired) by it.
+    #[tokio::test]
+    async fn legacy_records_without_multi_audience_fields_read_as_first_party() {
+        let test = create_test_repo().await;
+        let repo = &test.repo;
+        let chain = family_chain("lmdb:legacy-kind", 0, "usr_legacy_kind");
+        repo.store_refresh_token(&chain.gen0).await.expect("store");
+        assert!(
+            repo.rotate_refresh_token(chain.gen0.refresh_token_hash.expose(), &chain.gen1)
+                .await
+                .expect("rotate"),
+            "rotation must win"
+        );
+        strip_json_fields(
+            repo,
+            repo.sessions,
+            chain.gen1.refresh_token_hash.expose(),
+            &MULTI_AUDIENCE_FIELDS,
+        );
+        strip_json_fields(
+            repo,
+            repo.retired_tokens,
+            chain.gen0.refresh_token_hash.expose(),
+            &["session_kind"],
+        );
+
+        match repo
+            .resolve_refresh_token(chain.gen1.refresh_token_hash.expose())
+            .await
+            .expect("resolve legacy live")
+        {
+            RefreshResolution::Live(session) => {
+                assert_eq!(session.session_kind, SessionKind::FirstParty);
+                assert_eq!(session.audience, "");
+                assert_eq!(session.client_id, None);
+                assert_eq!(session.client_name, None);
+                assert!(session.scopes.is_empty());
+            }
+            other => panic!("legacy live row must resolve Live, got {other:?}"),
+        }
+
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind("usr_legacy_kind", SessionKind::OauthClient)
+                .await
+                .expect("revoke oauth"),
+            0,
+            "a legacy row never matches OauthClient"
+        );
+        assert!(matches!(
+            repo.resolve_refresh_token(chain.gen0.refresh_token_hash.expose())
+                .await
+                .expect("resolve legacy retired"),
+            RefreshResolution::Superseded { .. }
+        ));
+
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind("usr_legacy_kind", SessionKind::FirstParty)
+                .await
+                .expect("revoke first-party"),
+            1
+        );
+        for hash in [
+            chain.gen0.refresh_token_hash.expose(),
+            chain.gen1.refresh_token_hash.expose(),
+        ] {
+            assert_eq!(
+                repo.resolve_refresh_token(hash).await.expect("resolve"),
+                RefreshResolution::Unknown
+            );
+        }
+        assert_eq!(
+            repo.revoke_family(&chain.family_id).await.expect("revoke"),
+            0,
+            "no family_index filing may survive the kind-filtered sweep"
+        );
+    }
+
+    /// A pre-rotation row (empty `family_id`, no family-index filing) is a
+    /// first-party session: `OauthClient` leaves it alone and `FirstParty`
+    /// removes and counts it.
+    #[tokio::test]
+    async fn pre_rotation_row_matches_first_party_and_survives_oauth_client() {
+        let test = create_test_repo().await;
+        let repo = &test.repo;
+        let base = Utc::now();
+        let mut legacy = session_contract::generation_session(
+            "usr_pre_rotation",
+            &fixture_family_id("lmdb:pre-rotation"),
+            0,
+            session_contract::fixture_hash("lmdb:pre-rotation:row"),
+            base + chrono::Duration::hours(1),
+            base,
+            None,
+        );
+        legacy.family_id = String::new();
+        repo.store_refresh_token(&legacy).await.expect("store");
+
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind("usr_pre_rotation", SessionKind::OauthClient)
+                .await
+                .expect("revoke oauth"),
+            0
+        );
+        assert!(matches!(
+            repo.resolve_refresh_token(legacy.refresh_token_hash.expose())
+                .await
+                .expect("resolve"),
+            RefreshResolution::Live(_)
+        ));
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind("usr_pre_rotation", SessionKind::FirstParty)
+                .await
+                .expect("revoke first-party"),
+            1
+        );
+        assert_eq!(
+            repo.resolve_refresh_token(legacy.refresh_token_hash.expose())
+                .await
+                .expect("resolve"),
+            RefreshResolution::Unknown
+        );
+        assert!(repo
+            .list_live_sessions("usr_pre_rotation", Utc::now(), 50)
+            .await
+            .expect("list")
+            .is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -2023,6 +2350,11 @@ mod leak_span_tests_2 {
             ip_address: Some(IP_SENTINEL.to_string()),
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         }
     }
 

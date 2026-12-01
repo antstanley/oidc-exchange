@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use fred::prelude::*;
 use fred::types::ExpireOptions;
 use oidc_exchange_core::domain::{
-    is_valid_family_id, RefreshResolution, RetiredRefreshToken, Session,
+    is_valid_family_id, RefreshResolution, RetiredRefreshToken, Session, SessionKind,
 };
 use oidc_exchange_core::error::{Error, Result};
 use oidc_exchange_core::ports::SessionRepository;
@@ -35,10 +35,13 @@ const SCAN_BATCH_COUNT: u32 = 256;
 /// user set. ARGV[1] replacement hash · ARGV[2] presented (live) hash ·
 /// ARGV[3] owner user id · ARGV[4] replacement TTL seconds · ARGV[5]
 /// retirement-record TTL seconds · ARGV[6] retired_at timestamp · ARGV[7]
-/// retirement deadline timestamp · ARGV[8] family-set TTL seconds ·
-/// ARGV[9..] the replacement's field name/value pairs.
+/// retirement deadline timestamp · ARGV[8] family-set TTL seconds · ARGV[9]
+/// the replacement's canonical `scopes` JSON · ARGV[10..] the replacement's
+/// field name/value pairs.
 ///
-/// Returns `0` when the CAS condition fails (the live generation moved —
+/// Returns `0` when the CAS condition fails (the live generation moved, or
+/// its stored `scopes` — absent/empty read as `"[]"` — no longer equal the
+/// replacement's because a concurrent `update_session_scopes` narrowed them;
 /// nothing has been written), `-1` when the proposed replacement already
 /// exists (a caller bug, surfaced to the caller as a store error), and `1`
 /// after installing every effect of the swap: delete the live row, write the
@@ -51,6 +54,8 @@ const SCAN_BATCH_COUNT: u32 = 256;
 /// field is absent or empty is a pre-rotation legacy row: the swap installs
 /// the replacement under whatever family the caller minted and writes *no*
 /// retirement record — there is no prior generation to detect reuse against.
+/// The retirement record carries the live row's `session_kind` (absent/empty
+/// normalised to `first_party`) so kind-filtered bulk revocation can find it.
 ///
 /// Every expiry is bumped with greatest-of semantics (`bump_ttl`), mirroring
 /// the store path: no concurrent shorter-lived write may shorten a set's
@@ -70,17 +75,28 @@ local user_id = redis.call('HGET', KEYS[1], 'user_id')
 if user_id ~= ARGV[3] then
   return redis.error_reply('rotate_refresh_token: live row belongs to a different user')
 end
+local live_scopes = redis.call('HGET', KEYS[1], 'scopes')
+if (not live_scopes) or live_scopes == '' then
+  live_scopes = '[]'
+end
+if live_scopes ~= ARGV[9] then
+  return 0
+end
 if redis.call('EXISTS', KEYS[3]) == 1 then
   return -1
 end
 
 local live_family = redis.call('HGET', KEYS[1], 'family_id')
 local is_legacy = (not live_family) or live_family == ''
+local live_kind = redis.call('HGET', KEYS[1], 'session_kind')
+if (not live_kind) or live_kind == '' then
+  live_kind = 'first_party'
+end
 
 redis.call('DEL', KEYS[1])
 redis.call('SREM', KEYS[5], ARGV[2])
 
-for i = 9, #ARGV, 2 do
+for i = 10, #ARGV, 2 do
   redis.call('HSET', KEYS[3], ARGV[i], ARGV[i + 1])
 end
 redis.call('EXPIRE', KEYS[3], tonumber(ARGV[4]))
@@ -93,7 +109,8 @@ if not is_legacy then
     'family_id', live_family,
     'successor_hash', ARGV[1],
     'retired_at', ARGV[6],
-    'expires_at', ARGV[7])
+    'expires_at', ARGV[7],
+    'session_kind', live_kind)
   redis.call('EXPIRE', KEYS[2], tonumber(ARGV[5]))
   redis.call('SADD', KEYS[4], ARGV[2])
 end
@@ -116,6 +133,94 @@ fn encode_location(session: &Session) -> Result<String> {
         .map_err(|e| Error::StoreError {
             detail: format!("failed to encode session location: {e}"),
         })
+}
+
+/// The scope-narrowing compare-and-swap, run as one `EVAL`'d script so the
+/// condition and the write cannot interleave with a rotation or another
+/// narrowing.
+///
+/// KEYS[1] live session hash. ARGV[1] expected `family_id` · ARGV[2]
+/// canonical JSON of `expected_scopes` · ARGV[3] canonical JSON of
+/// `new_scopes`.
+///
+/// Returns `1` after replacing the `scopes` field, `0` (nothing written) when
+/// the key is gone, belongs to another family, or its stored `scopes`
+/// (absent/empty read as `"[]"`) differ from ARGV[2]. `HSET` on an existing
+/// key leaves its TTL untouched, so the family's absolute deadline holds.
+const UPDATE_SCOPES_SCRIPT: &str = r#"
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return 0
+end
+local family = redis.call('HGET', KEYS[1], 'family_id')
+if (not family) or family ~= ARGV[1] then
+  return 0
+end
+local scopes = redis.call('HGET', KEYS[1], 'scopes')
+if (not scopes) or scopes == '' then
+  scopes = '[]'
+end
+if scopes ~= ARGV[2] then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'scopes', ARGV[3])
+return 1
+"#;
+
+/// Canonical text form of a scope list as stored in the hash's `scopes`
+/// field: compact JSON from `serde_json::to_string` (`"[]"` when empty). The
+/// rotation and narrowing scripts compare this text byte-for-byte, so every
+/// writer and every expected value must go through this one encoder.
+fn encode_scopes(scopes: &[String]) -> Result<String> {
+    serde_json::to_string(scopes).map_err(|e| Error::StoreError {
+        detail: format!("failed to encode session scopes: {e}"),
+    })
+}
+
+/// The multi-audience binding fields every session hash carries, in the
+/// shape `store_refresh_token` and `ROTATION_SCRIPT` both write. Absent
+/// optional values are stored as the empty string and read back as `None`.
+fn binding_fields(session: &Session) -> Result<[(&'static str, String); 5]> {
+    Ok([
+        ("session_kind", session.session_kind.as_str().to_string()),
+        ("audience", session.audience.clone()),
+        ("client_id", session.client_id.clone().unwrap_or_default()),
+        (
+            "client_name",
+            session.client_name.clone().unwrap_or_default(),
+        ),
+        ("scopes", encode_scopes(&session.scopes)?),
+    ])
+}
+
+/// Decode a stored `session_kind` field: absent or empty (hashes written
+/// before the field existed) is `FirstParty`; any other unrecognised value
+/// is corruption and surfaces as a store error.
+fn decode_session_kind(value: Option<&String>) -> Result<SessionKind> {
+    match value {
+        None => Ok(SessionKind::FirstParty),
+        Some(v) if v.is_empty() => Ok(SessionKind::FirstParty),
+        Some(v) => SessionKind::parse(v).ok_or_else(|| Error::StoreError {
+            detail: format!("unrecognized session_kind field: {v:?}"),
+        }),
+    }
+}
+
+/// Decode a stored `scopes` field: absent or empty is the empty list; text
+/// that is not a JSON array of strings is a store error.
+fn decode_scopes(value: Option<&String>) -> Result<Vec<String>> {
+    match value {
+        Some(json) if !json.is_empty() => {
+            serde_json::from_str(json).map_err(|e| Error::StoreError {
+                detail: format!("invalid scopes field: {e}"),
+            })
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// An optional string field: absent or empty is `None`.
+fn decode_optional(value: Option<&String>) -> Option<String> {
+    value.filter(|v| !v.is_empty()).cloned()
 }
 
 pub struct ValkeySessionRepository {
@@ -246,7 +351,44 @@ impl ValkeySessionRepository {
             successor_hash: get_field("successor_hash")?,
             retired_at: parse_dt("retired_at")?,
             expires_at: parse_dt("expires_at")?,
+            // Records written before the field existed carry none: they read
+            // as `first_party`, like the live hashes they were retired from.
+            session_kind: decode_session_kind(values.get("session_kind"))?,
         }))
+    }
+
+    /// Delete `set_key` once it holds no members, so an emptied index set
+    /// does not linger as an empty key.
+    async fn drop_set_if_empty(&self, set_key: &str) -> Result<()> {
+        let remaining: u64 = self
+            .client
+            .scard(set_key)
+            .await
+            .map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })?;
+        if remaining == 0 {
+            self.client
+                .del::<(), _>(set_key)
+                .await
+                .map_err(|e| Error::StoreError {
+                    detail: e.to_string(),
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Remove `token_hash` from `{prefix}family:{family_id}`, dropping the
+    /// set if that emptied it.
+    async fn remove_family_member(&self, family_id: &str, token_hash: &str) -> Result<()> {
+        let family_key = self.family_key(family_id);
+        self.client
+            .srem::<(), _, _>(&family_key, token_hash)
+            .await
+            .map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })?;
+        self.drop_set_if_empty(&family_key).await
     }
 
     fn single_use_key(&self, key: &str) -> String {
@@ -290,7 +432,7 @@ impl SessionRepository for ValkeySessionRepository {
             session.family_id
         );
 
-        let fields: Vec<(&str, String)> = vec![
+        let mut fields: Vec<(&str, String)> = vec![
             ("user_id", session.user_id.clone()),
             (
                 "refresh_token_hash",
@@ -313,6 +455,7 @@ impl SessionRepository for ValkeySessionRepository {
             ("location", encode_location(session)?),
             ("created_at", session.created_at.to_rfc3339()),
         ];
+        fields.extend(binding_fields(session)?);
 
         // Batch the hash write, both TTLs, the user-set membership, and the counter INCR into
         // a single pipeline so a crash between commands can never leave a TTL-less hash, a
@@ -503,6 +646,13 @@ impl SessionRepository for ValkeySessionRepository {
                 _ => None,
             },
             created_at: parse_dt(&created_at_str)?,
+            // Hashes written before multi-audience sessions carry none of
+            // these fields and read back as a first-party row with defaults.
+            session_kind: decode_session_kind(values.get("session_kind"))?,
+            audience: values.get("audience").cloned().unwrap_or_default(),
+            client_id: decode_optional(values.get("client_id")),
+            client_name: decode_optional(values.get("client_name")),
+            scopes: decode_scopes(values.get("scopes"))?,
         }))
     }
 
@@ -552,8 +702,11 @@ impl SessionRepository for ValkeySessionRepository {
     /// both set memberships — or nothing (SR2/SR3/SR4). The CAS condition is
     /// the live key's existence inside the atomic script: a concurrent
     /// redemption that moved it first makes the script answer `0` and this
-    /// returns `false` with no partial swap. See [`ROTATION_SCRIPT`] for the
-    /// legacy-row rule and why the counter is deliberately untouched.
+    /// returns `false` with no partial swap. The script also refuses (`false`)
+    /// when the live row's stored `scopes` no longer equal
+    /// `replacement.scopes`, so a concurrent narrowing is never overwritten.
+    /// See [`ROTATION_SCRIPT`] for the legacy-row rule and why the counter is
+    /// deliberately untouched.
     #[instrument(skip(self, live_hash, replacement), fields(token_hash, user_id = %replacement.user_id))]
     async fn rotate_refresh_token(&self, live_hash: &str, replacement: &Session) -> Result<bool> {
         assert!(
@@ -599,8 +752,9 @@ impl SessionRepository for ValkeySessionRepository {
             /* ARGV[6] */ now.to_rfc3339(),
             /* ARGV[7] */ retired_expires_at.to_rfc3339(),
             /* ARGV[8] */ ttl_seconds.to_string(),
+            /* ARGV[9] */ encode_scopes(&replacement.scopes)?,
         ];
-        // ARGV[9..]: the replacement's field pairs, HSET'ed verbatim so the
+        // ARGV[10..]: the replacement's field pairs, HSET'ed verbatim so the
         // script's install writes exactly what `store_refresh_token` would.
         args.push("user_id".to_string());
         args.push(replacement.user_id.clone());
@@ -631,6 +785,10 @@ impl SessionRepository for ValkeySessionRepository {
         args.push(encode_location(replacement)?);
         args.push("created_at".to_string());
         args.push(replacement.created_at.to_rfc3339());
+        for (name, value) in binding_fields(replacement)? {
+            args.push(name.to_string());
+            args.push(value);
+        }
 
         let keys: Vec<String> = vec![
             self.session_key(live_hash),
@@ -1207,6 +1365,199 @@ impl SessionRepository for ValkeySessionRepository {
         Ok(deleted_count)
     }
 
+    /// The kind-filtered sibling of `revoke_all_user_sessions` (SR5 scoped to
+    /// `session_kind`), with the same read-then-delete shape: inspect every
+    /// session the user set names, multi-key `DEL` only the matching live
+    /// keys, decrement the counter by what was actually deleted, unhook only
+    /// the matching hashes from the user and family sets, and sweep
+    /// `{prefix}retired:*` for this user's matching retirement records. A
+    /// missing or expired key is skipped (never treated as a live
+    /// `first_party` session); absent/empty `session_kind` reads as
+    /// `FirstParty`, so legacy and pre-rotation rows match only `FirstParty`.
+    #[instrument(skip(self))]
+    async fn revoke_user_sessions_by_kind(
+        &self,
+        user_id: &str,
+        session_kind: SessionKind,
+    ) -> Result<u64> {
+        assert!(
+            !user_id.is_empty(),
+            "revoke_user_sessions_by_kind: user_id must not be empty"
+        );
+        let user_set_key = self.user_sessions_key(user_id);
+
+        let token_hashes: Vec<String> =
+            self.client
+                .smembers(&user_set_key)
+                .await
+                .map_err(|e| Error::StoreError {
+                    detail: e.to_string(),
+                })?;
+
+        // Classify each named session by its stored kind. A member whose key
+        // is gone (expired natively or already revoked) is stale index state,
+        // not a session of either kind.
+        let mut matching: Vec<(String, String)> = Vec::new();
+        for token_hash in &token_hashes {
+            let fields: std::collections::HashMap<String, String> = self
+                .client
+                .hgetall(self.session_key(token_hash))
+                .await
+                .map_err(|e| Error::StoreError {
+                    detail: e.to_string(),
+                })?;
+            if fields.is_empty() {
+                continue;
+            }
+            if decode_session_kind(fields.get("session_kind"))? != session_kind {
+                continue;
+            }
+            let family_id = fields.get("family_id").cloned().unwrap_or_default();
+            matching.push((token_hash.clone(), family_id));
+        }
+
+        // One multi-key DEL of the matching live keys; its return value is
+        // the number that still existed, which is both the counter decrement
+        // and the session count.
+        let deleted_count: u64 = if matching.is_empty() {
+            0
+        } else {
+            let keys: Vec<String> = matching
+                .iter()
+                .map(|(token_hash, _)| self.session_key(token_hash))
+                .collect();
+            self.client.del(keys).await.map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })?
+        };
+        assert!(
+            deleted_count <= matching.len() as u64,
+            "deleted session-key count must not exceed the matching hashes read, \
+             got deleted={deleted_count} matching={}",
+            matching.len()
+        );
+
+        if deleted_count > 0 {
+            let deleted_count_i64 =
+                i64::try_from(deleted_count).map_err(|_| Error::StoreError {
+                    detail: format!(
+                        "deleted session-key count {deleted_count} overflows i64 for DECRBY"
+                    ),
+                })?;
+            // Reconciled state, not an invariant: clamped, never asserted
+            // (see `decr_counter_clamped`).
+            self.decr_counter_clamped(deleted_count_i64).await?;
+        }
+
+        if !matching.is_empty() {
+            let hashes: Vec<&str> = matching.iter().map(|(h, _)| h.as_str()).collect();
+            self.client
+                .srem::<(), _, _>(&user_set_key, hashes)
+                .await
+                .map_err(|e| Error::StoreError {
+                    detail: e.to_string(),
+                })?;
+            self.drop_set_if_empty(&user_set_key).await?;
+        }
+        for (token_hash, family_id) in &matching {
+            // A pre-rotation row belongs to no family and has no membership.
+            if family_id.is_empty() {
+                continue;
+            }
+            self.remove_family_member(family_id, token_hash).await?;
+        }
+
+        // The same removal guarantee for retained retirement records: sweep
+        // this prefix's `{prefix}retired:*` keys and remove only records of
+        // this user whose (defaulted) kind matches, plus their family-set
+        // memberships.
+        let retired_prefix = format!("{}retired:", self.key_prefix);
+        let retired_pattern = format!("{retired_prefix}*");
+        let retired_keys: Vec<Key> = {
+            use futures::stream::TryStreamExt;
+            self.client
+                .scan_buffered(retired_pattern.as_str(), Some(SCAN_BATCH_COUNT), None)
+                .try_collect()
+                .await
+                .map_err(|e| Error::StoreError {
+                    detail: e.to_string(),
+                })?
+        };
+        for key in retired_keys {
+            let key = key.as_str_lossy().into_owned();
+            let fields: std::collections::HashMap<String, String> = self
+                .client
+                .hgetall(&key)
+                .await
+                .map_err(|e| Error::StoreError {
+                    detail: e.to_string(),
+                })?;
+            if fields.get("user_id").map(String::as_str) != Some(user_id) {
+                continue;
+            }
+            if decode_session_kind(fields.get("session_kind"))? != session_kind {
+                continue;
+            }
+            let record_hash = key
+                .strip_prefix(&retired_prefix)
+                .unwrap_or(&key)
+                .to_string();
+            let deleted: u64 = self.client.del(&key).await.map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })?;
+            assert!(
+                deleted <= 1,
+                "DEL of a single key must return 0 or 1, got {deleted}"
+            );
+            if deleted == 1 {
+                if let Some(family_id) = fields.get("family_id").filter(|f| !f.is_empty()) {
+                    self.remove_family_member(family_id, &record_hash).await?;
+                }
+            }
+        }
+
+        // One session key per live generation, one live generation per
+        // family: the matching keys that actually existed are the sessions
+        // removed.
+        Ok(deleted_count)
+    }
+
+    /// One `EVAL` of [`UPDATE_SCOPES_SCRIPT`]: replace the live generation's
+    /// `scopes` only while it is still live under `token_hash`, belongs to
+    /// `family_id`, and carries exactly `expected_scopes`. The key's TTL is
+    /// preserved.
+    #[instrument(skip(self, token_hash, expected_scopes, new_scopes))]
+    async fn update_session_scopes(
+        &self,
+        token_hash: &Secret<String>,
+        family_id: &str,
+        expected_scopes: &[String],
+        new_scopes: &[String],
+    ) -> Result<bool> {
+        assert!(
+            !token_hash.expose().is_empty(),
+            "update_session_scopes: token_hash must not be empty"
+        );
+        let keys: Vec<String> = vec![self.session_key(token_hash.expose())];
+        let args: Vec<String> = vec![
+            family_id.to_string(),
+            encode_scopes(expected_scopes)?,
+            encode_scopes(new_scopes)?,
+        ];
+        let outcome: i64 = self
+            .client
+            .eval(UPDATE_SCOPES_SCRIPT, keys, args)
+            .await
+            .map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })?;
+        match outcome {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => unreachable!("UPDATE_SCOPES_SCRIPT returns only 0 or 1; got {other}"),
+        }
+    }
+
     #[instrument(skip(self, key))]
     async fn put_single_use(&self, key: &str, expires_at: DateTime<Utc>) -> Result<bool> {
         assert!(!key.is_empty(), "single-use key must be non-empty");
@@ -1291,7 +1642,7 @@ mod tests {
     const TEST_REUSE_RETENTION_SECS: u64 = 3600;
 
     /// Env var carrying the Valkey/Redis URL used by the `#[ignore]`d tests below; defaults to
-    /// a local server, matching how the DynamoDB Local tests hardcode their endpoint.
+    /// a local server, matching how the DynamoDB tests default theirs.
     fn valkey_test_url() -> String {
         std::env::var("VALKEY_TEST_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string())
     }
@@ -1331,6 +1682,11 @@ mod tests {
             ip_address: Some("10.0.0.1".to_string()),
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         }
     }
 
@@ -2350,6 +2706,358 @@ mod tests {
         cleanup_prefix(&repo).await;
     }
 
+    /// Hashes written before multi-audience sessions carry none of the new
+    /// fields: a legacy live hash (HSET field by field, exactly as the old
+    /// store path wrote it) reads back as a first-party row with defaults, a
+    /// retirement record without `session_kind` reads as `FirstParty`, and
+    /// both match only `FirstParty` in kind-filtered revocation.
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn legacy_hashes_without_multi_audience_fields_read_as_first_party() {
+        let repo = create_test_repo().await;
+        let user = "usr_valkey_legacy_kind";
+        let chain = family_chain("valkey:legacy-kind", 0, user);
+        repo.store_refresh_token(&chain.gen0).await.expect("store");
+        assert!(
+            repo.rotate_refresh_token(chain.gen0.refresh_token_hash.expose(), &chain.gen1)
+                .await
+                .expect("rotate"),
+            "rotation must win"
+        );
+
+        // Rewrite the live generation as a pre-multi-audience hash.
+        let live = &chain.gen1;
+        let live_key = repo.session_key(live.refresh_token_hash.expose());
+        repo.client
+            .del::<(), _>(&live_key)
+            .await
+            .expect("drop live hash");
+        let legacy_fields: Vec<(&str, String)> = vec![
+            ("user_id", live.user_id.clone()),
+            (
+                "refresh_token_hash",
+                live.refresh_token_hash.expose().clone(),
+            ),
+            ("family_id", live.family_id.clone()),
+            ("generation", live.generation.to_string()),
+            ("provider", live.provider.clone()),
+            ("rotated_at", String::new()),
+            ("expires_at", live.expires_at.to_rfc3339()),
+            ("device_id", String::new()),
+            ("user_agent", String::new()),
+            ("ip_address", String::new()),
+            ("created_at", live.created_at.to_rfc3339()),
+        ];
+        repo.client
+            .hset::<(), _, _>(&live_key, legacy_fields)
+            .await
+            .expect("hset legacy hash");
+        repo.client
+            .expire::<(), _>(&live_key, 3600, None)
+            .await
+            .expect("ttl legacy hash");
+        let retired_key = repo.retired_key(chain.gen0.refresh_token_hash.expose());
+        let removed: u64 = repo
+            .client
+            .hdel(&retired_key, "session_kind")
+            .await
+            .expect("hdel retired session_kind");
+        assert_eq!(removed, 1, "rotation must have stamped session_kind");
+
+        let session = repo
+            .get_session_by_refresh_token(&live.refresh_token_hash)
+            .await
+            .expect("read legacy hash")
+            .expect("legacy hash present");
+        assert_eq!(session.session_kind, SessionKind::FirstParty);
+        assert_eq!(session.audience, "");
+        assert_eq!(session.client_id, None);
+        assert_eq!(session.client_name, None);
+        assert!(session.scopes.is_empty());
+        let record = repo
+            .get_retired_record(chain.gen0.refresh_token_hash.expose())
+            .await
+            .expect("read legacy record")
+            .expect("record present");
+        assert_eq!(record.session_kind, SessionKind::FirstParty);
+
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::OauthClient)
+                .await
+                .expect("revoke oauth"),
+            0,
+            "legacy hashes never match OauthClient"
+        );
+        assert!(repo
+            .get_retired_record(chain.gen0.refresh_token_hash.expose())
+            .await
+            .expect("read record")
+            .is_some());
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::FirstParty)
+                .await
+                .expect("revoke first-party"),
+            1
+        );
+        for key in [
+            live_key,
+            retired_key,
+            repo.family_key(&chain.family_id),
+            repo.user_sessions_key(user),
+        ] {
+            let exists: bool = repo.client.exists(&key).await.expect("exists");
+            assert!(!exists, "kind-filtered revocation must leave no {key}");
+        }
+
+        cleanup_prefix(&repo).await;
+    }
+
+    /// Multi-audience fields are stored as hash fields: `scopes` as compact
+    /// canonical JSON (`"[]"` when empty), absent optionals as empty strings,
+    /// and the retirement record stamped with the live row's kind.
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn multi_audience_fields_are_stored_as_hash_fields() {
+        let repo = create_test_repo().await;
+        let chain = family_chain("valkey:binding-fields", 0, "usr_binding_fields");
+        let mut gen0 = chain.gen0.clone();
+        gen0.session_kind = SessionKind::OauthClient;
+        gen0.audience = "https://mcp.example.com".to_string();
+        gen0.client_id = Some("client-1".to_string());
+        gen0.scopes = vec!["mcp:read".to_string(), "mcp:write".to_string()];
+        let mut gen1 = chain.gen1.clone();
+        gen1.session_kind = gen0.session_kind;
+        gen1.audience = gen0.audience.clone();
+        gen1.client_id = gen0.client_id.clone();
+        gen1.scopes = gen0.scopes.clone();
+        repo.store_refresh_token(&gen0).await.expect("store");
+
+        let key = repo.session_key(gen0.refresh_token_hash.expose());
+        let stored: std::collections::HashMap<String, String> =
+            repo.client.hgetall(&key).await.expect("hgetall");
+        assert_eq!(stored["session_kind"], "oauth_client");
+        assert_eq!(stored["audience"], "https://mcp.example.com");
+        assert_eq!(stored["client_id"], "client-1");
+        assert_eq!(stored["client_name"], "");
+        assert_eq!(stored["scopes"], r#"["mcp:read","mcp:write"]"#);
+
+        assert!(
+            repo.rotate_refresh_token(gen0.refresh_token_hash.expose(), &gen1)
+                .await
+                .expect("rotate"),
+            "rotation must win"
+        );
+        let retired_kind: Option<String> = repo
+            .client
+            .hget(
+                repo.retired_key(gen0.refresh_token_hash.expose()),
+                "session_kind",
+            )
+            .await
+            .expect("hget retired kind");
+        assert_eq!(retired_kind.as_deref(), Some("oauth_client"));
+        let replacement = repo
+            .get_session_by_refresh_token(&gen1.refresh_token_hash)
+            .await
+            .expect("read replacement")
+            .expect("replacement present");
+        assert_eq!(replacement.client_name, None);
+        assert_eq!(replacement.scopes, gen1.scopes);
+
+        let first_party = family_chain("valkey:binding-fields", 1, "usr_binding_fields").gen0;
+        repo.store_refresh_token(&first_party)
+            .await
+            .expect("store first-party");
+        let empty_scopes: Option<String> = repo
+            .client
+            .hget(
+                repo.session_key(first_party.refresh_token_hash.expose()),
+                "scopes",
+            )
+            .await
+            .expect("hget scopes");
+        assert_eq!(empty_scopes.as_deref(), Some("[]"));
+
+        cleanup_prefix(&repo).await;
+    }
+
+    /// An unrecognised non-empty `session_kind` on a live or retired hash is
+    /// corruption: every read and the kind-filtered revocation surface it as
+    /// a store error instead of guessing a kind.
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn unknown_session_kind_is_a_store_error() {
+        let repo = create_test_repo().await;
+        let user = "usr_valkey_bad_kind";
+        let chain = family_chain("valkey:bad-kind", 0, user);
+        repo.store_refresh_token(&chain.gen0).await.expect("store");
+        assert!(
+            repo.rotate_refresh_token(chain.gen0.refresh_token_hash.expose(), &chain.gen1)
+                .await
+                .expect("rotate"),
+            "rotation must win"
+        );
+
+        let retired_key = repo.retired_key(chain.gen0.refresh_token_hash.expose());
+        repo.client
+            .hset::<(), _, _>(&retired_key, ("session_kind", "third_party"))
+            .await
+            .expect("corrupt retired kind");
+        assert!(matches!(
+            repo.get_retired_record(chain.gen0.refresh_token_hash.expose())
+                .await,
+            Err(Error::StoreError { .. })
+        ));
+
+        let live_key = repo.session_key(chain.gen1.refresh_token_hash.expose());
+        repo.client
+            .hset::<(), _, _>(&live_key, ("session_kind", "third_party"))
+            .await
+            .expect("corrupt live kind");
+        assert!(matches!(
+            repo.get_session_by_refresh_token(&chain.gen1.refresh_token_hash)
+                .await,
+            Err(Error::StoreError { .. })
+        ));
+        assert!(matches!(
+            repo.resolve_refresh_token(chain.gen1.refresh_token_hash.expose())
+                .await,
+            Err(Error::StoreError { .. })
+        ));
+        assert!(matches!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::FirstParty)
+                .await,
+            Err(Error::StoreError { .. })
+        ));
+
+        // Unparseable scopes are corruption too.
+        repo.client
+            .hset::<(), _, _>(
+                &live_key,
+                vec![("session_kind", ""), ("scopes", "mcp:read")],
+            )
+            .await
+            .expect("corrupt scopes");
+        assert!(matches!(
+            repo.get_session_by_refresh_token(&chain.gen1.refresh_token_hash)
+                .await,
+            Err(Error::StoreError { .. })
+        ));
+
+        cleanup_prefix(&repo).await;
+    }
+
+    /// A pre-rotation row (empty `family_id`, no family-set membership) is a
+    /// first-party session: `OauthClient` leaves it alone and `FirstParty`
+    /// removes, counts, and unindexes it.
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn pre_rotation_row_matches_first_party_and_survives_oauth_client() {
+        let repo = create_test_repo().await;
+        let user = "usr_valkey_pre_rotation";
+        let mut legacy = sample_session(user, "hash_pre_rotation", 3600);
+        legacy.family_id = String::new();
+        repo.store_refresh_token(&legacy).await.expect("store");
+
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::OauthClient)
+                .await
+                .expect("revoke oauth"),
+            0
+        );
+        assert!(repo
+            .get_session_by_refresh_token(&legacy.refresh_token_hash)
+            .await
+            .expect("read")
+            .is_some());
+        let counter: u64 = repo
+            .client
+            .get(repo.active_sessions_key())
+            .await
+            .expect("counter");
+        assert_eq!(
+            counter, 1,
+            "a non-matching sweep must not touch the counter"
+        );
+
+        assert_eq!(
+            repo.revoke_user_sessions_by_kind(user, SessionKind::FirstParty)
+                .await
+                .expect("revoke first-party"),
+            1
+        );
+        assert!(repo
+            .get_session_by_refresh_token(&legacy.refresh_token_hash)
+            .await
+            .expect("read")
+            .is_none());
+        let counter: u64 = repo
+            .client
+            .get(repo.active_sessions_key())
+            .await
+            .expect("counter");
+        assert_eq!(counter, 0);
+        let user_set_exists: bool = repo
+            .client
+            .exists(repo.user_sessions_key(user))
+            .await
+            .expect("exists");
+        assert!(!user_set_exists, "the emptied user set must be dropped");
+
+        cleanup_prefix(&repo).await;
+    }
+
+    /// `update_session_scopes` rewrites only the `scopes` field: the key's
+    /// TTL (the family's absolute deadline) is untouched.
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn update_session_scopes_preserves_key_ttl() {
+        let repo = create_test_repo().await;
+        let mut session = sample_session("usr_valkey_scopes_ttl", "hash_scopes_ttl", 3600);
+        session.session_kind = SessionKind::OauthClient;
+        session.audience = "https://mcp.example.com".to_string();
+        session.client_id = Some("client-1".to_string());
+        session.scopes = vec!["a".to_string(), "b".to_string()];
+        repo.store_refresh_token(&session).await.expect("store");
+
+        let key = repo.session_key(session.refresh_token_hash.expose());
+        repo.client
+            .expire::<(), _>(&key, 1234, None)
+            .await
+            .expect("set distinctive ttl");
+
+        let narrowed = vec!["a".to_string()];
+        assert!(repo
+            .update_session_scopes(
+                &session.refresh_token_hash,
+                &session.family_id,
+                &session.scopes,
+                &narrowed,
+            )
+            .await
+            .expect("narrow"));
+
+        let ttl: i64 = repo.client.ttl(&key).await.expect("ttl");
+        assert!(
+            (1200..=1234).contains(&ttl),
+            "narrowing must keep the key's TTL, got {ttl}"
+        );
+        let stored: Option<String> = repo.client.hget(&key, "scopes").await.expect("hget");
+        assert_eq!(stored.as_deref(), Some(r#"["a"]"#));
+
+        // A legacy hash with no `scopes` field compares as `"[]"`.
+        let removed: u64 = repo.client.hdel(&key, "scopes").await.expect("hdel");
+        assert_eq!(removed, 1);
+        assert!(repo
+            .update_session_scopes(&session.refresh_token_hash, &session.family_id, &[], &[])
+            .await
+            .expect("narrow legacy"));
+        let ttl: i64 = repo.client.ttl(&key).await.expect("ttl");
+        assert!((1200..=1234).contains(&ttl), "got {ttl}");
+
+        cleanup_prefix(&repo).await;
+    }
+
     /// Drop every key under a test repository's prefix so successive runs
     /// leave nothing behind.
     async fn cleanup_prefix(repo: &ValkeySessionRepository) {
@@ -2579,6 +3287,11 @@ mod tests {
             ip_address: Some(IP_SENTINEL.to_string()),
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         }
     }
 

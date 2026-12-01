@@ -487,6 +487,26 @@ mod tests {
                 detail: "failing fixture store".into(),
             })
         }
+        async fn revoke_user_sessions_by_kind(
+            &self,
+            _user_id: &str,
+            _session_kind: oidc_exchange_core::domain::SessionKind,
+        ) -> Result<u64> {
+            Err(Error::StoreError {
+                detail: "failing fixture store".into(),
+            })
+        }
+        async fn update_session_scopes(
+            &self,
+            _token_hash: &oidc_exchange_core::Secret<String>,
+            _family_id: &str,
+            _expected_scopes: &[String],
+            _new_scopes: &[String],
+        ) -> Result<bool> {
+            Err(Error::StoreError {
+                detail: "failing fixture store".into(),
+            })
+        }
         async fn list_live_sessions(
             &self,
             _: &str,

@@ -234,15 +234,12 @@ impl OidcExchange {
                 Ok(request) => request,
                 Err(status) => return Ok(status_response(status)),
             };
-            let response = self
-                .router
-                .clone()
-                .oneshot(request)
-                .await
-                .map_err(|e| FfiError {
-                    code: "ROUTER_ERROR".to_string(),
-                    message: e.to_string(),
-                })?;
+            // `Router`'s service error is `Infallible`: routing itself cannot
+            // fail, so the empty match proves the arm unreachable.
+            let response = match self.router.clone().oneshot(request).await {
+                Ok(response) => response,
+                Err(never) => match never {},
+            };
             response_to_ffi(response).await
         };
         match AssertUnwindSafe(future).catch_unwind().await {

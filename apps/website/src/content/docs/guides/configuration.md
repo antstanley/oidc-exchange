@@ -58,7 +58,7 @@ mode = "open"
 [token]
 access_token_ttl = "15m"               # short-lived JWT lifetime
 refresh_token_ttl = "30d"              # long-lived refresh token lifetime
-audience = "https://api.example.com"   # aud claim in access tokens
+audience = "https://api.example.com"   # aud claim in first-party access tokens
 refresh_rotation = true                # rotate the refresh token on every redemption (default)
 refresh_rotation_grace = "10s"         # window the just-superseded token still redeems (max 60s)
 refresh_reuse_retention = "24h"        # how long a retired token is remembered for reuse detection
@@ -73,6 +73,15 @@ refresh_reuse_retention = "24h"        # how long a retired token is remembered 
 org = "example"
 role = "{{ user.metadata.role | default: 'user' }}"
 tier = "{{ user.metadata.membership | default: 'free' }}"
+
+# ─── OAuth 2.1 resource profiles (optional) ───────────────────────
+# Named audiences for downstream OAuth 2.1 resource servers, such as a remote
+# MCP server. See "OAuth 2.1 resource profiles" below.
+# [oauth21.resources.mcp]
+# uri = "https://mcp.example.com"      # exact aud claim; https, no query or fragment
+# access_token_ttl = "15m"             # optional; falls back to [token]
+# refresh_token_ttl = "30d"            # optional; falls back to [token]
+# scopes = ["mcp:read", "mcp:write"]   # ceiling on what a session can be granted
 
 # ─── Grants ───────────────────────────────────────────────────────
 # authorization_code and refresh_token are always served. The direct
@@ -284,6 +293,7 @@ Use `oidc-exchange config check path/to/config.toml` to run the same side-effect
 | `token.access_token_ttl` | `15m` |
 | `token.refresh_token_ttl` | `30d` |
 | `token.refresh_rotation` / `refresh_rotation_grace` / `refresh_reuse_retention` | `true` / `10s` / `24h` |
+| `oauth21.resources` | `{}` (none; per-resource TTLs inherit `token.access_token_ttl` / `token.refresh_token_ttl`) |
 | `grants.id_token` / `nonce_ttl` / `max_assertion_lifetime` | `false` / `10m` / `1h` |
 | `server.request_timeout` / `max_request_body_bytes` | `30s` / `2097152` (2 MiB) |
 | `session_repository.cleanup_interval` | `1h` |
@@ -334,6 +344,43 @@ key) on internet-facing processes, and run a separate process with
 only from your operator network. An `exchange`-role process never mounts
 `/internal/*`, so a forgotten `internal_api.enabled = true` there fails closed
 instead of publishing the privilege-assignment primitive.
+
+## OAuth 2.1 resource profiles
+
+`[token].audience` is the first-party profile: every session created by `POST /token` exchange
+is bound to it. `[oauth21.resources.<name>]` declares additional named audiences for OAuth 2.1
+resource servers (for example a remote MCP server). With no profiles configured, only the
+first-party profile exists.
+
+```toml
+[oauth21.resources.mcp]
+uri = "https://mcp.example.com"
+access_token_ttl = "15m"   # optional; falls back to [token].access_token_ttl
+refresh_token_ttl = "30d"  # optional; falls back to [token].refresh_token_ttl
+scopes = ["mcp:read", "mcp:write"]
+```
+
+| Key | Rules |
+|---|---|
+| `<name>` | 1–64 ASCII characters from `[A-Za-z0-9_-]` |
+| `uri` | Required. Canonical RFC 8707 resource URI: absolute `https` URL with a host; no userinfo, query, or fragment; ASCII, at most 2048 bytes; lowercase scheme and host (internationalized hosts in `xn--` form); no explicit `:443`; no `.` or `..` path segments |
+| `access_token_ttl`, `refresh_token_ttl` | Optional durations; strictly positive when set |
+| `scopes` | Allowed RFC 6749 scope tokens (1–128 printable ASCII characters, no space, `"`, or `\`); unique; at most 64. Default `[]` |
+
+The `uri` is never normalized. It is matched byte-for-byte against `resource` parameters and
+stamped verbatim as the single `aud` claim, so a trailing slash is significant: configure the
+exact string your resource server expects. A non-canonical spelling fails at load rather than
+being rewritten.
+
+Audiences must not collide. Startup fails with a configuration error if two profiles share a
+`uri`, if any `uri` equals `token.audience`, or (when the internal API accepts
+`operator_token`) if any `uri` equals `internal_api.token_audience`.
+
+Each session family stays bound to its audience for life; a refresh cannot switch it (see
+[POST /token (refresh)](/guides/api-reference/#post-token-refresh)). `scopes` is a live
+ceiling: removing a scope here stops it appearing in access tokens from the next refresh,
+without changing stored sessions. Removing a whole profile makes refreshes of sessions bound to
+it fail with `invalid_target`.
 
 ## Trusted proxies and rate limiting
 

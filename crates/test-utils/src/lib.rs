@@ -10,8 +10,8 @@ use oidc_exchange_core::config::DEFAULT_REFRESH_REUSE_RETENTION;
 use oidc_exchange_core::cursor::KeysetCursor;
 use oidc_exchange_core::domain::{
     is_valid_family_id, AuditEvent, IdentityClaims, NewUser, ProviderTokens, RateLimitDecision,
-    RateLimitKey, RefreshResolution, RetiredRefreshToken, Session, SingleUseRecord, User, UserPage,
-    UserPatch, UserStatus, INITIAL_USER_VERSION, MAX_ADMIN_PAGE_SIZE,
+    RateLimitKey, RefreshResolution, RetiredRefreshToken, Session, SessionKind, SingleUseRecord,
+    User, UserPage, UserPatch, UserStatus, INITIAL_USER_VERSION, MAX_ADMIN_PAGE_SIZE,
 };
 use oidc_exchange_core::error::{Error, Result};
 use oidc_exchange_core::ports::{
@@ -450,10 +450,16 @@ impl SessionRepository for MockRepository {
 
         let mut state = self.state.lock().await;
 
-        // CAS condition: the named hash must still be a live generation.
+        // CAS condition: the named hash must still be a live generation whose
+        // stored scopes still equal the replacement's (SR2: a concurrent
+        // scope narrowing must not be overwritten).
         let Some(live) = state.sessions.get(live_hash) else {
             return Ok(false);
         };
+        if live.scopes != replacement.scopes {
+            return Ok(false);
+        }
+        let live_kind = live.session_kind;
         // Precondition on well-formed rows: a rotation replaces a generation
         // of the same family for the same user — anything else would strand
         // credentials in a family their holder no longer controls. A legacy
@@ -499,6 +505,7 @@ impl SessionRepository for MockRepository {
                 family_id: replacement.family_id.clone(),
                 user_id: replacement.user_id.clone(),
                 successor_hash: replacement.refresh_token_hash.expose().clone(),
+                session_kind: live_kind,
                 retired_at: now,
                 expires_at: RetiredRefreshToken::retention_deadline(
                     now,
@@ -607,6 +614,54 @@ impl SessionRepository for MockRepository {
         let removed = (live_before - state.sessions.len()) as u64;
         state.retired.retain(|_, r| r.user_id != user_id);
         Ok(removed)
+    }
+
+    /// Remove every live generation and retained retirement record of
+    /// `user_id` whose `session_kind` matches, counting live rows removed.
+    async fn revoke_user_sessions_by_kind(
+        &self,
+        user_id: &str,
+        session_kind: SessionKind,
+    ) -> Result<u64> {
+        if *self.session_fail_mode.lock().await {
+            return Err(Error::StoreError {
+                detail: "mock session store failure".into(),
+            });
+        }
+        let mut state = self.state.lock().await;
+        let live_before = state.sessions.len();
+        state
+            .sessions
+            .retain(|_, s| !(s.user_id == user_id && s.session_kind == session_kind));
+        let removed = (live_before - state.sessions.len()) as u64;
+        state
+            .retired
+            .retain(|_, r| !(r.user_id == user_id && r.session_kind == session_kind));
+        Ok(removed)
+    }
+
+    async fn update_session_scopes(
+        &self,
+        token_hash: &Secret<String>,
+        family_id: &str,
+        expected_scopes: &[String],
+        new_scopes: &[String],
+    ) -> Result<bool> {
+        if *self.session_fail_mode.lock().await {
+            return Err(Error::StoreError {
+                detail: "mock session store failure".into(),
+            });
+        }
+        let mut state = self.state.lock().await;
+        match state.sessions.get_mut(token_hash.expose()) {
+            Some(session)
+                if session.family_id == family_id && session.scopes == expected_scopes =>
+            {
+                session.scopes = new_scopes.to_vec();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Sweep both expired sessions and expired retirement records; the count
@@ -1399,10 +1454,17 @@ pub mod single_use_conformance {
         );
     }
 
+    /// Owner of both sessions [`cleanup_sweeps_expired_single_use_records`] writes.
+    /// Adapters with a user foreign key (Postgres) must seed this user first.
+    pub const CLEANUP_USER: &str = "usr_su_cleanup";
+
     /// On stores without native expiry, `cleanup_expired_sessions` reclaims expired
     /// single-use records, counts sessions and records together, and leaves every live
     /// record and session untouched. Called only by suites whose store needs the sweep
     /// (Postgres, SQLite, LMDB, Mock); native-expiry stores skip it by contract.
+    ///
+    /// The count assertions assume the store holds no other sessions or records, so
+    /// run it against a fresh store; both sessions belong to [`CLEANUP_USER`].
     pub async fn cleanup_sweeps_expired_single_use_records(repo: &dyn SessionRepository) {
         use oidc_exchange_core::domain::Session;
 
@@ -1421,7 +1483,7 @@ pub mod single_use_conformance {
 
         // One expired and one live session alongside them.
         let make_session = |hash: &str, expires_at: chrono::DateTime<Utc>| Session {
-            user_id: format!("usr_su_cleanup_{}", ulid::Ulid::generate()),
+            user_id: CLEANUP_USER.to_string(),
             family_id: oidc_exchange_core::domain::new_family_id(),
             generation: 0,
             rotated_at: None,
@@ -1433,6 +1495,11 @@ pub mod single_use_conformance {
             ip_address: None,
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
 
         repo.store_refresh_token(&make_session(
@@ -1526,6 +1593,11 @@ mod tests {
             ip_address: None,
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         }
     }
 
@@ -1910,6 +1982,7 @@ mod tests {
             successor_hash: "hash_successor".to_string(),
             retired_at: chrono::Utc::now(),
             expires_at: chrono::Utc::now() + chrono::Duration::hours(24),
+            session_kind: Default::default(),
         };
         let debug = format!("{record:?}");
         assert!(!debug.contains("hash_retired"));

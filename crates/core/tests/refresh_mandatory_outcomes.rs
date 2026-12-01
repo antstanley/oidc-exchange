@@ -88,6 +88,11 @@ async fn seed_live_session(repo: &MockRepository, raw_token: &str) -> String {
         ip_address: None,
         location: None,
         created_at: chrono::Utc::now(),
+        session_kind: Default::default(),
+        audience: String::new(),
+        client_id: None,
+        client_name: None,
+        scopes: Vec::new(),
     };
     repo.store_refresh_token(&session)
         .await
@@ -116,6 +121,9 @@ fn refresh_request(raw_token: &str) -> RefreshRequest {
         client_addr: oidc_exchange_core::domain::ClientAddr::Peer("203.0.113.7".parse().unwrap()),
         user_agent: Some("agent/1.0".to_string()),
         device_id: None,
+        resource: None,
+        client_id: None,
+        scope: None,
     }
 }
 

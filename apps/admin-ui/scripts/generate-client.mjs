@@ -150,6 +150,27 @@ function pathParts(path) {
   });
 }
 
+/** The query parameters the completing pager owns; every other one is a filter. */
+const PAGE_PARAMS = new Set(["cursor", "limit"]);
+
+/**
+ * The optional, non-paging query parameters of an operation. Each one becomes
+ * a key of a trailing defaulted options object, so adding a filter never
+ * changes the meaning of an existing call site.
+ */
+function filterParams(op) {
+  const params = (op.parameters ?? []).filter((p) => p.in === "query" && !PAGE_PARAMS.has(p.name));
+  for (const param of params) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(param.name)) {
+      throw new Error(`unsupported query parameter name: ${param.name}`);
+    }
+    if (param.required === true) {
+      throw new Error(`unsupported required query parameter: ${param.name}`);
+    }
+  }
+  return params;
+}
+
 function pathParamNames(path) {
   return pathParts(path)
     .filter((part) => part.kind === "param")
@@ -184,7 +205,10 @@ function targetStatements(path, queryParams) {
     } else if (param.name === "limit") {
       lines.push('if (limit !== undefined) search.set("limit", String(limit));');
     } else {
-      throw new Error(`unsupported query parameter: ${param.name}`);
+      // Filters are validated identifiers (see filterParams); string and
+      // string-enum values go on the wire as-is, anything else via String().
+      const value = tsType(param.schema ?? {}) === "number" ? `String(${param.name})` : param.name;
+      lines.push(`if (${param.name} !== undefined) search.set("${param.name}", ${value});`);
     }
   }
   const queryTarget = hasParams
@@ -216,13 +240,22 @@ export function generateOperation(path, method, op) {
 
   const args = pathParamNames(path).map((name) => `${name}: string`);
   const queryParams = (op.parameters ?? []).filter((p) => p.in === "query");
-  const takesPageArgs = queryParams.length > 0;
+  const filters = filterParams(op);
+  const takesPageArgs = queryParams.some((p) => PAGE_PARAMS.has(p.name));
   const hasBody = op.body !== undefined;
+  if (takesPageArgs && filters.length > 0) {
+    throw new Error(`${op.operationId}: paging and filter query parameters cannot be combined`);
+  }
   if (takesPageArgs) {
     args.push("{ cursor, limit }: { cursor?: string | null; limit?: number }");
   }
   if (hasBody) {
     args.push(`body: ${op.body.$ref.replace("#/$defs/", "")}`);
+  }
+  if (filters.length > 0) {
+    const names = filters.map((p) => p.name).join(", ");
+    const types = filters.map((p) => `${p.name}?: ${tsType(p.schema ?? {})}`).join("; ");
+    args.push(`{ ${names} }: { ${types} } = {}`);
   }
 
   const header =
@@ -344,6 +377,9 @@ function collectUsedDefNames(schema, operations) {
     const okCode = Object.keys(responses).find((code) => code.startsWith("2")) ?? "200";
     addRef(responses[okCode] ?? {});
     addRef(op.body);
+    for (const param of filterParams(op)) {
+      addRef(param.schema);
+    }
   }
 
   const pageDefName = findPageDefName(schema);

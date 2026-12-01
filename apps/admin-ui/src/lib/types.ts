@@ -21,6 +21,40 @@ export interface User {
   created_at: string;
   updated_at: string;
 }
+export type SessionKind = "first_party" | "oauth_client";
+export interface SessionLocation {
+  city?: string;
+  region?: string;
+  country?: string;
+}
+export interface SessionSummary {
+  /** Opaque; stable per family across rotation. */
+  id: string;
+  provider: string;
+  session_kind: SessionKind;
+  /** Effective audience: the current token.audience for first_party sessions, the bound resource URI for oauth_client sessions. */
+  audience: string;
+  /** OAuth 2.1 client identifier; null for first_party sessions. */
+  client_id?: string | null;
+  /** Optional OAuth 2.1 client display name; null for first_party sessions. */
+  client_name?: string | null;
+  /** Granted scopes; [] for first_party sessions. */
+  scopes: Array<string>;
+  user_agent?: string | null;
+  ip_address?: string | null;
+  location?: SessionLocation;
+  created_at: string;
+  expires_at: string;
+}
+export interface SessionsRevokedResponse {
+  sessions_revoked: number;
+}
+export interface NarrowSessionScopesRequest {
+  scopes: Array<string>;
+}
+export interface SessionList {
+  sessions: Array<SessionSummary>;
+}
 export interface NewUser {
   external_id: string;
   provider: string;

@@ -25,6 +25,8 @@ pub struct RawConfig {
     pub telemetry: RawTelemetryConfig,
     pub internal_api: RawInternalApiConfig,
     #[serde(default)]
+    pub oauth21: RawOAuth21Config,
+    #[serde(default)]
     pub providers: HashMap<String, RawProviderConfig>,
 }
 
@@ -43,6 +45,7 @@ pub struct Config {
     pub user_sync: UserSyncConfig,
     pub telemetry: TelemetryConfig,
     pub internal_api: InternalApiConfig,
+    pub oauth21: OAuth21Config,
     pub providers: HashMap<String, ProviderConfig>,
 }
 
@@ -69,6 +72,7 @@ impl Config {
         let user_sync = UserSyncConfig::resolve(raw.user_sync)?;
         let telemetry = TelemetryConfig::resolve(raw.telemetry)?;
         let internal_api = InternalApiConfig::resolve(raw.internal_api)?;
+        let oauth21 = OAuth21Config::resolve(raw.oauth21)?;
         let providers = raw
             .providers
             .into_iter()
@@ -92,6 +96,7 @@ impl Config {
             user_sync,
             telemetry,
             internal_api,
+            oauth21,
             providers,
         };
         config.validate()?;
@@ -118,6 +123,8 @@ impl Config {
                 }
             }
         }
+
+        self.validate_resource_audiences()?;
 
         // When the internal API will be served, the whole `[internal_api]`
         // contract applies: a non-empty mechanism list and per-mechanism
@@ -185,6 +192,36 @@ impl Config {
             });
         }
 
+        Ok(())
+    }
+
+    /// Resource audience uniqueness: every `[oauth21.resources.<name>].uri` is
+    /// distinct from every other resource's and from `token.audience`, so a
+    /// family bound to one audience can never mint for another. (The
+    /// `internal_api.token_audience` collision is checked in
+    /// [`Self::validate_internal_api`], where `operator_token` is known to be
+    /// served.)
+    fn validate_resource_audiences(&self) -> Result<(), Error> {
+        let mut seen: HashMap<&str, &str> = HashMap::new();
+        for (name, resource) in &self.oauth21.resources {
+            let uri = resource.uri.as_str();
+            if let Some(other) = seen.insert(uri, name.as_str()) {
+                return Err(Error::ConfigError {
+                    detail: format!(
+                        "oauth21.resources.{name}.uri ({uri:?}) duplicates \
+                         oauth21.resources.{other}.uri: every resource audience must be unique"
+                    ),
+                });
+            }
+            if uri == self.token.audience.as_str() {
+                return Err(Error::ConfigError {
+                    detail: format!(
+                        "oauth21.resources.{name}.uri ({uri:?}) must differ from token.audience: \
+                         first-party and OAuth client sessions must never share an audience"
+                    ),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -271,6 +308,21 @@ impl Config {
                          token.audience: a shared audience lets any user access token minted \
                          by this service's key manager be replayed as an operator \
                          credential",
+                        self.internal_api.token_audience
+                    ),
+                });
+            }
+            if let Some((name, _)) = self
+                .oauth21
+                .find_resource_by_uri(&self.internal_api.token_audience)
+            {
+                // Same replay defense as above, extended to every OAuth 2.1
+                // resource audience minted by the shared key manager.
+                return Err(Error::ConfigError {
+                    detail: format!(
+                        "oauth21.resources.{name}.uri must differ from \
+                         internal_api.token_audience ({:?}): a shared audience lets an OAuth \
+                         client access token be replayed as an operator credential",
                         self.internal_api.token_audience
                     ),
                 });
@@ -697,6 +749,299 @@ impl TokenConfig {
                 &raw.refresh_reuse_retention,
             )?,
         })
+    }
+}
+
+/// Serde mirror of `[oauth21]`, resolved into [`OAuth21Config`].
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RawOAuth21Config {
+    /// Named resource/audience profiles, `[oauth21.resources.<name>]`.
+    pub resources: HashMap<String, RawResourceProfileConfig>,
+}
+
+/// Serde mirror of one `[oauth21.resources.<name>]` profile.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawResourceProfileConfig {
+    pub uri: String,
+    pub access_token_ttl: Option<String>,
+    pub refresh_token_ttl: Option<String>,
+    pub scopes: Vec<String>,
+}
+
+/// Resolved `[oauth21]`: named OAuth 2.1 resource/audience profiles living
+/// alongside the `[token]` first-party profile. Empty by default.
+#[derive(Debug, Clone, Default)]
+pub struct OAuth21Config {
+    /// Profiles keyed by their validated [`ResourceName`]; ordered so
+    /// iteration (and the offender a validation error names) is
+    /// deterministic.
+    pub resources: std::collections::BTreeMap<String, ResourceProfileConfig>,
+}
+
+impl OAuth21Config {
+    fn resolve(raw: RawOAuth21Config) -> Result<Self, Error> {
+        let mut resources = std::collections::BTreeMap::new();
+        for (name, raw_resource) in raw.resources {
+            let name = ResourceName::parse(&name)?;
+            let resource = ResourceProfileConfig::resolve(name.as_str(), raw_resource)?;
+            resources.insert(name.into_inner(), resource);
+        }
+        Ok(Self { resources })
+    }
+
+    /// The configured profile whose `uri` equals `uri` byte-for-byte, with its
+    /// name. No normalization: the canonical spelling is enforced at load.
+    pub fn find_resource_by_uri(&self, uri: &str) -> Option<(&str, &ResourceProfileConfig)> {
+        self.resources
+            .iter()
+            .find(|(_, resource)| resource.uri.as_str() == uri)
+            .map(|(name, resource)| (name.as_str(), resource))
+    }
+}
+
+/// Longest accepted `[oauth21.resources.<name>]` key.
+pub const MAX_RESOURCE_NAME_LEN: usize = 64;
+
+/// Longest accepted canonical resource URI, in bytes.
+pub const MAX_RESOURCE_URI_LEN: usize = 2048;
+
+/// A validated `[oauth21.resources.<name>]` key: non-empty ASCII
+/// `[A-Za-z0-9_-]`, at most [`MAX_RESOURCE_NAME_LEN`] characters.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ResourceName(String);
+
+impl ResourceName {
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        let ok = !value.is_empty()
+            && value.len() <= MAX_RESOURCE_NAME_LEN
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if ok {
+            Ok(Self(value.to_string()))
+        } else {
+            Err(Error::ConfigError {
+                detail: format!(
+                    "oauth21.resources key {value:?} must be 1-{MAX_RESOURCE_NAME_LEN} \
+                     characters of [A-Za-z0-9_-]"
+                ),
+            })
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+/// A canonical RFC 8707 §2 resource URI: an absolute `https` URL with a host
+/// and no userinfo, query, or fragment, in the single spelling this service
+/// accepts — ASCII only, at most [`MAX_RESOURCE_URI_LEN`] bytes, lowercase
+/// scheme and host, no explicit `:443`, and no `.`/`..` path segments. Stored
+/// and compared verbatim (a trailing slash is significant); any other
+/// spelling is refused rather than rewritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalResourceUri(String);
+
+impl CanonicalResourceUri {
+    /// Validate `value` as a canonical resource URI, naming `field` in the
+    /// error.
+    pub fn parse_field(field: &str, value: &str) -> Result<Self, Error> {
+        let reject = |why: &str| Error::ConfigError {
+            detail: format!("{field}: {value:?} is not a canonical https resource URI ({why})"),
+        };
+        if value.is_empty() {
+            return Err(reject("empty"));
+        }
+        if value.len() > MAX_RESOURCE_URI_LEN {
+            return Err(reject("longer than 2048 bytes"));
+        }
+        if !value.is_ascii() {
+            return Err(reject(
+                "non-ASCII; use the xn-- form of an internationalized host",
+            ));
+        }
+        if value
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
+        {
+            return Err(reject(
+                "contains whitespace, control characters, or backslashes",
+            ));
+        }
+        let Some(rest) = value.strip_prefix("https://") else {
+            return Err(reject("scheme must be lowercase https"));
+        };
+        if value.contains('?') {
+            return Err(reject("query components are not allowed"));
+        }
+        if value.contains('#') {
+            return Err(reject("fragments are not allowed"));
+        }
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        if authority.contains('@') {
+            return Err(reject("userinfo is not allowed"));
+        }
+        let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+            let Some(end) = bracketed.find(']') else {
+                return Err(reject("unterminated IPv6 literal"));
+            };
+            let host = &authority[..end + 2];
+            let after = &bracketed[end + 1..];
+            let port = match after.strip_prefix(':') {
+                Some(port) => Some(port),
+                None if after.is_empty() => None,
+                None => return Err(reject("unexpected characters after IPv6 literal")),
+            };
+            (host, port)
+        } else {
+            match authority.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            }
+        };
+        if host.is_empty() {
+            return Err(reject("missing host"));
+        }
+        if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Err(reject("host must be lowercase"));
+        }
+        if host.ends_with('.') {
+            return Err(reject("host must not end with a dot"));
+        }
+        if let Some(port) = port {
+            let canonical_digits = !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && !port.starts_with('0');
+            if !canonical_digits || port.parse::<u16>().is_err() {
+                return Err(reject("port must be a canonical decimal in 1-65535"));
+            }
+            if port == "443" {
+                return Err(reject("the default port :443 must be omitted"));
+            }
+        }
+        for segment in path.split('/') {
+            let lowered = segment.to_ascii_lowercase();
+            if matches!(
+                lowered.as_str(),
+                "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
+            ) {
+                return Err(reject("dot segments are not allowed"));
+            }
+        }
+        // Secondary structural check by a full RFC 3986/WHATWG parser: what
+        // the hand-rolled rules above accepted must parse to the same host
+        // with no userinfo, query, or fragment.
+        let parsed = url::Url::parse(value).map_err(|_| reject("unparseable"))?;
+        let same_host = parsed
+            .host_str()
+            .is_some_and(|parsed_host| parsed_host == host);
+        if parsed.scheme() != "https"
+            || !same_host
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(reject("not in canonical form"));
+        }
+        Ok(Self(value.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for CanonicalResourceUri {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One resolved `[oauth21.resources.<name>]` profile.
+#[derive(Debug, Clone)]
+pub struct ResourceProfileConfig {
+    /// Canonical RFC 8707 resource URI; stamped verbatim as the JWT `aud`.
+    pub uri: CanonicalResourceUri,
+    /// Overrides `token.access_token_ttl` when set; strictly positive.
+    pub access_token_ttl: Option<std::time::Duration>,
+    /// Overrides `token.refresh_token_ttl` when set; strictly positive. Sets
+    /// the absolute expiry of an `oauth_client` family at creation only.
+    pub refresh_token_ttl: Option<std::time::Duration>,
+    /// Allowed RFC 6749 §3.3 scope tokens: the live ceiling on what any
+    /// family bound to this resource may be granted or minted. Unique; kept
+    /// sorted.
+    pub scopes: Vec<String>,
+}
+
+impl ResourceProfileConfig {
+    fn resolve(name: &str, raw: RawResourceProfileConfig) -> Result<Self, Error> {
+        let field = |suffix: &str| format!("oauth21.resources.{name}.{suffix}");
+        let uri = CanonicalResourceUri::parse_field(&field("uri"), &raw.uri)?;
+        let access_token_ttl = raw
+            .access_token_ttl
+            .as_deref()
+            .map(|v| parse_positive_duration_field(&field("access_token_ttl"), v))
+            .transpose()?;
+        let refresh_token_ttl = raw
+            .refresh_token_ttl
+            .as_deref()
+            .map(|v| parse_positive_duration_field(&field("refresh_token_ttl"), v))
+            .transpose()?;
+        if raw.scopes.len() > crate::domain::MAX_SCOPES {
+            return Err(Error::ConfigError {
+                detail: format!(
+                    "{}: at most {} scopes are allowed",
+                    field("scopes"),
+                    crate::domain::MAX_SCOPES
+                ),
+            });
+        }
+        let mut scopes: Vec<String> = Vec::with_capacity(raw.scopes.len());
+        for scope in raw.scopes {
+            if crate::domain::validate_scope_token(&scope).is_err() {
+                return Err(Error::ConfigError {
+                    detail: format!(
+                        "{}: {scope:?} is not an RFC 6749 scope-token (1-128 printable ASCII \
+                         characters excluding space, '\"', and '\\')",
+                        field("scopes")
+                    ),
+                });
+            }
+            if scopes.contains(&scope) {
+                return Err(Error::ConfigError {
+                    detail: format!("{}: duplicate scope {scope:?}", field("scopes")),
+                });
+            }
+            scopes.push(scope);
+        }
+        scopes.sort();
+        Ok(Self {
+            uri,
+            access_token_ttl,
+            refresh_token_ttl,
+            scopes,
+        })
+    }
+
+    /// This profile's access-token TTL, falling back to `[token]`.
+    pub fn effective_access_token_ttl(&self, token: &TokenConfig) -> std::time::Duration {
+        self.access_token_ttl.unwrap_or(token.access_token_ttl)
+    }
+
+    /// This profile's refresh-token (family) TTL, falling back to `[token]`.
+    pub fn effective_refresh_token_ttl(&self, token: &TokenConfig) -> std::time::Duration {
+        self.refresh_token_ttl.unwrap_or(token.refresh_token_ttl)
     }
 }
 
@@ -2950,6 +3295,182 @@ auth_method = "shared_secret"
         raw.internal_api.token_audience = raw.token.audience.clone();
         Config::resolve(raw)
             .expect("a shared audience is harmless while operator_token is disabled");
+    }
+
+    // ── [oauth21.resources.<name>] ───────────────────────────────────────
+
+    fn with_resource(mut raw: RawConfig, name: &str, uri: &str) -> RawConfig {
+        raw.oauth21.resources.insert(
+            name.to_string(),
+            RawResourceProfileConfig {
+                uri: uri.to_string(),
+                access_token_ttl: None,
+                refresh_token_ttl: None,
+                scopes: vec!["mcp:read".to_string(), "mcp:write".to_string()],
+            },
+        );
+        raw
+    }
+
+    #[test]
+    fn oauth21_resources_default_to_empty() {
+        let config = Config::resolve(default_raw_config()).expect("default resolves");
+        assert!(config.oauth21.resources.is_empty());
+    }
+
+    #[test]
+    fn resource_profile_resolves_with_ttl_fallbacks_and_lookup() {
+        let mut raw = with_resource(default_raw_config(), "mcp", "https://mcp.example.com");
+        raw.oauth21
+            .resources
+            .get_mut("mcp")
+            .expect("profile")
+            .access_token_ttl = Some("5m".to_string());
+        let config = Config::resolve(raw).expect("profile resolves");
+        let (name, resource) = config
+            .oauth21
+            .find_resource_by_uri("https://mcp.example.com")
+            .expect("found");
+        assert_eq!(name, "mcp");
+        assert_eq!(
+            resource.effective_access_token_ttl(&config.token).as_secs(),
+            300
+        );
+        assert_eq!(
+            resource.effective_refresh_token_ttl(&config.token),
+            config.token.refresh_token_ttl
+        );
+        assert_eq!(resource.scopes, vec!["mcp:read", "mcp:write"]);
+        assert!(config
+            .oauth21
+            .find_resource_by_uri("https://mcp.example.com/")
+            .is_none());
+    }
+
+    #[test]
+    fn canonical_resource_uris_are_accepted_verbatim() {
+        for uri in [
+            "https://mcp.example.com",
+            "https://mcp.example.com/",
+            "https://mcp.example.com/v1/mcp",
+            "https://mcp.example.com:8443/mcp",
+            "https://xn--bcher-kva.example/",
+            "https://[::1]:8443/x",
+            "https://10.0.0.1/a/.well-known/b",
+        ] {
+            let parsed = CanonicalResourceUri::parse_field("f", uri)
+                .unwrap_or_else(|e| panic!("{uri} should be canonical: {e}"));
+            assert_eq!(parsed.as_str(), uri, "stored verbatim");
+        }
+    }
+
+    #[test]
+    fn non_canonical_resource_uris_are_rejected() {
+        let long = format!("https://mcp.example.com/{}", "a".repeat(2048));
+        for uri in [
+            "",
+            "http://mcp.example.com",
+            "HTTPS://mcp.example.com",
+            "https://MCP.example.com",
+            "https://mcp.example.com:443",
+            "https://mcp.example.com:0443/",
+            "https://mcp.example.com:99999",
+            "https://mcp.example.com:",
+            "https://mcp.example.com/?q=1",
+            "https://mcp.example.com/#f",
+            "https://user@mcp.example.com",
+            "https://user:pw@mcp.example.com",
+            "https://mcp.example.com/a/../b",
+            "https://mcp.example.com/./b",
+            "https://mcp.example.com/a/%2e%2e/b",
+            "https://bücher.example/",
+            "https://mcp.example.com./",
+            "https:///path",
+            "https://mcp.example.com/a b",
+            "https://mcp.example.com\\a",
+            long.as_str(),
+        ] {
+            assert!(
+                CanonicalResourceUri::parse_field("oauth21.resources.mcp.uri", uri).is_err(),
+                "{uri:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn resource_names_are_closed() {
+        for bad in ["", "has space", "dot.name", &"a".repeat(65)] {
+            let raw = with_resource(default_raw_config(), bad, "https://mcp.example.com");
+            assert_rejected(raw, "oauth21.resources key");
+        }
+        let raw = with_resource(
+            default_raw_config(),
+            "mcp_server-1",
+            "https://mcp.example.com",
+        );
+        Config::resolve(raw).expect("valid name");
+    }
+
+    #[test]
+    fn resource_scopes_and_ttls_are_validated() {
+        let mut raw = with_resource(default_raw_config(), "mcp", "https://mcp.example.com");
+        raw.oauth21.resources.get_mut("mcp").expect("p").scopes =
+            vec!["a".to_string(), "a".to_string()];
+        assert_rejected(raw, "duplicate scope");
+
+        let mut raw = with_resource(default_raw_config(), "mcp", "https://mcp.example.com");
+        raw.oauth21.resources.get_mut("mcp").expect("p").scopes = vec!["has space".to_string()];
+        assert_rejected(raw, "oauth21.resources.mcp.scopes");
+
+        let mut raw = with_resource(default_raw_config(), "mcp", "https://mcp.example.com");
+        raw.oauth21.resources.get_mut("mcp").expect("p").scopes =
+            (0..65).map(|i| format!("s{i}")).collect();
+        assert_rejected(raw, "oauth21.resources.mcp.scopes");
+
+        let mut raw = with_resource(default_raw_config(), "mcp", "https://mcp.example.com");
+        raw.oauth21
+            .resources
+            .get_mut("mcp")
+            .expect("p")
+            .refresh_token_ttl = Some("0s".to_string());
+        assert_rejected(raw, "oauth21.resources.mcp.refresh_token_ttl");
+    }
+
+    #[test]
+    fn resource_audiences_must_be_unique_and_distinct_from_token_audience() {
+        let raw = with_resource(default_raw_config(), "a", "https://mcp.example.com");
+        let raw = with_resource(raw, "b", "https://mcp.example.com");
+        assert_rejected(raw, "duplicates");
+
+        let audience = default_raw_config().token.audience;
+        if audience.starts_with("https://") {
+            let raw = with_resource(default_raw_config(), "a", &audience);
+            assert_rejected(raw, "must differ from token.audience");
+        }
+        let mut raw = with_resource(default_raw_config(), "a", "https://mcp.example.com");
+        raw.token.audience = "https://mcp.example.com".to_string();
+        assert_rejected(raw, "must differ from token.audience");
+    }
+
+    #[test]
+    fn resource_audience_must_differ_from_operator_token_audience_when_served() {
+        let raw = operator_token_raw();
+        let operator_audience = raw.internal_api.token_audience.clone();
+        if CanonicalResourceUri::parse_field("f", &operator_audience).is_ok() {
+            let raw = with_resource(raw, "a", &operator_audience);
+            assert_rejected(raw, "internal_api.token_audience");
+        }
+        let mut raw = with_resource(operator_token_raw(), "a", "https://ops.example.com");
+        raw.internal_api.token_audience = "https://ops.example.com".to_string();
+        assert_rejected(raw, "internal_api.token_audience");
+
+        let mut raw = with_resource(
+            served_raw("admin", &["shared_secret"], Some(TEST_SHARED_SECRET)),
+            "a",
+            "https://ops.example.com",
+        );
+        raw.internal_api.token_audience = "https://ops.example.com".to_string();
+        Config::resolve(raw).expect("harmless while operator_token is disabled");
     }
 
     // ── mtls mechanism requirements ─────────────────────────────────────

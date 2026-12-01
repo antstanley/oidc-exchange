@@ -525,6 +525,13 @@ impl AppService {
                 .location
                 .clone()
                 .and_then(|l| crate::domain::SessionLocation::new(l.city, l.region, l.country)),
+            // First-party exchange always creates a first-party family bound
+            // to `[token].audience`; it never accepts a resource indicator.
+            session_kind: crate::domain::SessionKind::FirstParty,
+            audience: self.config.token.audience.as_str().to_string(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
             created_at: Utc::now(),
         };
         self.session_repo.store_refresh_token(&session).await?;
@@ -532,14 +539,14 @@ impl AppService {
         // 9. Build access token JWT (shared logic). The token's `sid` names
         // the family just minted, so it stays revocation-stable for the
         // token's whole validity however often the refresh token rotates.
-        let (access_token, access_ttl_secs) =
-            self.build_access_token(&user, &session.family_id).await?;
+        let (access_token, access_ttl_secs) = self.build_access_token(&user, &session, &[]).await?;
 
         let response = TokenResponse {
             access_token,
             refresh_token: Some(refresh_token),
             token_type: "Bearer".to_string(),
             expires_in: access_ttl_secs,
+            scope: None,
         };
         // Postconditions on the assembled response: the body *is* the
         // credential, so reporting success with an empty access token or a
