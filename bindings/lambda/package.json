@@ -28,11 +28,11 @@
   },
   "devDependencies": {
     "@types/aws-lambda": "8.10.164",
-    "@types/node": "26.6.6",
-    "oxfmt": "0.76.0",
-    "oxlint": "1.91.0",
+    "@types/node": "26.6.11",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
     "typescript": "7.1.0-beta",
-    "vitest": "5.1.0"
+    "vitest": "5.1.2"
   },
   "peerDependencies": {
     "@oidc-exchange/node": "^0.6.0"

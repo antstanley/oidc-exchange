@@ -15,9 +15,7 @@
       "entry": ["integrations/*"],
       "ignoreDependencies": ["@emnapi/core", "@emnapi/runtime"]
     },
-    "infra/downloads": {
-      "entry": ["bin/app.ts"]
-    },
+    "infra/downloads": {},
     "bindings/nodejs": {},
     "bindings/lambda": {}
   }
