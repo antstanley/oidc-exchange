@@ -10,10 +10,10 @@ use oidc_exchange_core::config::DEFAULT_REFRESH_REUSE_RETENTION;
 use oidc_exchange_core::cursor::KeysetCursor;
 use oidc_exchange_core::domain::{
     is_valid_family_id, AuditEvent, AuthCodeConsumeResult, AuthTransaction, AuthTransactionState,
-    AuthTxDecisionResult, AuthorizationCode, IdentityClaims, NewUser, ProviderTokens,
-    RateLimitDecision, RateLimitKey, RefreshResolution, ResolvedClient, RetiredRefreshToken,
-    Session, SessionKind, SingleUseRecord, User, UserPage, UserPatch, UserStatus,
-    INITIAL_USER_VERSION, MAX_ADMIN_PAGE_SIZE,
+    AuthTxDecisionResult, AuthorizationCode, CimdRejectionReason, IdentityClaims, NewUser,
+    ProviderTokens, RateLimitDecision, RateLimitKey, RefreshResolution, ResolvedClient,
+    RetiredRefreshToken, Session, SessionKind, SingleUseRecord, User, UserPage, UserPatch,
+    UserStatus, INITIAL_USER_VERSION, MAX_ADMIN_PAGE_SIZE,
 };
 use oidc_exchange_core::error::{Error, Result};
 use oidc_exchange_core::ports::{
@@ -1604,6 +1604,7 @@ impl IdentityProvider for MockIdentityProvider {
 pub struct MockClientResolver {
     clients: Arc<std::sync::Mutex<HashMap<String, ResolvedClient>>>,
     fail_mode: Arc<std::sync::atomic::AtomicBool>,
+    cimd_rejection: Arc<std::sync::Mutex<Option<(CimdRejectionReason, String)>>>,
     resolve_calls: Arc<AtomicU32>,
 }
 
@@ -1633,6 +1634,17 @@ impl MockClientResolver {
         self.fail_mode.store(fail, Ordering::SeqCst);
     }
 
+    /// Make every `resolve` refuse with `Error::CimdRejected { reason,
+    /// detail }` (as `CimdClientResolver` does), or clear it with `None`.
+    /// `fail_mode` takes precedence.
+    pub fn set_cimd_rejection(&self, rejection: Option<(CimdRejectionReason, &str)>) {
+        *self
+            .cimd_rejection
+            .lock()
+            .expect("mock cimd rejection poisoned") =
+            rejection.map(|(reason, detail)| (reason, detail.to_string()));
+    }
+
     /// How many times `resolve` has been called.
     pub fn resolve_calls(&self) -> u32 {
         self.resolve_calls.load(Ordering::SeqCst)
@@ -1660,6 +1672,14 @@ impl ClientResolver for MockClientResolver {
             return Err(Error::StoreError {
                 detail: "mock client resolver unavailable".to_string(),
             });
+        }
+        if let Some((reason, detail)) = self
+            .cimd_rejection
+            .lock()
+            .expect("mock cimd rejection poisoned")
+            .clone()
+        {
+            return Err(Error::CimdRejected { reason, detail });
         }
         Ok(self
             .clients
@@ -2249,9 +2269,21 @@ mod tests {
             Some(client)
         );
         assert_eq!(resolver.resolve("unknown").await.expect("resolve"), None);
+        resolver.set_cimd_rejection(Some((
+            oidc_exchange_core::domain::CimdRejectionReason::Timeout,
+            "fetch timed out",
+        )));
+        assert!(matches!(
+            resolver.resolve("claude-desktop").await,
+            Err(Error::CimdRejected {
+                reason: oidc_exchange_core::domain::CimdRejectionReason::Timeout,
+                ..
+            })
+        ));
+        resolver.set_cimd_rejection(None);
         resolver.set_fail_mode(true);
         assert!(resolver.resolve("claude-desktop").await.is_err());
-        assert_eq!(resolver.resolve_calls(), 3);
+        assert_eq!(resolver.resolve_calls(), 4);
     }
 
     #[tokio::test]

@@ -37,10 +37,12 @@ pub const METADATA_CACHE_CONTROL: &str = "public, max-age=300";
 /// `iss` claim of `oauth_client` access JWTs. A deployment whose issuer has a
 /// path component (`https://host/auth`) serves RFC 8414 §3's origin-root
 /// `/.well-known/oauth-authorization-server/auth` by forwarding it here at
-/// the reverse proxy.
+/// the reverse proxy. `client_id_metadata_document_supported: true` is
+/// present only when `oauth21.cimd.enabled`.
 pub async fn metadata_handler(State(state): State<AppState>) -> Response {
     let oauth21 = &state.config.oauth21;
-    let metadata = OAuthServerMetadata::new(&oauth21.effective_issuer, oauth21.scopes_supported());
+    let metadata = OAuthServerMetadata::new(&oauth21.effective_issuer, oauth21.scopes_supported())
+        .with_client_id_metadata_document_supported(oauth21.cimd.enabled);
     let mut response = Json(metadata).into_response();
     response.headers_mut().insert(
         header::CACHE_CONTROL,

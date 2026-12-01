@@ -44,7 +44,8 @@ subtly wrong when rolled by hand.
   Authentication is delegated to upstream OIDC providers, and in the opt-in OAuth 2.1
   Authorization Server mode (`[oauth21].enabled = true`), policy checks and interactive
   consent are delegated to the host application through the internal API. Dynamic Client
-  Registration (RFC 7591) is not supported.
+  Registration (RFC 7591) is not supported; HTTPS URL `client_id` values resolve through
+  Client ID Metadata Documents instead when `[oauth21.cimd].enabled = true`.
 - Config hot-reload (restart to apply) and a token introspection endpoint (downstream
   verifies via JWKS).
 - A globally coordinated rate limit. The service bounds attempts per process; a shared
@@ -102,6 +103,7 @@ operator ──Bearer secret──► /internal/* (user CRUD, claims, stats)  �
 | Internal admin API (users, claims, stats) | Yes | shared-secret auth |
 | Service roles (`all`/`exchange`/`admin`) | Yes | conditional route + adapter wiring |
 | OAuth 2.1 Authorization Server (`/authorize`, `/callback`, PKCE, RFC 8414/8707/9207) | Yes (opt-in) | `crates/core/src/service/oauth21.rs`; off by default (`oauth21.enabled = false`), delegates login to `[providers.*]` and consent to the host app over `/internal/oauth/transactions/*` |
+| OAuth 2.1 Client ID Metadata Documents (CIMD) client resolution | Yes (opt-in) | `crates/adapters/src/cimd`; off by default (`oauth21.cimd.enabled = false`), static clients first, SSRF-hardened DNS-pinned fetch, bounded cache, `cimd_fetch_rejected` audit |
 | Standard OIDC provider, Apple provider | Yes | `crates/adapters/oidc`, `crates/providers/apple` |
 | atproto / non-OIDC provider | No | named in docs and the `IdentityProvider` doc comment only; no implementation exists |
 | Rate limiting (per-IP / per-subject / per-provider, in-process) | Yes | `crates/server/src/middleware/throttle.rs`; per process, not global |

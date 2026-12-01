@@ -93,7 +93,7 @@ Writing token validation and JWT issuance from scratch is straightforward until 
 oidc-exchange is not a general-purpose authorization server. Choose a different tool if you need:
 
 - **Password-based authentication** — oidc-exchange delegates authentication entirely to upstream providers.
-- **A full OAuth 2.0 authorization server** — oidc-exchange has an opt-in OAuth 2.1 Authorization Server mode for pre-registered public PKCE clients (such as MCP clients), but it renders no consent UI and has no Dynamic Client Registration. If you need hosted consent screens or dynamic third-party client onboarding, use a full OIDC server.
+- **A full OAuth 2.0 authorization server** — oidc-exchange has an opt-in OAuth 2.1 Authorization Server mode for public PKCE clients (such as MCP clients), pre-registered or identified by a Client ID Metadata Document URL, but it renders no consent UI and has no Dynamic Client Registration (RFC 7591). If you need hosted consent screens or confidential third-party clients, use a full OIDC server.
 - **Multi-tenant SaaS auth** — if you need organization management, RBAC, or SCIM provisioning, a hosted service like Auth0 or WorkOS is better suited.
 - **Federation between internal services** — if you need service-to-service authentication (mTLS, SPIFFE), oidc-exchange is the wrong layer.
 
@@ -109,6 +109,7 @@ oidc-exchange is not a general-purpose authorization server. Choose a different 
 - **Dual Runtime** — same binary runs as an axum server or AWS Lambda function
 - **Internal Admin API** — user CRUD and claims management with shared-secret authentication
 - **OAuth 2.1 Authorization Server (opt-in)** — `/authorize` and `/callback` with mandatory PKCE `S256`, RFC 8414 metadata, RFC 8707 resource indicators, and RFC 9207 `iss`; login is federated to a configured provider and consent is delegated to your app through the internal API
+- **Client ID Metadata Documents (opt-in)** — MCP clients can use an HTTPS metadata URL as their `client_id`; fetches are SSRF-hardened (private and reserved IPs blocked, DNS pinned, no redirects or proxies, byte and time caps, bounded cache) and every refusal is audited
 
 ## Architecture
 
@@ -221,7 +222,7 @@ The server starts on the configured host/port. Set `AWS_LAMBDA_RUNTIME_API` to r
 | GET | `/keys` | JWKS endpoint |
 | GET | `/.well-known/openid-configuration` | OpenID Connect discovery |
 | GET | `/health` | Health check |
-| GET | `/.well-known/oauth-authorization-server` | RFC 8414 Authorization Server metadata (only when `oauth21.enabled = true`) |
+| GET | `/.well-known/oauth-authorization-server` | RFC 8414 Authorization Server metadata (only when `oauth21.enabled = true`); includes `client_id_metadata_document_supported: true` when `oauth21.cimd.enabled = true` |
 | GET | `/authorize` | OAuth 2.1 authorization request; redirects to the upstream provider (only when `oauth21.enabled = true`) |
 | GET | `/callback` | Upstream provider callback; sets the consent cookie and redirects to your `consent_url` (only when `oauth21.enabled = true`) |
 
@@ -258,6 +259,15 @@ In OAuth 2.1 mode your application owns the consent screen: `/callback` redirect
 and calls `/approve` or `/deny` with the cookie's value before redirecting the browser to the
 returned `redirect_to`. See the [API reference](https://oidc-exchange.iamstan.dev/guides/api-reference/)
 for the full flow.
+
+With `[oauth21.cimd].enabled = true`, a `client_id` that is an HTTPS URL and not a configured
+`[oauth21.clients.*]` entry is resolved by fetching its Client ID Metadata Document. Fetches go
+through a dedicated client that refuses private, loopback, link-local, and other reserved
+addresses (checked on the pinned DNS answer, so rebinding cannot bypass it), follows no
+redirects, ignores `HTTP_PROXY`, and caps the body (`max_body_bytes`, default 16 KiB) and time
+(`timeout_ms`, default 5 s). `allowed_hosts` and `blocked_hosts` restrict which hosts may be
+fetched. Any failure is a direct `400 invalid_client` with a `cimd_fetch_rejected` audit event.
+See the [configuration guide](https://oidc-exchange.iamstan.dev/guides/configuration/#client-id-metadata-documents).
 
 ## Token Exchange Flow
 

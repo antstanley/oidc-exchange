@@ -78,3 +78,15 @@ enabled = false
 tx_ttl = "10m"
 auth_code_ttl = "60s"
 consent_cookie_name = "oidc_exchange_oauth_tx"
+
+# Opt-in OAuth 2.1 Client ID Metadata Documents (off by default). Enabling it
+# requires [oauth21].enabled = true and timeout_ms <= server.request_timeout;
+# see 06-configuration.md → [oauth21.cimd].
+[oauth21.cimd]
+enabled = false
+max_body_bytes = 16384
+timeout_ms = 5000
+cache_ttl = "5m"
+max_cache_entries = 256
+allowed_hosts = []
+blocked_hosts = []

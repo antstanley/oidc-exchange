@@ -579,6 +579,11 @@ pub struct OAuthServerMetadata {
     pub authorization_response_iss_parameter_supported: bool,
     /// Sorted, deduplicated union of every configured resource's scopes.
     pub scopes_supported: Vec<String>,
+    /// `Some(true)` iff `oauth21.cimd.enabled`
+    /// (`draft-ietf-oauth-client-id-metadata-document` §5); omitted, never
+    /// `false`, when CIMD is disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id_metadata_document_supported: Option<bool>,
 }
 
 impl OAuthServerMetadata {
@@ -604,7 +609,15 @@ impl OAuthServerMetadata {
             revocation_endpoint_auth_methods_supported: vec!["none".to_string()],
             authorization_response_iss_parameter_supported: true,
             scopes_supported: scopes,
+            client_id_metadata_document_supported: None,
         }
+    }
+
+    /// Advertise CIMD support: `true` when `enabled`, otherwise the member
+    /// is omitted.
+    pub fn with_client_id_metadata_document_supported(mut self, enabled: bool) -> Self {
+        self.client_id_metadata_document_supported = enabled.then_some(true);
+        self
     }
 }
 

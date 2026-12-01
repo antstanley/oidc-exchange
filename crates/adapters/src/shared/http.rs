@@ -115,8 +115,8 @@ pub async fn read_bounded(provider: &str, response: reqwest::Response) -> Result
     Ok(Secret::new(String::from_utf8_lossy(&buffered).into_owned()))
 }
 
-/// Why reading an upstream body through the [`MAX_UPSTREAM_BODY_BYTES`]
-/// ceiling *fail-closed* failed. See [`read_bounded_bytes`].
+/// Why reading an upstream body through a byte ceiling *fail-closed* failed.
+/// See [`read_bounded_bytes`] and [`read_bounded_bytes_with_limit`].
 #[derive(Debug)]
 pub enum BoundedBodyError {
     /// The body reached the ceiling. Reported *at* the limit, not after it,
@@ -147,20 +147,35 @@ impl std::error::Error for BoundedBodyError {}
 /// This is the success-body counterpart to [`read_bounded`]: a diagnostic
 /// error body can be truncated and still be useful, but a truncated JWKS or
 /// discovery document is garbage that must not be parsed, so oversize here is
-/// an error, not a prefix. Two bounds apply before any byte is buffered: an
-/// honest `Content-Length` above the ceiling aborts immediately without
-/// reading the body, and a streamed (or lying-header) body aborts mid-stream
-/// the moment the running total would exceed the ceiling. Callers must have
-/// inspected the response status *before* invoking this — the
-/// status-before-body ordering lives in the transport, not here.
+/// an error, not a prefix. Delegates to [`read_bounded_bytes_with_limit`].
+/// Callers must have inspected the response status *before* invoking this —
+/// the status-before-body ordering lives in the transport, not here.
 pub async fn read_bounded_bytes(
+    response: reqwest::Response,
+) -> std::result::Result<Vec<u8>, BoundedBodyError> {
+    read_bounded_bytes_with_limit(response, MAX_UPSTREAM_BODY_BYTES).await
+}
+
+/// Read a response body through an explicit `max_bytes` ceiling, **failing
+/// at the limit** rather than truncating.
+///
+/// Two bounds apply before any byte past the ceiling is buffered: an honest
+/// `Content-Length` above `max_bytes` aborts immediately without reading the
+/// body, and a streamed (or lying-header) body aborts mid-stream the moment
+/// the running total would exceed `max_bytes`. Either way the error is
+/// [`BoundedBodyError::OverLimit`] naming `max_bytes`. A body of exactly
+/// `max_bytes` succeeds. The CIMD fetcher calls this with
+/// `oauth21.cimd.max_body_bytes`; [`read_bounded_bytes`] with
+/// [`MAX_UPSTREAM_BODY_BYTES`].
+pub async fn read_bounded_bytes_with_limit(
     mut response: reqwest::Response,
+    max_bytes: usize,
 ) -> std::result::Result<Vec<u8>, BoundedBodyError> {
     // An honest Content-Length lets us refuse without reading a byte.
     if let Some(declared) = response.content_length() {
-        if declared > MAX_UPSTREAM_BODY_BYTES as u64 {
+        if declared > max_bytes as u64 {
             return Err(BoundedBodyError::OverLimit {
-                limit_bytes: MAX_UPSTREAM_BODY_BYTES,
+                limit_bytes: max_bytes,
             });
         }
     }
@@ -168,17 +183,17 @@ pub async fn read_bounded_bytes(
     let mut buffer = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(BoundedBodyError::Network)? {
         let new_len = buffer.len() + chunk.len();
-        if new_len > MAX_UPSTREAM_BODY_BYTES {
+        if new_len > max_bytes {
             return Err(BoundedBodyError::OverLimit {
-                limit_bytes: MAX_UPSTREAM_BODY_BYTES,
+                limit_bytes: max_bytes,
             });
         }
         buffer.extend_from_slice(&chunk);
     }
 
     assert!(
-        buffer.len() <= MAX_UPSTREAM_BODY_BYTES,
-        "bounded read returned more than MAX_UPSTREAM_BODY_BYTES bytes"
+        buffer.len() <= max_bytes,
+        "bounded read returned more than max_bytes bytes"
     );
 
     Ok(buffer)
@@ -587,5 +602,55 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).expect("body should be the JSON we sent");
         assert_eq!(value["keys"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn explicit_limit_rejects_honest_content_length_and_chunked_overrun() {
+        const LIMIT: usize = 1024;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/at-limit"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("a".repeat(LIMIT)))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/over-limit"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("a".repeat(LIMIT + 1)))
+            .mount(&server)
+            .await;
+
+        let at = client()
+            .get(format!("{}/at-limit", server.uri()))
+            .send()
+            .await
+            .expect("request succeeds");
+        let bytes = read_bounded_bytes_with_limit(at, LIMIT)
+            .await
+            .expect("exactly the limit fits");
+        assert_eq!(bytes.len(), LIMIT);
+
+        let over = client()
+            .get(format!("{}/over-limit", server.uri()))
+            .send()
+            .await
+            .expect("request succeeds");
+        let err = read_bounded_bytes_with_limit(over, LIMIT)
+            .await
+            .expect_err("one byte over the declared limit fails");
+        assert!(matches!(
+            err,
+            BoundedBodyError::OverLimit { limit_bytes: LIMIT }
+        ));
+
+        let url = spawn_chunked_server(vec![b'b'; LIMIT * 4], 256).await;
+        let chunked = client().get(url).send().await.expect("request succeeds");
+        assert!(chunked.content_length().is_none());
+        let err = read_bounded_bytes_with_limit(chunked, LIMIT)
+            .await
+            .expect_err("a chunked overrun fails mid-stream");
+        assert!(matches!(
+            err,
+            BoundedBodyError::OverLimit { limit_bytes: LIMIT }
+        ));
     }
 }

@@ -101,6 +101,10 @@ pub enum AuditEventType {
     /// An already-redeemed OAuth 2.1 authorization code was presented again;
     /// its session family was revoked. Mandatory channel, `Warning`.
     OauthCodeReplayDetected,
+    /// A Client ID Metadata Document `client_id` was refused (URL, SSRF,
+    /// fetch, document, or `redirect_uri` check). Mandatory channel,
+    /// `Warning`; `detail.reason` carries the `CimdRejectionReason`.
+    CimdFetchRejected,
 }
 
 /// The server's confidence in the address recorded on an audit event.
@@ -233,6 +237,14 @@ pub enum SecurityEvent {
     /// `Warning`, with outcome
     /// `AuditOutcome::Failure(AuditFailure::OauthCodeReplayDetected)`.
     OauthCodeReplayDetected,
+    /// A CIMD `client_id` was refused. Renders as
+    /// [`AuditEventType::CimdFetchRejected`] at `Warning`, with outcome
+    /// `AuditOutcome::Failure(AuditFailure::CimdFetchRejected)`; the emitter
+    /// supplies `detail.reason` and `detail.client_id` via
+    /// [`crate::domain::cimd_audit_detail`].
+    CimdFetchRejected {
+        reason: crate::domain::CimdRejectionReason,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,7 +291,8 @@ impl SecurityEvent {
             | Self::OperatorAuthenticationFailed { .. }
             | Self::RefreshTokenReuse
             | Self::ThrottleExceeded
-            | Self::OauthCodeReplayDetected => AuditSeverity::Warning,
+            | Self::OauthCodeReplayDetected
+            | Self::CimdFetchRejected { .. } => AuditSeverity::Warning,
             Self::PrincipalCreated | Self::SessionsRevoked | Self::AdminMutation { .. } => {
                 AuditSeverity::Notice
             }
@@ -334,6 +347,7 @@ impl SecurityEvent {
             Self::OauthAuthorizeStarted => AuditEventType::OauthAuthorizeStarted,
             Self::OauthCodeExchanged => AuditEventType::OauthCodeExchanged,
             Self::OauthCodeReplayDetected => AuditEventType::OauthCodeReplayDetected,
+            Self::CimdFetchRejected { .. } => AuditEventType::CimdFetchRejected,
         }
     }
 
@@ -463,6 +477,8 @@ pub enum AuditFailure {
     /// An already-redeemed OAuth 2.1 authorization code was presented again;
     /// the session family it created was revoked.
     OauthCodeReplayDetected,
+    /// A Client ID Metadata Document `client_id` was refused.
+    CimdFetchRejected,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

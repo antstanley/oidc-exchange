@@ -163,6 +163,15 @@ enabled = false
 tx_ttl = "10m"
 auth_code_ttl = "60s"
 consent_cookie_name = "oidc_exchange_oauth_tx"
+
+[oauth21.cimd]
+enabled = false
+max_body_bytes = 16384
+timeout_ms = 5000
+cache_ttl = "5m"
+max_cache_entries = 256
+allowed_hosts = []
+blocked_hosts = []
 ```
 
 The default is deliberately minimal — no key manager, no repository, no providers — but it
@@ -259,7 +268,7 @@ Target resource servers and their allowed scopes are declared under `[oauth21.re
 - `auth_code_ttl` (`Duration`, default `"60s"`): redemption lifetime of issued authorization codes; strictly positive, at most `"10m"`.
 - `consent_cookie_name` (`CookieName`, default `"oidc_exchange_oauth_tx"`): HTTP cookie name token (RFC 6265 §4.1.1, 1–64 ASCII token bytes).
 - `consent_cookie_path` (optional `CookiePath`, default: URL path of `consent_url`): explicit `Path` attribute for the browser-binding consent cookie set by `GET /callback`, emitted verbatim without percent-decoding or trailing-slash trimming (preserving RFC 6265 §5.1.4 path-matching semantics). Must be non-empty, start with `/`, be at most 256 printable ASCII bytes (`0x21..=0x7E`) excluding `;`, `?`, `#`, and `\`, and contain no `.` or `..` path segments. Omitting it defaults to `consent_url`'s URL path component (covering the consent page and sub-path APIs such as `/oauth/consent/api/*`), which is validated through `CookiePath` at config load; setting it explicitly lets deployments whose consent API sits on a sibling or parent path receive the cookie without scoping it to `/`.
-- `[oauth21.clients.<name>]`: static pre-registered public PKCE clients. Each entry requires non-empty `client_id` (unique across all entries), non-empty `client_name`, non-empty `redirect_uris`, and `token_endpoint_auth_method = "none"` (default `"none"`), plus optional `client_uri` and `logo_uri` (`HttpsUrl`). Each `redirect_uri` must be a valid absolute URI of at most 2048 bytes with no fragment and no userinfo, in one of three forms: `https://` with a non-empty host; loopback `http://localhost` / `http://127.0.0.1` / `http://[::1]` with any port and path (RFC 8252 §7.3); or a private-use URI scheme (RFC 8252 §7.1, such as `com.example.app:/callback`). Non-loopback `http://` and the schemes `javascript:`, `data:`, `vbscript:`, `blob:`, and `file:` are rejected at load (scheme compared ASCII case-insensitively) — the same admitted set change #83 applies to CIMD `redirect_uris`. No wildcard or pattern syntax exists; entries are compared verbatim (see `oauth_authorize` step 1). Duplicate entries within one client are rejected.
+- `[oauth21.clients.<name>]`: static pre-registered public PKCE clients. Each entry requires non-empty `client_id` (unique across all entries), non-empty `client_name`, non-empty `redirect_uris`, and `token_endpoint_auth_method = "none"` (default `"none"`), plus optional `client_uri` and `logo_uri` (`HttpsUrl`). Each `redirect_uri` must be a valid absolute URI of at most 2048 bytes with no fragment and no userinfo, in one of three forms: `https://` with a non-empty host; loopback `http://localhost` / `http://127.0.0.1` / `http://[::1]` with any port and path (RFC 8252 §7.3); or a private-use URI scheme (RFC 8252 §7.1, such as `com.example.app:/callback`). Non-loopback `http://` and the schemes `javascript:`, `data:`, `vbscript:`, `blob:`, and `file:` are rejected at load (scheme compared ASCII case-insensitively) — the same admitted set [`[oauth21.cimd]`](#oauth21cimd) applies to CIMD document `redirect_uris`. No wildcard or pattern syntax exists; entries are compared verbatim (see `oauth_authorize` step 1). Duplicate entries within one client are rejected.
 
 #### `[oauth21.resources.<name>]`
 
@@ -287,6 +296,20 @@ Audience isolation is enforced at config load: duplicate `uri` values across two
 `[oauth21.resources.*]` profiles, any resource `uri` equal to `[token].audience`, and (when
 `internal_api` serves `operator_token`) any resource `uri` equal to
 `[internal_api].token_audience` fail resolution with a `ConfigError`.
+
+#### `[oauth21.cimd]`
+
+Opt-in Client ID Metadata Documents (CIMD) resolution for the OAuth 2.1 Authorization Server, resolved into `CimdConfig`. Off by default (`enabled = false`); enabling it requires `[oauth21].enabled = true`. Resolution behaviour is specified in *CIMD client resolution* in [03-service-flows.md](03-service-flows.md#cimd-client-resolution-serviceoauth21rs--adapterscimd).
+
+- `enabled` (`bool`, default `false`) — whether `https://` URL `client_id` values not found in `[oauth21.clients.*]` are fetched as CIMD documents.
+- `max_body_bytes` (`usize`, default `16384`) — hard streaming ceiling on fetched metadata document bodies, bounded at load to `1024..=65536` (1 KiB to 64 KiB).
+- `timeout_ms` (`u64` milliseconds, default `5000`, narrowed to `Duration` in `CimdConfig`) — total timeout covering DNS lookup, connect, TLS, headers, and body read, bounded at load to `500..=30000` ms and, when `oauth21.cimd.enabled = true`, at most `server.request_timeout`.
+- `cache_ttl` (duration string, default `"5m"`, narrowed to `Duration` / `cache_ttl_secs` in `CimdConfig`) — default and maximum in-memory cache TTL for validated metadata documents (honouring shorter `Cache-Control: max-age` and skipping cache on `no-store`/`no-cache`/`private`/`max-age=0`), bounded at load to `1s..=24h` (`1..=86400` seconds).
+- `max_cache_entries` (`usize`, default `256`) — maximum cached metadata documents per process (expired-first then LRU eviction), bounded at load to `1..=4096`.
+- `allowed_hosts` (`Vec<CimdHostPattern>`, default `[]`, at most `256` entries) — when empty, any public HTTPS host not matched by `blocked_hosts` is permitted; when non-empty, only matching hosts are permitted. The closed IP blocklist always runs ahead of `allowed_hosts` and cannot be overridden by it.
+- `blocked_hosts` (`Vec<CimdHostPattern>`, default `[]`, at most `256` entries) — explicit host denylist. Always takes precedence over `allowed_hosts` when both are configured.
+
+Each entry in `allowed_hosts` and `blocked_hosts` is validated at load as a `CimdHostPattern`: ASCII-only DNS host pattern, non-empty, at most `256` bytes, with no scheme, path, query, fragment, userinfo, IP literal, or whitespace. Supported forms are an exact hostname (`claude.ai`), a single-leading-wildcard domain with at least two domain labels after `*.` and no port suffix (`*.example.com`, matching at least one subdomain label and never the bare apex; single-label `*.com` is rejected), or an exact `hostname:port` (`staging.example.com:8443`, port `1..=65535`). Entries are normalised at load to ASCII lowercase with any trailing `.` stripped. An explicit `:443` suffix retains `port = Some(443)` (matching port `443` only), whereas a portless entry retains `port = None`: a portless entry in `blocked_hosts` blocks that host on **every** port, and a portless entry in `allowed_hosts` admits that host on port `443` only.
 
 ### `[grants]`
 Which grants `/token` serves and the parameters of the direct ID-token grant's replay
@@ -430,8 +453,13 @@ The closed domains:
 | `oauth21.consent_cookie_path` | `Option<CookiePath>` | when set: non-empty, starts with `/`, 1–256 printable ASCII bytes (`0x21..=0x7E`) excluding `;`, `?`, `#`, `\`, no `.` or `..` path segments |
 | `oauth21.clients.<name>.token_endpoint_auth_method` | `TokenEndpointAuthMethod` | `none` |
 | `oauth21.clients.<name>.{client_uri,logo_uri}` | `HttpsUrl` | `https` only |
+| `oauth21.cimd.max_body_bytes` | `usize` | `1024..=65536` |
+| `oauth21.cimd.timeout_ms` | `u64` (narrowed to `Duration`) | `500..=30000` ms (at most `server.request_timeout` when `oauth21.cimd.enabled = true`) |
+| `oauth21.cimd.cache_ttl` | `Duration` | `1s..=24h` (strictly positive, at most `24h`) |
+| `oauth21.cimd.max_cache_entries` | `usize` | `1..=4096` |
+| `oauth21.cimd.allowed_hosts[]`, `blocked_hosts[]` | `CimdHostPattern` | ASCII DNS hostname, `*.domain` wildcard (at least two labels after `*.`, no port), or `host:port` (no scheme/path/query/fragment/userinfo/IP literal); at most 256 entries per list |
 
-Five cross-field checks run in the same pass:
+Seven cross-field checks run in the same pass:
 
 - **Internal-API secret.** When the internal API will be served (`server.role` is `admin` or
   `all` and `internal_api.enabled = true`), `internal_api.shared_secret` must be present and
@@ -447,6 +475,8 @@ Five cross-field checks run in the same pass:
   from every other resource's `uri`, distinct from `token.audience`, and — whenever
   `internal_api` serves `operator_token` — distinct from `internal_api.token_audience`.
 - **OAuth 2.1 server completeness** (only when `oauth21.enabled = true`). `upstream_provider`, `upstream_redirect_uri`, and `consent_url` must be present; `upstream_provider` must name a configured `[providers.<name>]` with `adapter = "oidc"`; the effective issuer (`oauth21.issuer` or fallback `server.issuer`) must carry no query or fragment (RFC 8414 §2); when `consent_cookie_path` is omitted, `consent_url`'s URL path component must satisfy the `CookiePath` domain (rejecting `;`, paths longer than 256 bytes, or any other `CookiePath` violation before emitting `Set-Cookie`); at least one `[oauth21.resources.<name>]` entry must be configured; all `[oauth21.clients.*].client_id` values must be distinct; each client's `redirect_uris` must be non-empty, valid, and free of duplicates. At bootstrap on exchange-serving roles, `upstream_provider` must resolve an `authorization_endpoint` (configured or discovered). If `oauth21.clients` is empty when no dynamic client resolver is configured, bootstrap logs a structured startup warning; if `server.role` is `admin` or `all` with `internal_api.enabled = false`, bootstrap logs a structured startup warning that `/internal/oauth/transactions/*` is unmounted.
+- **CIMD requires OAuth 2.1.** Setting `oauth21.cimd.enabled = true` while `oauth21.enabled = false` is rejected at load.
+- **CIMD timeout within request timeout.** When `oauth21.cimd.enabled = true`, `oauth21.cimd.timeout_ms` must not exceed `server.request_timeout`; an outbound metadata fetch that outlives the HTTP request layer is a misconfiguration. When `oauth21.cimd.enabled = false`, this cross-field check does not run so deployments with short `server.request_timeout` values are unaffected.
 
 Validation is a step of the shared resolve, so it runs identically on every entry point in
 [Configuration entry points](#configuration-entry-points) — including config supplied as a
@@ -474,6 +504,10 @@ string through the FFI bindings (`bootstrap::parse_config`).
 | `oauth21.resources` | `{}` (empty; per-resource TTLs inherit `token.access_token_ttl` / `token.refresh_token_ttl`) |
 | `oauth21.enabled` / `tx_ttl` / `auth_code_ttl` / `consent_cookie_name` | `false` / `"10m"` / `"60s"` / `"oidc_exchange_oauth_tx"` |
 | `oauth21.consent_cookie_path` | unset (resolves to the URL path component of `oauth21.consent_url`) |
+| `oauth21.cimd.enabled` | `false` |
+| `oauth21.cimd.max_body_bytes` / `timeout_ms` | `16384` / `5000` |
+| `oauth21.cimd.cache_ttl` / `max_cache_entries` | `"5m"` / `256` |
+| `oauth21.cimd.allowed_hosts` / `blocked_hosts` | `[]` / `[]` |
 
 ## Assumptions and open questions
 
@@ -514,6 +548,8 @@ string through the FFI bindings (`bootstrap::parse_config`).
   are on two origins that are neither the issuer nor each other; deriving it from the
   discovery document is what the constraint exists to prevent. Declaring it makes the
   trusted set reviewable in the same file that names the provider.
+- *Deny overrides allow for CIMD host lists.* **`blocked_hosts` is evaluated before `allowed_hosts`, and portless `blocked_hosts` entries block all ports while portless `allowed_hosts` entries admit port 443 only.** Lets operators carve out sensitive subdomains under a wildcard allowlist (for example allow `*.corp.example`, block `admin.corp.example`) and prevents port-suffix bypasses (`:8443`) of a blocked host.
+- *Fail closed when `oauth21.cimd.enabled = true` without `oauth21.enabled = true`.* **Config resolution rejects the combination at startup.** Silently ignoring `[oauth21.cimd]` would let an operator believe CIMD is active while the OAuth 2.1 endpoints are unmounted.
 
 ### Open questions
 

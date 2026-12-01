@@ -129,6 +129,7 @@ impl Config {
         if self.oauth21.enabled {
             self.validate_oauth21_server()?;
         }
+        self.validate_cimd()?;
 
         // When the internal API will be served, the whole `[internal_api]`
         // contract applies: a non-empty mechanism list and per-mechanism
@@ -304,6 +305,34 @@ impl Config {
                     ),
                 });
             }
+        }
+        Ok(())
+    }
+
+    /// CIMD cross-field checks, run only when `oauth21.cimd.enabled = true`:
+    /// CIMD requires the OAuth 2.1 server (`oauth21.enabled = true`), and the
+    /// whole outbound metadata fetch budget (`timeout_ms`) must fit inside
+    /// `server.request_timeout`. A disabled `[oauth21.cimd]` is never
+    /// cross-checked, so short request timeouts stay valid by default.
+    fn validate_cimd(&self) -> Result<(), Error> {
+        let cimd = &self.oauth21.cimd;
+        if !cimd.enabled {
+            return Ok(());
+        }
+        if !self.oauth21.enabled {
+            return Err(Error::ConfigError {
+                detail: "oauth21.cimd.enabled = true requires oauth21.enabled = true".to_string(),
+            });
+        }
+        if cimd.timeout > self.server.request_timeout {
+            return Err(Error::ConfigError {
+                detail: format!(
+                    "oauth21.cimd.timeout_ms ({}ms) must not exceed server.request_timeout \
+                     ({}ms) when oauth21.cimd.enabled = true",
+                    cimd.timeout.as_millis(),
+                    self.server.request_timeout.as_millis()
+                ),
+            });
         }
         Ok(())
     }
@@ -880,6 +909,8 @@ pub struct RawOAuth21Config {
     pub resources: HashMap<String, RawResourceProfileConfig>,
     /// Static pre-registered public PKCE clients, `[oauth21.clients.<name>]`.
     pub clients: HashMap<String, RawOAuth21ClientConfig>,
+    /// Opt-in Client ID Metadata Documents resolution, `[oauth21.cimd]`.
+    pub cimd: RawCimdConfig,
 }
 
 impl Default for RawOAuth21Config {
@@ -896,6 +927,7 @@ impl Default for RawOAuth21Config {
             consent_cookie_path: None,
             resources: HashMap::new(),
             clients: HashMap::new(),
+            cimd: RawCimdConfig::default(),
         }
     }
 }
@@ -964,6 +996,9 @@ pub struct OAuth21Config {
     pub resources: std::collections::BTreeMap<String, ResourceProfileConfig>,
     /// Static clients keyed by their `[oauth21.clients.<name>]` key.
     pub clients: std::collections::BTreeMap<String, OAuth21ClientConfig>,
+    /// Opt-in CIMD resolution, `[oauth21.cimd]`. Field domains are always
+    /// validated; the cross-field checks run in `Config::validate`.
+    pub cimd: CimdConfig,
     /// The resolved cookie path: the explicit `consent_cookie_path`, else the
     /// URL path component of `consent_url` (validated as a [`CookiePath`]
     /// when `enabled`), else `"/"`.
@@ -988,6 +1023,7 @@ impl Default for OAuth21Config {
             consent_cookie_path: None,
             resources: std::collections::BTreeMap::new(),
             clients: std::collections::BTreeMap::new(),
+            cimd: CimdConfig::default(),
             resolved_consent_cookie_path: "/".to_string(),
         }
     }
@@ -1007,6 +1043,7 @@ impl OAuth21Config {
             let client = OAuth21ClientConfig::resolve(&name, raw_client)?;
             clients.insert(name, client);
         }
+        let cimd = CimdConfig::resolve(raw.cimd)?;
 
         let issuer = raw
             .issuer
@@ -1088,6 +1125,7 @@ impl OAuth21Config {
             consent_cookie_path,
             resources,
             clients,
+            cimd,
             resolved_consent_cookie_path,
         })
     }
@@ -1125,6 +1163,364 @@ impl OAuth21Config {
             .flat_map(|resource| resource.scopes.iter())
             .collect();
         set.into_iter().cloned().collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// [oauth21.cimd]
+// ---------------------------------------------------------------------------
+
+/// Default `[oauth21.cimd] max_body_bytes` (16 KiB).
+pub const DEFAULT_CIMD_MAX_BODY_BYTES: usize = 16_384;
+/// Inclusive bounds on `[oauth21.cimd] max_body_bytes` (1 KiB to 64 KiB).
+pub const CIMD_MAX_BODY_BYTES_RANGE: std::ops::RangeInclusive<usize> = 1024..=65_536;
+/// Default `[oauth21.cimd] timeout_ms`.
+pub const DEFAULT_CIMD_TIMEOUT_MS: u64 = 5000;
+/// Inclusive bounds on `[oauth21.cimd] timeout_ms`.
+pub const CIMD_TIMEOUT_MS_RANGE: std::ops::RangeInclusive<u64> = 500..=30_000;
+/// Default `[oauth21.cimd] cache_ttl`.
+pub const DEFAULT_CIMD_CACHE_TTL: &str = "5m";
+/// Upper bound, in seconds, on `[oauth21.cimd] cache_ttl` (24h).
+pub const MAX_CIMD_CACHE_TTL_SECS: u64 = 86_400;
+/// Default `[oauth21.cimd] max_cache_entries`.
+pub const DEFAULT_CIMD_MAX_CACHE_ENTRIES: usize = 256;
+/// Inclusive bounds on `[oauth21.cimd] max_cache_entries`.
+pub const CIMD_MAX_CACHE_ENTRIES_RANGE: std::ops::RangeInclusive<usize> = 1..=4096;
+/// Most entries in each of `allowed_hosts` / `blocked_hosts`.
+pub const MAX_CIMD_HOST_LIST_LEN: usize = 256;
+/// Longest accepted [`CimdHostPattern`], in bytes.
+pub const MAX_CIMD_HOST_PATTERN_LEN: usize = 256;
+
+/// Serde mirror of `[oauth21.cimd]`, resolved into [`CimdConfig`].
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawCimdConfig {
+    pub enabled: bool,
+    pub max_body_bytes: usize,
+    pub timeout_ms: u64,
+    pub cache_ttl: String,
+    pub max_cache_entries: usize,
+    pub allowed_hosts: Vec<String>,
+    pub blocked_hosts: Vec<String>,
+}
+
+impl Default for RawCimdConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_body_bytes: DEFAULT_CIMD_MAX_BODY_BYTES,
+            timeout_ms: DEFAULT_CIMD_TIMEOUT_MS,
+            cache_ttl: DEFAULT_CIMD_CACHE_TTL.to_string(),
+            max_cache_entries: DEFAULT_CIMD_MAX_CACHE_ENTRIES,
+            allowed_hosts: Vec::new(),
+            blocked_hosts: Vec::new(),
+        }
+    }
+}
+
+/// Resolved `[oauth21.cimd]`: opt-in Client ID Metadata Documents
+/// resolution. Every field is within its closed domain; the cross-field
+/// checks (`oauth21.enabled`, `timeout <= server.request_timeout`) run in
+/// `Config::validate` only when `enabled`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CimdConfig {
+    pub enabled: bool,
+    /// Streaming body ceiling, within [`CIMD_MAX_BODY_BYTES_RANGE`].
+    pub max_body_bytes: usize,
+    /// `timeout_ms`: the one budget covering a whole cold resolution, within
+    /// [`CIMD_TIMEOUT_MS_RANGE`] milliseconds.
+    pub timeout: std::time::Duration,
+    /// Default and maximum cache TTL, `1s..=24h`.
+    pub cache_ttl: std::time::Duration,
+    /// Cache bound, within [`CIMD_MAX_CACHE_ENTRIES_RANGE`].
+    pub max_cache_entries: usize,
+    /// When non-empty, only matching hosts are fetched (portless entries on
+    /// port 443 only).
+    pub allowed_hosts: Vec<CimdHostPattern>,
+    /// Always wins over `allowed_hosts` (portless entries on every port).
+    pub blocked_hosts: Vec<CimdHostPattern>,
+}
+
+impl Default for CimdConfig {
+    /// The committed defaults, disabled.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_body_bytes: DEFAULT_CIMD_MAX_BODY_BYTES,
+            timeout: std::time::Duration::from_millis(DEFAULT_CIMD_TIMEOUT_MS),
+            cache_ttl: std::time::Duration::from_secs(300),
+            max_cache_entries: DEFAULT_CIMD_MAX_CACHE_ENTRIES,
+            allowed_hosts: Vec::new(),
+            blocked_hosts: Vec::new(),
+        }
+    }
+}
+
+/// Why [`CimdConfig::check_host`] refused a `(host, port)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CimdHostPolicyViolation {
+    /// Matched an `oauth21.cimd.blocked_hosts` entry.
+    Blocked,
+    /// `oauth21.cimd.allowed_hosts` is non-empty and nothing matched.
+    NotAllowed,
+}
+
+impl CimdConfig {
+    fn resolve(raw: RawCimdConfig) -> Result<Self, Error> {
+        if !CIMD_MAX_BODY_BYTES_RANGE.contains(&raw.max_body_bytes) {
+            return Err(Error::ConfigError {
+                detail: format!(
+                    "oauth21.cimd.max_body_bytes: {} is outside {}..={}",
+                    raw.max_body_bytes,
+                    CIMD_MAX_BODY_BYTES_RANGE.start(),
+                    CIMD_MAX_BODY_BYTES_RANGE.end()
+                ),
+            });
+        }
+        if !CIMD_TIMEOUT_MS_RANGE.contains(&raw.timeout_ms) {
+            return Err(Error::ConfigError {
+                detail: format!(
+                    "oauth21.cimd.timeout_ms: {} is outside {}..={}",
+                    raw.timeout_ms,
+                    CIMD_TIMEOUT_MS_RANGE.start(),
+                    CIMD_TIMEOUT_MS_RANGE.end()
+                ),
+            });
+        }
+        let cache_ttl = parse_positive_duration_field_capped(
+            "oauth21.cimd.cache_ttl",
+            &raw.cache_ttl,
+            MAX_CIMD_CACHE_TTL_SECS,
+        )?;
+        if !CIMD_MAX_CACHE_ENTRIES_RANGE.contains(&raw.max_cache_entries) {
+            return Err(Error::ConfigError {
+                detail: format!(
+                    "oauth21.cimd.max_cache_entries: {} is outside {}..={}",
+                    raw.max_cache_entries,
+                    CIMD_MAX_CACHE_ENTRIES_RANGE.start(),
+                    CIMD_MAX_CACHE_ENTRIES_RANGE.end()
+                ),
+            });
+        }
+        let allowed_hosts = parse_cimd_host_list("oauth21.cimd.allowed_hosts", raw.allowed_hosts)?;
+        let blocked_hosts = parse_cimd_host_list("oauth21.cimd.blocked_hosts", raw.blocked_hosts)?;
+        Ok(Self {
+            enabled: raw.enabled,
+            max_body_bytes: raw.max_body_bytes,
+            timeout: std::time::Duration::from_millis(raw.timeout_ms),
+            cache_ttl,
+            max_cache_entries: raw.max_cache_entries,
+            allowed_hosts,
+            blocked_hosts,
+        })
+    }
+
+    /// `timeout` in milliseconds (the configured `timeout_ms`).
+    pub fn timeout_ms(&self) -> u64 {
+        u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// `cache_ttl` in whole seconds.
+    pub fn cache_ttl_secs(&self) -> u64 {
+        self.cache_ttl.as_secs()
+    }
+
+    /// The host policy (`03-service-flows.md` → CIMD client resolution,
+    /// step 4) for an ASCII-lowercase `host` and effective `port`:
+    /// `blocked_hosts` first (deny overrides; portless entries match every
+    /// port), then — when `allowed_hosts` is non-empty — a required
+    /// `allowed_hosts` match (portless entries match port 443 only). The
+    /// closed IP blocklist is the adapter's and always runs before this.
+    pub fn check_host(&self, host: &str, port: u16) -> Result<(), CimdHostPolicyViolation> {
+        if self
+            .blocked_hosts
+            .iter()
+            .any(|pattern| pattern.matches_blocked(host, port))
+        {
+            return Err(CimdHostPolicyViolation::Blocked);
+        }
+        if !self.allowed_hosts.is_empty()
+            && !self
+                .allowed_hosts
+                .iter()
+                .any(|pattern| pattern.matches_allowed(host, port))
+        {
+            return Err(CimdHostPolicyViolation::NotAllowed);
+        }
+        Ok(())
+    }
+}
+
+fn parse_cimd_host_list(field: &str, raw: Vec<String>) -> Result<Vec<CimdHostPattern>, Error> {
+    if raw.len() > MAX_CIMD_HOST_LIST_LEN {
+        return Err(Error::ConfigError {
+            detail: format!(
+                "{field}: {} entries exceeds the maximum of {MAX_CIMD_HOST_LIST_LEN}",
+                raw.len()
+            ),
+        });
+    }
+    raw.iter()
+        .enumerate()
+        .map(|(index, entry)| CimdHostPattern::parse_field(&format!("{field}[{index}]"), entry))
+        .collect()
+}
+
+/// The host part of a [`CimdHostPattern`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CimdHostMatch {
+    /// An exact hostname.
+    Exact(String),
+    /// `*.<suffix>`: one or more labels followed by `.<suffix>`; never the
+    /// bare apex.
+    Subdomains(String),
+}
+
+/// One validated `oauth21.cimd.allowed_hosts` / `blocked_hosts` entry: an
+/// exact ASCII DNS hostname (`claude.ai`), a single-leading-wildcard domain
+/// with at least two labels after `*.` and no port (`*.example.com`), or an
+/// exact `hostname:port` (`staging.example.com:8443`). Normalised to ASCII
+/// lowercase with any trailing `.` stripped. No scheme, path, query,
+/// fragment, userinfo, IP literal, or whitespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CimdHostPattern {
+    host: CimdHostMatch,
+    port: Option<u16>,
+}
+
+impl CimdHostPattern {
+    /// Construct a validated pattern outside config deserialization.
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        Self::parse_field("CIMD host pattern", value)
+    }
+
+    /// The explicit port, if the entry carried one.
+    pub fn port(&self) -> Option<u16> {
+        self.port
+    }
+
+    fn parse_field(field: &str, value: &str) -> Result<Self, Error> {
+        let reject = |why: &str| Error::ConfigError {
+            detail: format!("{field}: {value:?} is not a valid CIMD host pattern ({why})"),
+        };
+        if value.is_empty() {
+            return Err(reject("empty"));
+        }
+        if value.len() > MAX_CIMD_HOST_PATTERN_LEN {
+            return Err(reject("longer than 256 bytes"));
+        }
+        if !value.is_ascii() {
+            return Err(reject("not ASCII"));
+        }
+        if value
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(reject("contains whitespace or control characters"));
+        }
+        if value.contains("://") {
+            return Err(reject("a scheme is not allowed"));
+        }
+        if value.contains(['/', '?', '#', '@', '[', ']', '\\', '%']) {
+            return Err(reject(
+                "path, query, fragment, userinfo, and IP literals are not allowed",
+            ));
+        }
+        let lowered = value.to_ascii_lowercase();
+        let (host_part, port) = match lowered.split_once(':') {
+            None => (lowered.as_str(), None),
+            Some((host, port)) => {
+                if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(reject("port must be 1..=65535"));
+                }
+                match port.parse::<u16>() {
+                    Ok(port @ 1..=u16::MAX) => (host, Some(port)),
+                    _ => return Err(reject("port must be 1..=65535")),
+                }
+            }
+        };
+        let (wildcard, name) = match host_part.strip_prefix("*.") {
+            Some(rest) => (true, rest),
+            None => (false, host_part),
+        };
+        let name = name.strip_suffix('.').unwrap_or(name);
+        if name.is_empty() {
+            return Err(reject("empty host"));
+        }
+        if name.contains('*') {
+            return Err(reject("only a single leading '*.' wildcard is allowed"));
+        }
+        let labels: Vec<&str> = name.split('.').collect();
+        let labels_ok = labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+        if !labels_ok {
+            return Err(reject("not a DNS hostname"));
+        }
+        if matches!(
+            url::Host::parse(name),
+            Ok(url::Host::Ipv4(_) | url::Host::Ipv6(_))
+        ) || name.parse::<std::net::IpAddr>().is_ok()
+        {
+            return Err(reject("IP literals are not allowed"));
+        }
+        if wildcard {
+            if port.is_some() {
+                return Err(reject("a wildcard entry cannot carry a port"));
+            }
+            if labels.len() < 2 {
+                return Err(reject(
+                    "a wildcard needs at least two domain labels after '*.'",
+                ));
+            }
+            return Ok(Self {
+                host: CimdHostMatch::Subdomains(name.to_string()),
+                port: None,
+            });
+        }
+        Ok(Self {
+            host: CimdHostMatch::Exact(name.to_string()),
+            port,
+        })
+    }
+
+    fn host_matches(&self, host: &str) -> bool {
+        match &self.host {
+            CimdHostMatch::Exact(exact) => host == exact,
+            CimdHostMatch::Subdomains(suffix) => host
+                .strip_suffix(suffix.as_str())
+                .and_then(|prefix| prefix.strip_suffix('.'))
+                .is_some_and(|prefix| !prefix.is_empty()),
+        }
+    }
+
+    /// `blocked_hosts` semantics: a portless entry matches every port.
+    pub fn matches_blocked(&self, host: &str, port: u16) -> bool {
+        self.host_matches(host) && self.port.is_none_or(|p| p == port)
+    }
+
+    /// `allowed_hosts` semantics: a portless entry matches port 443 only.
+    pub fn matches_allowed(&self, host: &str, port: u16) -> bool {
+        self.host_matches(host) && self.port.unwrap_or(443) == port
+    }
+}
+
+impl std::fmt::Display for CimdHostPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.host {
+            CimdHostMatch::Exact(host) => f.write_str(host)?,
+            CimdHostMatch::Subdomains(suffix) => write!(f, "*.{suffix}")?,
+        }
+        if let Some(port) = self.port {
+            write!(f, ":{port}")?;
+        }
+        Ok(())
     }
 }
 
@@ -4858,5 +5254,272 @@ client_secret = "nope"
                 toml::Value::String("http://login.example.com/authorize".to_string()),
             );
         assert_rejected(raw, "providers.microsoft.authorization_endpoint");
+    }
+
+    // ── [oauth21.cimd] ──────────────────────────────────────────────────
+
+    fn cimd_enabled_raw() -> RawConfig {
+        let mut raw = enabled_raw();
+        raw.oauth21.cimd.enabled = true;
+        raw
+    }
+
+    #[test]
+    fn cimd_committed_defaults_resolve_disabled() {
+        let config = Config::resolve(default_raw_config()).expect("default resolves");
+        let cimd = &config.oauth21.cimd;
+        assert_eq!(cimd, &CimdConfig::default());
+        assert!(!cimd.enabled);
+        assert_eq!(cimd.max_body_bytes, 16_384);
+        assert_eq!(cimd.timeout_ms(), 5000);
+        assert_eq!(cimd.cache_ttl_secs(), 300);
+        assert_eq!(cimd.max_cache_entries, 256);
+        assert!(cimd.allowed_hosts.is_empty() && cimd.blocked_hosts.is_empty());
+        // The serde default (section omitted entirely) equals the committed block.
+        let mut raw = default_raw_config();
+        raw.oauth21.cimd = RawCimdConfig::default();
+        assert_eq!(
+            Config::resolve(raw).expect("resolves").oauth21.cimd,
+            CimdConfig::default()
+        );
+    }
+
+    #[test]
+    fn cimd_section_parses_from_toml_and_rejects_unknown_keys() {
+        let raw: RawOAuth21Config = toml::from_str(
+            r#"
+[cimd]
+enabled = false
+max_body_bytes = 2048
+timeout_ms = 750
+cache_ttl = "90s"
+max_cache_entries = 8
+allowed_hosts = ["*.Example.com", "claude.ai.", "staging.example.com:8443"]
+blocked_hosts = ["admin.example.com"]
+"#,
+        )
+        .expect("deserializes");
+        let cimd = CimdConfig::resolve(raw.cimd).expect("resolves");
+        assert_eq!(cimd.max_body_bytes, 2048);
+        assert_eq!(cimd.timeout, std::time::Duration::from_millis(750));
+        assert_eq!(cimd.cache_ttl_secs(), 90);
+        assert_eq!(cimd.max_cache_entries, 8);
+        let rendered: Vec<String> = cimd.allowed_hosts.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            rendered,
+            vec!["*.example.com", "claude.ai", "staging.example.com:8443"]
+        );
+
+        assert!(toml::from_str::<RawOAuth21Config>("[cimd]\nbogus = 1\n").is_err());
+    }
+
+    #[test]
+    fn cimd_closed_numeric_domains_are_enforced_even_when_disabled() {
+        type Mutation = fn(&mut RawCimdConfig);
+        let cases: Vec<(Mutation, &str)> = vec![
+            (|c| c.max_body_bytes = 1023, "oauth21.cimd.max_body_bytes"),
+            (|c| c.max_body_bytes = 65_537, "oauth21.cimd.max_body_bytes"),
+            (|c| c.timeout_ms = 499, "oauth21.cimd.timeout_ms"),
+            (|c| c.timeout_ms = 30_001, "oauth21.cimd.timeout_ms"),
+            (|c| c.cache_ttl = "0s".into(), "oauth21.cimd.cache_ttl"),
+            (|c| c.cache_ttl = "25h".into(), "oauth21.cimd.cache_ttl"),
+            (|c| c.cache_ttl = "soon".into(), "oauth21.cimd.cache_ttl"),
+            (
+                |c| c.max_cache_entries = 0,
+                "oauth21.cimd.max_cache_entries",
+            ),
+            (
+                |c| c.max_cache_entries = 4097,
+                "oauth21.cimd.max_cache_entries",
+            ),
+            (
+                |c| c.allowed_hosts = vec!["a.example".into(); 257],
+                "oauth21.cimd.allowed_hosts",
+            ),
+            (
+                |c| c.blocked_hosts = vec!["a.example".into(); 257],
+                "oauth21.cimd.blocked_hosts",
+            ),
+            (
+                |c| c.blocked_hosts = vec!["https://a.example".into()],
+                "oauth21.cimd.blocked_hosts[0]",
+            ),
+        ];
+        for (mutate, field) in cases {
+            let mut raw = default_raw_config();
+            mutate(&mut raw.oauth21.cimd);
+            assert_rejected(raw, field);
+        }
+
+        // Inclusive boundaries resolve.
+        let mut raw = default_raw_config();
+        raw.oauth21.cimd.max_body_bytes = 1024;
+        raw.oauth21.cimd.timeout_ms = 500;
+        raw.oauth21.cimd.cache_ttl = "1s".into();
+        raw.oauth21.cimd.max_cache_entries = 1;
+        raw.oauth21.cimd.allowed_hosts = vec!["a.example".into(); 256];
+        Config::resolve(raw).expect("lower bounds are inclusive");
+        let mut raw = default_raw_config();
+        raw.oauth21.cimd.max_body_bytes = 65_536;
+        raw.oauth21.cimd.timeout_ms = 30_000;
+        raw.oauth21.cimd.cache_ttl = "24h".into();
+        raw.oauth21.cimd.max_cache_entries = 4096;
+        Config::resolve(raw).expect("upper bounds are inclusive");
+    }
+
+    #[test]
+    fn cimd_enabled_requires_oauth21_enabled() {
+        let mut raw = default_raw_config();
+        raw.oauth21.cimd.enabled = true;
+        assert_rejected(raw, "requires oauth21.enabled = true");
+        let config = Config::resolve(cimd_enabled_raw()).expect("both enabled resolves");
+        assert!(config.oauth21.cimd.enabled);
+    }
+
+    #[test]
+    fn cimd_timeout_must_fit_the_request_timeout_only_when_enabled() {
+        let mut raw = default_raw_config();
+        raw.server.request_timeout = "2s".into();
+        let config = Config::resolve(raw).expect("disabled CIMD is not cross-checked");
+        assert_eq!(config.oauth21.cimd.timeout_ms(), 5000);
+
+        let mut raw = cimd_enabled_raw();
+        raw.server.request_timeout = "2s".into();
+        assert_rejected(raw, "oauth21.cimd.timeout_ms");
+
+        let mut raw = cimd_enabled_raw();
+        raw.server.request_timeout = "2s".into();
+        raw.oauth21.cimd.timeout_ms = 2000;
+        Config::resolve(raw).expect("equal to request_timeout is allowed");
+    }
+
+    #[test]
+    fn cimd_host_patterns_accept_the_three_forms_normalised() {
+        let exact = CimdHostPattern::parse("Claude.AI.").expect("exact");
+        assert_eq!(exact.to_string(), "claude.ai");
+        assert_eq!(exact.port(), None);
+        let wildcard = CimdHostPattern::parse("*.Example.com").expect("wildcard");
+        assert_eq!(wildcard.to_string(), "*.example.com");
+        let with_port = CimdHostPattern::parse("staging.example.com:8443").expect("host:port");
+        assert_eq!(with_port.port(), Some(8443));
+        let explicit_443 = CimdHostPattern::parse("a.example:443").expect("host:443");
+        assert_eq!(explicit_443.port(), Some(443));
+        CimdHostPattern::parse("localhost").expect("single-label exact host");
+        CimdHostPattern::parse(&format!("{}.example", "a".repeat(60))).expect("long label");
+    }
+
+    #[test]
+    fn cimd_host_patterns_reject_everything_else() {
+        let long = format!("{}.example", "a.".repeat(130));
+        for bad in [
+            "",
+            " claude.ai",
+            "claude .ai",
+            "https://claude.ai",
+            "claude.ai/path",
+            "claude.ai?q",
+            "claude.ai#f",
+            "user@claude.ai",
+            "*.com",
+            "*.example.com:443",
+            "*.*.example.com",
+            "a.*.example.com",
+            "*example.com",
+            "*",
+            "*.",
+            "claude.ai:0",
+            "claude.ai:65536",
+            "claude.ai:",
+            "claude.ai:x",
+            "127.0.0.1",
+            "10.0.0.1:443",
+            "2130706433",
+            "[::1]",
+            "::1",
+            "exam%70le.com",
+            "ex_ample.com",
+            "-a.example.com",
+            "a..example.com",
+            "clïent.example",
+            long.as_str(),
+        ] {
+            assert!(
+                CimdHostPattern::parse(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    fn policy(allowed: &[&str], blocked: &[&str]) -> CimdConfig {
+        CimdConfig {
+            allowed_hosts: allowed
+                .iter()
+                .map(|p| CimdHostPattern::parse(p).expect("pattern"))
+                .collect(),
+            blocked_hosts: blocked
+                .iter()
+                .map(|p| CimdHostPattern::parse(p).expect("pattern"))
+                .collect(),
+            ..CimdConfig::default()
+        }
+    }
+
+    #[test]
+    fn cimd_host_policy_allow_and_deny_semantics() {
+        use CimdHostPolicyViolation::{Blocked, NotAllowed};
+
+        // Empty allowlist admits any public host.
+        assert_eq!(policy(&[], &[]).check_host("anything.example", 443), Ok(()));
+        assert_eq!(
+            policy(&[], &[]).check_host("anything.example", 8443),
+            Ok(())
+        );
+
+        // Non-empty allowlist rejects unlisted hosts.
+        let p = policy(&["claude.ai"], &[]);
+        assert_eq!(p.check_host("claude.ai", 443), Ok(()));
+        assert_eq!(p.check_host("evil.example", 443), Err(NotAllowed));
+        // An IP literal can never match a pattern.
+        assert_eq!(p.check_host("8.8.8.8", 443), Err(NotAllowed));
+
+        // blocked beats allowed.
+        let p = policy(&["*.corp.example"], &["admin.corp.example"]);
+        assert_eq!(p.check_host("app.corp.example", 443), Ok(()));
+        assert_eq!(p.check_host("admin.corp.example", 443), Err(Blocked));
+
+        // Wildcards match subdomains, never the apex.
+        let p = policy(&["*.example.com"], &[]);
+        assert_eq!(p.check_host("app.example.com", 443), Ok(()));
+        assert_eq!(p.check_host("a.b.example.com", 443), Ok(()));
+        assert_eq!(p.check_host("example.com", 443), Err(NotAllowed));
+        assert_eq!(p.check_host("badexample.com", 443), Err(NotAllowed));
+
+        // Portless blocked entries block every port.
+        let p = policy(&[], &["blocked.example", "*.internal.example"]);
+        assert_eq!(p.check_host("blocked.example", 443), Err(Blocked));
+        assert_eq!(p.check_host("blocked.example", 8443), Err(Blocked));
+        assert_eq!(p.check_host("x.internal.example", 8443), Err(Blocked));
+
+        // Portless allowed entries admit 443 only.
+        let p = policy(&["claude.ai", "*.example.com"], &[]);
+        assert_eq!(p.check_host("claude.ai", 443), Ok(()));
+        assert_eq!(p.check_host("claude.ai", 8443), Err(NotAllowed));
+        assert_eq!(p.check_host("app.example.com", 8443), Err(NotAllowed));
+
+        // Explicit host:443 matches 443 only; host:8443 matches 8443 only.
+        let p = policy(&["a.example:443", "b.example:8443"], &[]);
+        assert_eq!(p.check_host("a.example", 443), Ok(()));
+        assert_eq!(p.check_host("a.example", 8443), Err(NotAllowed));
+        assert_eq!(p.check_host("b.example", 8443), Ok(()));
+        assert_eq!(p.check_host("b.example", 443), Err(NotAllowed));
+        let p = policy(&[], &["b.example:8443"]);
+        assert_eq!(p.check_host("b.example", 8443), Err(Blocked));
+        assert_eq!(p.check_host("b.example", 443), Ok(()));
+
+        // Patterns are normalised to lowercase at load; callers pass the
+        // lowercase URL host.
+        let p = policy(&["Claude.AI"], &["*.EVIL.example"]);
+        assert_eq!(p.check_host("claude.ai", 443), Ok(()));
+        assert_eq!(p.check_host("x.evil.example", 443), Err(Blocked));
     }
 }

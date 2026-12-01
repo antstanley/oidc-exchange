@@ -445,16 +445,7 @@ pub async fn build_service(config: &AppConfig) -> Result<AppService, Box<dyn std
         verify_oauth21_startup(config, &providers)?;
     }
 
-    // Static `[oauth21.clients.*]` on exchange-serving roles with OAuth 2.1
-    // enabled; a resolver that knows no clients wherever `GET /authorize` is
-    // not served (split-role admin, or the feature disabled).
-    let client_resolver: Box<dyn oidc_exchange_core::ports::ClientResolver> = if role != "admin"
-        && config.oauth21.enabled
-    {
-        Box::new(oidc_exchange_adapters::static_clients::StaticClientResolver::new(&config.oauth21))
-    } else {
-        Box::new(oidc_exchange_adapters::noop::NoopClientResolver::new())
-    };
+    let client_resolver = build_client_resolver(config)?;
 
     Ok(AppService::new(
         user_repo,
@@ -469,12 +460,41 @@ pub async fn build_service(config: &AppConfig) -> Result<AppService, Box<dyn std
     ))
 }
 
+/// The `ClientResolver` behind `GET /authorize`. On exchange-serving roles
+/// with OAuth 2.1 enabled: static `[oauth21.clients.*]`, composed ahead of
+/// the SSRF-hardened `CimdClientResolver` when `oauth21.cimd.enabled`.
+/// Wherever `GET /authorize` is not served (split-role admin, or the feature
+/// disabled) a resolver that knows no clients, so no CIMD HTTP client or
+/// cache is ever constructed there.
+fn build_client_resolver(
+    config: &AppConfig,
+) -> Result<Box<dyn oidc_exchange_core::ports::ClientResolver>, Box<dyn std::error::Error>> {
+    use oidc_exchange_adapters::cimd::{CimdClientResolver, CompositeClientResolver};
+    use oidc_exchange_adapters::static_clients::StaticClientResolver;
+
+    let oauth21 = &config.oauth21;
+    if config.server.role.as_str() == "admin" || !oauth21.enabled {
+        return Ok(Box::new(
+            oidc_exchange_adapters::noop::NoopClientResolver::new(),
+        ));
+    }
+    let static_clients = StaticClientResolver::new(oauth21);
+    if !oauth21.cimd.enabled {
+        return Ok(Box::new(static_clients));
+    }
+    let cimd = CimdClientResolver::new(&oauth21.cimd)?;
+    Ok(Box::new(CompositeClientResolver::new(
+        static_clients,
+        std::sync::Arc::new(cimd),
+    )))
+}
+
 /// Startup checks for an enabled OAuth 2.1 Authorization Server
 /// (`06-configuration.md` → OAuth 2.1 server completeness): on
 /// exchange-serving roles the upstream provider must be built and able to
 /// produce a browser authorization redirect (its `authorization_endpoint`
 /// configured or discovered); structured warnings flag a deployment with no
-/// static clients and one whose admin plane leaves the consent seam
+/// static clients and CIMD disabled, and one whose admin plane leaves the consent seam
 /// unmounted.
 fn verify_oauth21_startup(
     config: &AppConfig,
@@ -510,7 +530,9 @@ fn verify_oauth21_startup(
                      redirects (no authorization_endpoint configured or discovered): {error}"
                 ),
             })?;
-        if oauth21.clients.is_empty() {
+        // With CIMD enabled, URL-shaped `client_id`s resolve dynamically, so
+        // an empty static table is a valid deployment.
+        if oauth21.clients.is_empty() && !oauth21.cimd.enabled {
             tracing::warn!(
                 oauth21_clients = 0,
                 "oauth21 is enabled with no [oauth21.clients.*] and no dynamic client resolver; \
@@ -4241,5 +4263,91 @@ mod postgres_bootstrap_tests {
             fetched_session.refresh_token_hash == Secret::new(refresh_token_hash),
             "round-tripped session refresh_token_hash must match"
         );
+    }
+}
+
+#[cfg(test)]
+mod client_resolver_tests {
+    use super::*;
+    use oidc_exchange_core::domain::CimdRejectionReason;
+
+    const STATIC_URL_ID: &str = "https://static.example.com/client.json";
+    /// Refused by CIMD's pre-network URL rules (query string), so the
+    /// composite resolver answers without any I/O.
+    const CIMD_QUERY_ID: &str = "https://app.example.com/client.json?v=1";
+
+    fn oauth21_config(role: &str, oauth21_enabled: bool, cimd_enabled: bool) -> AppConfig {
+        resolve_config_toml(&format!(
+            r#"[server]
+issuer = "https://auth.example.com"
+role = {role:?}
+[audit]
+adapter = "noop"
+[telemetry]
+enabled = false
+exporter = "none"
+[providers.corp]
+adapter = "oidc"
+issuer = "https://login.corp.example.com"
+client_id = "upstream-client"
+[oauth21]
+enabled = {oauth21_enabled}
+upstream_provider = "corp"
+upstream_redirect_uri = "https://auth.example.com/callback"
+consent_url = "https://auth.example.com/oauth/consent"
+[oauth21.cimd]
+enabled = {cimd_enabled}
+[oauth21.resources.mcp]
+uri = "https://mcp.example.com"
+scopes = ["mcp:read"]
+[oauth21.clients.pinned]
+client_id = {STATIC_URL_ID:?}
+client_name = "Pinned"
+redirect_uris = ["https://static.example.com/cb"]
+"#
+        ))
+        .expect("oauth21 test config resolves")
+    }
+
+    #[tokio::test]
+    async fn cimd_enabled_composes_static_ahead_of_cimd() {
+        let resolver = build_client_resolver(&oauth21_config("all", true, true)).expect("builds");
+        let pinned = resolver.resolve(STATIC_URL_ID).await.expect("static");
+        assert_eq!(pinned.map(|c| c.client_id).as_deref(), Some(STATIC_URL_ID));
+        assert!(matches!(
+            resolver.resolve(CIMD_QUERY_ID).await,
+            Err(Error::CimdRejected {
+                reason: CimdRejectionReason::InvalidUrl,
+                ..
+            })
+        ));
+        assert_eq!(resolver.resolve("claude-desktop").await.expect("ok"), None);
+    }
+
+    #[tokio::test]
+    async fn cimd_disabled_is_static_only() {
+        let resolver =
+            build_client_resolver(&oauth21_config("exchange", true, false)).expect("builds");
+        assert!(resolver
+            .resolve(STATIC_URL_ID)
+            .await
+            .expect("static")
+            .is_some());
+        assert_eq!(
+            resolver.resolve(CIMD_QUERY_ID).await.expect("no CIMD"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_role_or_disabled_oauth21_knows_no_clients() {
+        for config in [
+            oauth21_config("admin", true, true),
+            oauth21_config("all", false, false),
+        ] {
+            let resolver = build_client_resolver(&config).expect("builds");
+            assert_eq!(resolver.resolve(STATIC_URL_ID).await.expect("noop"), None);
+            assert_eq!(resolver.resolve(CIMD_QUERY_ID).await.expect("noop"), None);
+        }
     }
 }

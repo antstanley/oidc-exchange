@@ -281,8 +281,9 @@ struct AuditEvent {
 `InvalidCredential`, `NotConfigured`, `StoreError`, `OauthAuthorizeStarted`
 (`oauth_authorize_started`), `OauthConsentApproved` (`oauth_consent_approved`),
 `OauthConsentDenied` (`oauth_consent_denied`), `OauthCodeExchanged` (`oauth_code_exchanged`),
-and `OauthCodeReplayDetected` (`oauth_code_replay_detected`). `AuditFailure` includes
-`OauthCodeReplayDetected` (`oauth_code_replay_detected`). `ip_address_source` records whether the optional address was server-observed
+`OauthCodeReplayDetected` (`oauth_code_replay_detected`), and `CimdFetchRejected`
+(`cimd_fetch_rejected`). `AuditFailure` includes `OauthCodeReplayDetected`
+(`oauth_code_replay_detected`) and `CimdFetchRejected` (`cimd_fetch_rejected`). `ip_address_source` records whether the optional address was server-observed
 (`peer`), established by a trusted proxy (`forwarded`), read from a configured header behind a trusted proxy (`reported`), client-asserted (`asserted`), or unavailable
 (`unknown`). `AuditOutcome` serializes to `{ "status": "success" }` or
 `{ "status": "failure", "reason": … }`.
@@ -325,6 +326,14 @@ operator-attributed channel.
 as `AuditEventType::OauthConsentDenied`, `AuditSeverity::Notice`). Both carry the authenticated
 `OperatorPrincipal` on `/internal/oauth/transactions/{txId}/{approve,deny}` and the subject
 `user_id` as `actor`.
+
+`SecurityEvent` gains `CimdFetchRejected { reason: CimdRejectionReason }`. It renders as
+`AuditEventType::CimdFetchRejected` at `AuditSeverity::Warning` with
+`AuditOutcome::Failure(AuditFailure::CimdFetchRejected)`. The emitted event carries
+`detail.reason` set to the `CimdRejectionReason` snake_case string and `detail.client_id` set to
+the requested `client_id` (control characters stripped and truncated to 256 characters). It never
+carries upstream response bodies or resolved internal IP addresses. See *CIMD client resolution* in
+[03-service-flows.md](03-service-flows.md#cimd-client-resolution-serviceoauth21rs--adapterscimd).
 
 ### OidcProviderConfig (`domain/provider.rs`)
 
@@ -400,7 +409,7 @@ struct AuthorizationCode {
 }
 ```
 
-`ResolvedClient` is the normalized client record returned by `ClientResolver`. Static `[oauth21.clients.*]` entries produce it directly; external resolvers implement the same port without altering the authorization flow.
+`ResolvedClient` is the normalized client record returned by `ClientResolver`. Static `[oauth21.clients.*]` entries produce it directly; external resolvers implement the same port without altering the authorization flow — `CimdClientResolver` builds it from a validated `ClientMetadataDocument` (below).
 
 `AuthTransaction` tracks one in-flight browser authorization from `GET /authorize` through `GET /callback` to the host application's consent decision. It snapshots client display metadata (`client_name`, `client_uri`, `logo_uri`) and the verified `redirect_uri` at `/authorize` so the admin plane serving `/internal/oauth/transactions/*` needs no `ClientResolver` or outbound network access. All digest-bearing fields (`upstream_state_hash`, `upstream_nonce_hash`, `nonce_hash`) are `Secret<String>`; `AuthTransaction` hand-implements `Debug` to redact them.
 
@@ -408,6 +417,37 @@ Every OAuth 2.1 digest (`upstream_state_hash`, `upstream_nonce_hash`, `nonce_has
 
 `AuthorizationCode` represents one single-use OAuth 2.1 authorization code. The raw 256-bit code exists only in memory when `/approve` builds `redirect_to`; storage holds only `code_hash` as `Secret<String>`. `family_id` (`fam_` + lowercase ULID) is pre-allocated at `/approve`, so `session_id_for_family(&family_id)` yields the exact opaque `ses_…` identifier returned by `/approve`, stamped as `sid` on `oauth_client` access JWTs, listed by `GET /internal/users/{id}/sessions`, and accepted by `DELETE /internal/users/{id}/sessions/{sessionId}`. After first redemption, the record is retained with `consumed_at = Some(now)` until `retain_until` so a replay can be detected and the session family named by `family_id` revoked.
 
+### ClientMetadataDocument and CimdRejectionReason (`domain/cimd.rs`)
+
+```rust
+struct ClientMetadataDocument {
+    client_id: String,                                  // validated canonical https:// URL; exact match to fetch URL
+    redirect_uris: Vec<String>,                         // non-empty, validated URIs (at most 32 entries)
+    token_endpoint_auth_method: TokenEndpointAuthMethod, // always TokenEndpointAuthMethod::None ("none")
+    client_name: Option<String>,                        // sanitised: control chars stripped, trimmed, <= 120 chars
+    client_uri: Option<HttpsUrl>,                       // sanitised: valid https:// URL, <= 2048 bytes, no userinfo
+    logo_uri: Option<HttpsUrl>,                         // sanitised: valid https:// URL, <= 2048 bytes, no userinfo
+}
+
+enum CimdRejectionReason {
+    SsrfBlocked,
+    InvalidUrl,
+    Timeout,
+    Oversized,
+    FetchFailed,
+    InvalidContentType,
+    InvalidJson,
+    ClientIdMismatch,
+    RedirectUriMismatch,
+    UnsupportedAuthMethod,
+}
+```
+
+`ClientMetadataDocument` is the validated, sanitised representation of a fetched OAuth 2.1 Client ID Metadata Document. Validation is pure and lives in `crates/core`: only documents whose `client_id` matches the requested URL verbatim, whose `redirect_uris` array is non-empty and contains only valid redirect URIs, whose `token_endpoint_auth_method` is `"none"` or omitted, and which carry neither a `client_secret` nor a `client_secret_expires_at` member can construct one. Optional display fields (`client_name`, `client_uri`, `logo_uri`) are sanitised during construction so control characters, over-length text, and non-`https://` URIs are unrepresentable in the validated entity.
+
+Converting a `ClientMetadataDocument` into `ResolvedClient` copies `client_id`, `redirect_uris`, and `token_endpoint_auth_method` (`TokenEndpointAuthMethod::None`), converts `client_uri` and `logo_uri` to `Option<String>`, and populates the required non-empty `ResolvedClient.client_name` from `doc.client_name` when present or falls back to the `client_id` URL's ASCII-lowercase host (truncated to 120 characters) when absent. Those display fields feed the consent transaction (`AuthTransaction`), and `client_name` additionally populates the `oauth_client` session record and session list.
+
+`CimdRejectionReason` (`Copy`) is the closed classification enum for every CIMD fetch or validation refusal. It serialises as lowercase `snake_case` (`ssrf_blocked`, `invalid_url`, `timeout`, `oversized`, `fetch_failed`, `invalid_content_type`, `invalid_json`, `client_id_mismatch`, `redirect_uri_mismatch`, `unsupported_auth_method`) and populates `AuditEvent.detail.reason` on mandatory audit events.
 
 ### AdminStats (`service/user_admin.rs`)
 
