@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use crate::domain::CimdRejectionReason;
+
 #[derive(Debug, Error)]
 pub enum Error {
     // Auth flow errors (4xx)
@@ -27,6 +29,20 @@ pub enum Error {
     /// client is public, so there is no authentication scheme to challenge.
     #[error("invalid client: {reason}")]
     InvalidClient { reason: String },
+
+    /// A Client ID Metadata Document (CIMD) `client_id` was refused by
+    /// `CimdClientResolver`: URL validation, SSRF guard, fetch, or document
+    /// validation, classified by the closed [`CimdRejectionReason`].
+    /// `detail` is operator-facing (tracing only) and never carries response
+    /// body bytes or resolved IP addresses. `oauth_authorize` intercepts it
+    /// to emit the mandatory `CimdFetchRejected` audit event and answers
+    /// `InvalidClient`; it shares `InvalidClient`'s fixed client description
+    /// and maps to `400 invalid_client` directly as defense in depth.
+    #[error("cimd client rejected ({reason}): {detail}")]
+    CimdRejected {
+        reason: CimdRejectionReason,
+        detail: String,
+    },
 
     #[error("unknown provider: {provider}")]
     UnknownProvider { provider: String },
@@ -106,7 +122,9 @@ impl Error {
             Error::InvalidScope { .. } => {
                 "the requested scope is invalid, unknown, or exceeds the granted scopes"
             }
-            Error::InvalidClient { .. } => "client authentication or identification failed",
+            Error::InvalidClient { .. } | Error::CimdRejected { .. } => {
+                "client authentication or identification failed"
+            }
             Error::UnknownProvider { .. } => "no identity provider matched the requested name",
             Error::AccessDenied { .. } => "access was denied for this account or request",
             Error::UserSuspended { .. } => "user account is suspended",
@@ -154,6 +172,10 @@ mod tests {
             },
             Error::InvalidClient {
                 reason: "unknown client_id SENTINEL-CLIENT".into(),
+            },
+            Error::CimdRejected {
+                reason: CimdRejectionReason::FetchFailed,
+                detail: "GET SENTINEL-HOST returned HTTP 503".into(),
             },
             Error::UnknownProvider {
                 provider: "SENTINEL-PROVIDER".into(),
@@ -225,12 +247,31 @@ mod tests {
             "usr_SENTINEL",
             "SENTINEL-SUB",
             "SENTINEL-CLIENT",
+            "SENTINEL-HOST",
             "code",
         ] {
             assert!(
                 !all.contains(sentinel),
                 "no client description may embed internal material like {sentinel:?}: {all}"
             );
+        }
+    }
+
+    /// Every CIMD refusal shares `InvalidClient`'s one fixed description, so
+    /// `/authorize` cannot act as an SSRF or metadata oracle.
+    #[test]
+    fn cimd_rejections_share_the_invalid_client_description() {
+        let invalid_client = Error::InvalidClient {
+            reason: String::new(),
+        }
+        .client_description();
+        for reason in CimdRejectionReason::ALL {
+            let err = Error::CimdRejected {
+                reason,
+                detail: "10.0.0.1 body SENTINEL".into(),
+            };
+            assert_eq!(err.client_description(), invalid_client);
+            assert!(err.to_string().contains(reason.as_str()));
         }
     }
 

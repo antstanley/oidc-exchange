@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod cimd;
 pub mod oauth21;
 pub mod operator;
 pub mod provider;
@@ -12,6 +13,13 @@ pub use audit::{
     AuditOutcome, AuditSeverity, AuthenticationKind, ClientAddr, ClientAddrSource,
     RateLimitDecision, RateLimitKey, SecurityEvent, MAX_ASSERTED_CLIENT_ADDR_LEN,
     MAX_RATE_LIMIT_PROVIDER_LEN, SUBJECT_HASH_HEX_LEN,
+};
+pub use cimd::{
+    cimd_audit_detail, match_cimd_redirect_uri, sanitize_cimd_audit_client_id,
+    sanitize_cimd_client_name, sanitize_cimd_display_uri, validate_cimd_client_id_url,
+    validate_cimd_document, CimdClientIdUrl, CimdRejection, CimdRejectionReason,
+    ClientMetadataDocument, MAX_CIMD_AUDIT_CLIENT_ID_CHARS, MAX_CIMD_CLIENT_NAME_CHARS,
+    MAX_CIMD_REDIRECT_URIS, MAX_CIMD_URL_LEN,
 };
 pub use oauth21::{
     is_valid_s256_code_challenge, is_valid_tx_id, new_tx_id, oauth21_digest, AuthCodeConsumeResult,

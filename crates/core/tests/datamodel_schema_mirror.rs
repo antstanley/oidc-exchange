@@ -51,6 +51,7 @@ fn all_event_types() -> Vec<AuditEventType> {
         OauthConsentDenied,
         OauthCodeExchanged,
         OauthCodeReplayDetected,
+        CimdFetchRejected,
     ];
     for variant in &all {
         match variant {
@@ -78,7 +79,8 @@ fn all_event_types() -> Vec<AuditEventType> {
             | OauthConsentApproved
             | OauthConsentDenied
             | OauthCodeExchanged
-            | OauthCodeReplayDetected => {}
+            | OauthCodeReplayDetected
+            | CimdFetchRejected => {}
         }
     }
     all
@@ -99,6 +101,7 @@ fn all_failures() -> Vec<AuditFailure> {
         NotConfigured,
         StoreError,
         OauthCodeReplayDetected,
+        CimdFetchRejected,
     ];
     for variant in &all {
         match variant {
@@ -112,7 +115,8 @@ fn all_failures() -> Vec<AuditFailure> {
             | InvalidCredential
             | NotConfigured
             | StoreError
-            | OauthCodeReplayDetected => {}
+            | OauthCodeReplayDetected
+            | CimdFetchRejected => {}
         }
     }
     all

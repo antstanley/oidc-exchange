@@ -1,3 +1,4 @@
+pub mod cimd;
 pub mod dynamo;
 pub mod kms;
 pub mod lmdb;

@@ -157,7 +157,11 @@ fn map_domain_error_inner(err: &Error) -> (StatusCode, String, String) {
         // OAuth 2.1 client is public, so there is no authentication scheme to
         // name in a `WWW-Authenticate` challenge. The fixed description never
         // echoes the presented `client_id`.
-        Error::InvalidClient { .. } => (
+        // `CimdRejected` is intercepted by `oauth_authorize` (audited, then
+        // answered as `InvalidClient`); mapping it here too guarantees an
+        // unintercepted CIMD refusal still renders the same fixed
+        // `400 invalid_client`, never a 500 or internal detail.
+        Error::InvalidClient { .. } | Error::CimdRejected { .. } => (
             StatusCode::BAD_REQUEST,
             "invalid_client".to_string(),
             description_for(err),
