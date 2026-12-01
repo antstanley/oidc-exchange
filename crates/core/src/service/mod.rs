@@ -2,6 +2,7 @@ pub mod assertion;
 pub mod claims;
 pub mod exchange;
 pub mod maintenance;
+pub mod oauth21;
 pub mod refresh;
 pub mod revoke;
 pub mod user_admin;
@@ -78,6 +79,7 @@ pub struct AppService {
 /// What [`AppService::build_access_token`] stamps for one session: chosen
 /// once from the session's kind so mint-time policy lives in one place.
 struct TokenBinding {
+    issuer: String,
     audience: String,
     ttl: std::time::Duration,
     sid: String,
@@ -167,7 +169,7 @@ impl AppService {
 
         let access_claims = AccessTokenClaims {
             sub: user.id.clone(),
-            iss: self.config.server.issuer.as_ref().to_string(),
+            iss: selection.issuer,
             aud: selection.audience,
             sid: selection.sid,
             iat: now.timestamp() as u64,
@@ -229,6 +231,7 @@ impl AppService {
                     return Err(refuse("first-party tokens carry no scopes"));
                 }
                 Ok(TokenBinding {
+                    issuer: self.config.server.issuer.as_ref().to_string(),
                     audience: self.config.token.audience.as_ref().to_string(),
                     ttl: self.config.token.access_token_ttl,
                     sid: session.family_id.clone(),
@@ -256,7 +259,10 @@ impl AppService {
                 if !mintable {
                     return Err(refuse("requested scopes exceed the mintable scopes"));
                 }
+                // `oauth21.effective_issuer`: byte-identical to the RFC 8414
+                // metadata `issuer` and the RFC 9207 `iss` redirect parameter.
                 Ok(TokenBinding {
+                    issuer: self.config.oauth21.effective_issuer.clone(),
                     audience: resource.uri.as_str().to_string(),
                     ttl: resource.effective_access_token_ttl(&self.config.token),
                     sid: session_id_for_family(&session.family_id),
@@ -567,17 +573,25 @@ fn check_claims(
         "server.issuer must be configured before tokens can be validated"
     );
     let skew = CLOCK_SKEW_SECS as u64;
-    // `token.audience` and every configured resource `uri` are exactly the
-    // audiences `build_access_token` stamps, so mint and validate agree by
-    // construction.
-    let audience_known = claims.aud == config.token.audience.as_str()
-        || config.oauth21.find_resource_by_uri(&claims.aud).is_some();
+    // Exactly the two `(iss, aud)` pairs `build_access_token` stamps, so mint
+    // and validate agree by construction: a first-party token
+    // (`server.issuer`, `token.audience`), or — only while the OAuth 2.1
+    // server is enabled — an `oauth_client` token
+    // (`oauth21.effective_issuer`, a configured resource `uri`). A mixed
+    // pair matches neither.
+    let first_party = claims.iss == expected_issuer && claims.aud == config.token.audience.as_str();
+    let oauth_client = config.oauth21.enabled
+        && claims.iss == config.oauth21.effective_issuer
+        && config.oauth21.find_resource_by_uri(&claims.aud).is_some();
 
-    if claims.iss != expected_issuer {
-        return Err(REASON_WRONG_ISSUER);
-    }
-    if !audience_known {
-        return Err(REASON_WRONG_AUDIENCE);
+    if !first_party && !oauth_client {
+        let issuer_known = claims.iss == expected_issuer
+            || (config.oauth21.enabled && claims.iss == config.oauth21.effective_issuer);
+        return Err(if issuer_known {
+            REASON_WRONG_AUDIENCE
+        } else {
+            REASON_WRONG_ISSUER
+        });
     }
 
     // `nbf` is optional and parsed only after the typed required claims

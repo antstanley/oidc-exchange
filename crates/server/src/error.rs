@@ -739,7 +739,7 @@ mod tests {
 
         // RFC 8707 / RFC 6749 §5.2 codes the multi-audience refresh binding
         // renders.
-        for code in ["invalid_target", "invalid_scope"] {
+        for code in ["invalid_target", "invalid_scope", "invalid_client"] {
             assert!(
                 enum_values.iter().any(|v| v == code),
                 "expected {code:?} in the OAuthErrorEnvelope error enum, got {enum_values:?}"
@@ -747,7 +747,7 @@ mod tests {
         }
 
         // Negative-space: the enum is closed — an arbitrary code outside the
-        // ten known members is not a valid enum member.
+        // eleven known members is not a valid enum member.
         let bogus = "not_a_real_error_code";
         assert!(
             !enum_values.iter().any(|v| v == bogus),
@@ -755,8 +755,8 @@ mod tests {
         );
         assert_eq!(
             enum_values.len(),
-            10,
-            "expected exactly ten OAuthErrorEnvelope error codes, got {enum_values:?}"
+            11,
+            "expected exactly eleven OAuthErrorEnvelope error codes, got {enum_values:?}"
         );
     }
 }

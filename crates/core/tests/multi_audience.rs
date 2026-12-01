@@ -13,7 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use oidc_exchange_core::config::{
-    Config, RawAuditConfig, RawConfig, RawOAuth21Config, RawRegistrationConfig,
+    Config, RawAuditConfig, RawConfig, RawOAuth21Config, RawProviderConfig, RawRegistrationConfig,
     RawResourceProfileConfig, RawServerConfig, RawTelemetryConfig, RawTokenConfig,
 };
 use oidc_exchange_core::domain::{
@@ -40,6 +40,18 @@ const CLIENT_ID: &str = "https://client.test.com/metadata.json";
 
 fn raw_config(resource_scopes: Option<&[&str]>, rotation: bool) -> RawConfig {
     let mut resources = HashMap::new();
+    // `oauth_client` families refresh, and their access tokens validate,
+    // only while the OAuth 2.1 server is enabled, which needs at least one
+    // profile: a "removed" MCP profile leaves an unrelated one behind.
+    resources.insert(
+        "other".to_string(),
+        RawResourceProfileConfig {
+            uri: "https://other.test.com".to_string(),
+            access_token_ttl: None,
+            refresh_token_ttl: None,
+            scopes: Vec::new(),
+        },
+    );
     if let Some(scopes) = resource_scopes {
         resources.insert(
             "mcp".to_string(),
@@ -87,9 +99,29 @@ fn raw_config(resource_scopes: Option<&[&str]>, rotation: bool) -> RawConfig {
             protocol: None,
         },
         oauth21: RawOAuth21Config {
+            enabled: true,
+            upstream_provider: Some("mock".to_string()),
+            upstream_redirect_uri: Some("https://auth.test.com/callback".to_string()),
+            consent_url: Some("https://auth.test.com/oauth/consent".to_string()),
             resources,
             ..Default::default()
         },
+        providers: HashMap::from([(
+            "mock".to_string(),
+            RawProviderConfig {
+                adapter: "oidc".to_string(),
+                extra: HashMap::from([
+                    (
+                        "issuer".to_string(),
+                        toml::Value::String("https://upstream.test.com".to_string()),
+                    ),
+                    (
+                        "client_id".to_string(),
+                        toml::Value::String("upstream-client".to_string()),
+                    ),
+                ]),
+            },
+        )]),
         ..RawConfig::default()
     }
 }

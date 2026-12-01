@@ -9,10 +9,12 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::ApiError;
+use crate::middleware::cache_control::no_store_layer;
 use crate::middleware::internal_auth::internal_auth_layer;
 use crate::state::AppState;
 use oidc_exchange_core::domain::{
-    NarrowSessionScopesRequest, NewUser, OperatorPrincipal, SessionKind, UserPatch,
+    NarrowSessionScopesRequest, NewUser, OAuthApproveRequest, OAuthDenyRequest, OperatorPrincipal,
+    SessionKind, UserPatch,
 };
 use oidc_exchange_core::error::Error;
 
@@ -33,7 +35,7 @@ use oidc_exchange_core::error::Error;
 /// extension is a wiring bug; extraction fails with 500 rather than mutating
 /// data unattributed.
 pub fn router(state: AppState) -> Router<AppState> {
-    Router::new()
+    let mut router = Router::new()
         .route("/stats", get(stats))
         .route("/users", get(list_users).post(create_user))
         .route("/sessions/cleanup", post(cleanup_sessions))
@@ -59,8 +61,73 @@ pub fn router(state: AppState) -> Router<AppState> {
                 .put(set_claims)
                 .patch(merge_claims)
                 .delete(clear_claims),
-        )
-        .layer(middleware::from_fn_with_state(state, internal_auth_layer))
+        );
+    // The consent seam exists only while the OAuth 2.1 server is enabled
+    // (absent, so `404`, otherwise). The decision routes return the
+    // credential-bearing `redirect_to`, so they are non-storable.
+    if state.config.oauth21.enabled {
+        let decisions = Router::new()
+            .route(
+                "/oauth/transactions/{tx_id}/approve",
+                post(approve_oauth_transaction),
+            )
+            .route(
+                "/oauth/transactions/{tx_id}/deny",
+                post(deny_oauth_transaction),
+            )
+            .layer(middleware::from_fn(no_store_layer));
+        router = router
+            .route("/oauth/transactions/{tx_id}", get(get_oauth_transaction))
+            .merge(decisions);
+    }
+    router.layer(middleware::from_fn_with_state(state, internal_auth_layer))
+}
+
+// ---------------------------------------------------------------------------
+// OAuth 2.1 consent seam
+// ---------------------------------------------------------------------------
+
+/// `GET /internal/oauth/transactions/{txId}`: the `AwaitingConsent`
+/// transaction for the host application's consent UI; `404` when unknown,
+/// expired, or in any other state.
+pub async fn get_oauth_transaction(
+    State(state): State<AppState>,
+    Path(tx_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let details = state.service.oauth_get_transaction(&tx_id).await?;
+    Ok(Json(details))
+}
+
+/// `POST /internal/oauth/transactions/{txId}/approve`: `200`
+/// `OAuthApproveResponse`; `403` on a consent-nonce mismatch (transaction
+/// preserved); `404` when unknown, expired, or in any other state.
+pub async fn approve_oauth_transaction(
+    State(state): State<AppState>,
+    Extension(operator): Extension<OperatorPrincipal>,
+    Path(tx_id): Path<String>,
+    Json(request): Json<OAuthApproveRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let response = state
+        .service
+        .oauth_approve_transaction(&operator, &tx_id, &request)
+        .await?;
+    Ok(Json(response))
+}
+
+/// `POST /internal/oauth/transactions/{txId}/deny`: `200`
+/// `OAuthDenyResponse`; `403` on a consent-nonce mismatch (transaction
+/// preserved); `404` when unknown, expired, or in any other state.
+pub async fn deny_oauth_transaction(
+    State(state): State<AppState>,
+    Extension(operator): Extension<OperatorPrincipal>,
+    Path(tx_id): Path<String>,
+    Json(request): Json<OAuthDenyRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let response = state
+        .service
+        .oauth_deny_transaction(&operator, &tx_id, &request)
+        .await?;
+    Ok(Json(response))
 }
 
 // ---------------------------------------------------------------------------

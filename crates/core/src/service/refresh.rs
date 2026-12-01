@@ -71,6 +71,7 @@ const CLIENT_ID_FORBIDDEN_REASON: &str = "client_id is not accepted for a first-
 const CLIENT_ID_MISMATCH_REASON: &str = "client_id does not match the session client";
 const SCOPE_MALFORMED_REASON: &str = "malformed scope parameter";
 const SCOPE_EXCEEDS_REASON: &str = "requested scope exceeds the grantable scopes";
+const OAUTH21_DISABLED_REASON: &str = "the OAuth 2.1 authorization server is disabled";
 
 impl AppService {
     /// Redeem a refresh token.
@@ -293,6 +294,14 @@ impl AppService {
         session: &Session,
         request: &RefreshRequest,
     ) -> Result<Vec<String>> {
+        // Disabling the authorization server stops `oauth_client` families
+        // from refreshing without rotating or revoking them, so a later
+        // re-enable resumes them.
+        if session.session_kind == SessionKind::OauthClient && !self.config.oauth21.enabled {
+            return Err(Error::InvalidToken {
+                reason: OAUTH21_DISABLED_REASON.to_string(),
+            });
+        }
         let family_audience = session.effective_audience(self.config.token.audience.as_str());
         if request
             .resource

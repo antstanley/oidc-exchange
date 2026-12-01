@@ -46,7 +46,7 @@ const CLAIMS_OPERATION_DETAIL_KEY: &str = "operation";
 /// boundary (write-time validation of what the audit stream will record) —
 /// in particular a shared-secret principal must be the reserved
 /// `unattributed` shape, never a name.
-fn attributed(mut event: AuditEvent, operator: &OperatorPrincipal) -> AuditEvent {
+pub(crate) fn attributed(mut event: AuditEvent, operator: &OperatorPrincipal) -> AuditEvent {
     operator.assert_invariants();
     assert!(
         event.operator.is_none(),

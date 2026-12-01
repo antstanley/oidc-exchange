@@ -97,7 +97,7 @@ fn matches_domain_allowlist(email: &str, allowlist: &[AsciiDomainPattern]) -> bo
 /// Applies the verified-email and optional domain-allowlist policy to the
 /// current identity assertion. This predicate is shared by new and existing
 /// user paths so a tightened allowlist cannot be bypassed by a prior login.
-fn registration_policy_reason(
+pub(crate) fn registration_policy_reason(
     email: Option<&str>,
     email_verified: Option<bool>,
     allowlist: Option<&[AsciiDomainPattern]>,
@@ -343,147 +343,14 @@ impl AppService {
         .await?;
 
         // 4. Look up user by external ID, applying registration policy for new users
-        let user = match self
-            .user_repo
-            .get_user_by_external_id(&claims.subject, &request.provider)
-            .await?
-        {
-            Some(user) => {
-                // Denials return typed errors; the exchange wrapper emits the
-                // single terminal security event for them, naming the known
-                // principal as `actor`.
-                if user.status != UserStatus::Active {
-                    return Err(ExchangeFlowError::from(Error::UserSuspended {
-                        user_id: user.id,
-                    }));
-                }
-                if let Some(reason) = registration_policy_reason(
-                    claims.email.as_deref(),
-                    claims.email_verified,
-                    self.config.registration.domain_allowlist.as_deref(),
-                ) {
-                    return Err(ExchangeFlowError::Attributed {
-                        error: Error::AccessDenied {
-                            reason: reason.to_string(),
-                        },
-                        actor: user.id,
-                    });
-                }
-                user
-            }
-            None => {
-                // Apply registration policy before creating a new user. The
-                // exchange wrapper emits the terminal RegistrationDenied
-                // security event for these typed errors.
-                if let Some(reason) = registration_policy_reason(
-                    claims.email.as_deref(),
-                    claims.email_verified,
-                    self.config.registration.domain_allowlist.as_deref(),
-                ) {
-                    return Err(ExchangeFlowError::from(Error::AccessDenied {
-                        reason: reason.to_string(),
-                    }));
-                }
-
-                match self.config.registration.mode {
-                    RegistrationMode::Open => {}
-                    RegistrationMode::ExistingUsersOnly => {
-                        return Err(ExchangeFlowError::from(Error::AccessDenied {
-                            reason: "registration is restricted to existing users only".to_string(),
-                        }));
-                    }
-                }
-
-                let new_user = NewUser {
-                    external_id: claims.subject.clone(),
-                    provider: request.provider.clone(),
-                    email: claims.email.clone(),
-                    display_name: claims.name.clone(),
-                };
-                match self.user_repo.create_user(&new_user).await {
-                    Ok(created) => {
-                        // Principal creation is a state-change security event
-                        // emitted only by the successful creator, through the
-                        // mandatory (durability-governed) path.
-                        self.emit_security_event(
-                            SecurityEvent::PrincipalCreated,
-                            AuditOutcome::Success,
-                            Some(created.id.clone()),
-                            Some(request.provider.clone()),
-                            client_addr.clone(),
-                            request.user_agent.clone(),
-                        )
-                        .await?;
-
-                        // Best-effort JIT user-sync notify, mirroring
-                        // `admin_create_user`: awaited (not spawned) so a
-                        // fast follow-up `user.updated` cannot overtake this
-                        // `user.created`, its result discarded, and a
-                        // failure logged rather than failing the exchange.
-                        if let Err(e) = self.user_sync.notify_user_created(&created).await {
-                            tracing::warn!(error = %e, user_id = %created.id, "user sync notify_user_created failed");
-                        }
-
-                        created
-                    }
-                    Err(Error::Conflict { .. }) => {
-                        // A concurrent first login for the same subject won the
-                        // race and created the row first (JIT-registration
-                        // race). Re-run the lookup and continue on the
-                        // found-user branch instead of surfacing a 500; do not
-                        // emit a second create or `UserCreated` audit event.
-                        let winner = self
-                            .user_repo
-                            .get_user_by_external_id(&claims.subject, &request.provider)
-                            .await?;
-                        match winner {
-                            Some(user) => {
-                                // Postcondition: the re-lookup is keyed on
-                                // the exact identity we just tried to
-                                // create, so the row it returns must match —
-                                // an adapter that returned a different
-                                // identity's row would be a port-contract
-                                // violation.
-                                debug_assert_eq!(user.provider, request.provider);
-                                debug_assert_eq!(user.external_id, claims.subject);
-                                if user.status != UserStatus::Active {
-                                    return Err(ExchangeFlowError::from(Error::UserSuspended {
-                                        user_id: user.id,
-                                    }));
-                                }
-                                if let Some(reason) = registration_policy_reason(
-                                    claims.email.as_deref(),
-                                    claims.email_verified,
-                                    self.config.registration.domain_allowlist.as_deref(),
-                                ) {
-                                    return Err(ExchangeFlowError::Attributed {
-                                        error: Error::AccessDenied {
-                                            reason: reason.to_string(),
-                                        },
-                                        actor: user.id,
-                                    });
-                                }
-                                user
-                            }
-                            None => {
-                                // The winner's row is absent from a re-lookup
-                                // immediately after a uniqueness conflict was
-                                // reported — an adapter invariant violation.
-                                // Surface a distinct error rather than
-                                // panicking so the branch stays total.
-                                return Err(ExchangeFlowError::from(Error::StoreError {
-                                    detail: format!(
-                                        "create_user conflicted for provider={} external_id={} but re-lookup found no user",
-                                        request.provider, claims.subject
-                                    ),
-                                }));
-                            }
-                        }
-                    }
-                    Err(other) => return Err(ExchangeFlowError::from(other)),
-                }
-            }
-        };
+        let user = self
+            .resolve_user_for_claims(
+                &claims,
+                &request.provider,
+                client_addr,
+                request.user_agent.clone(),
+            )
+            .await?;
 
         // 5. Generate refresh token (256-bit random, base64url-encoded). Wrapped
         // immediately at mint so the raw token cannot be formatted anywhere downstream.
@@ -570,6 +437,164 @@ impl AppService {
         })
     }
 
+    /// Exchange step 4, shared with the OAuth 2.1 `GET /callback` flow: look
+    /// up the user by `(subject, provider)`, re-apply the verified-email and
+    /// `registration.domain_allowlist` policy, gate on `registration.mode`
+    /// and `UserStatus`, and JIT-create the user (emitting `UserCreated` and
+    /// a best-effort `notify_user_created`) with the `Conflict` race retry.
+    /// Denials come back typed — `UserSuspended`, or `AccessDenied` (plain or
+    /// `Attributed` to a known principal) — for the caller to audit.
+    pub(crate) async fn resolve_user_for_claims(
+        &self,
+        claims: &crate::domain::IdentityClaims,
+        provider_name: &str,
+        client_addr: &ClientAddr,
+        user_agent: Option<String>,
+    ) -> std::result::Result<crate::domain::User, ExchangeFlowError> {
+        let user = match self
+            .user_repo
+            .get_user_by_external_id(&claims.subject, provider_name)
+            .await?
+        {
+            Some(user) => {
+                // Denials return typed errors; the exchange wrapper emits the
+                // single terminal security event for them, naming the known
+                // principal as `actor`.
+                if user.status != UserStatus::Active {
+                    return Err(ExchangeFlowError::from(Error::UserSuspended {
+                        user_id: user.id,
+                    }));
+                }
+                if let Some(reason) = registration_policy_reason(
+                    claims.email.as_deref(),
+                    claims.email_verified,
+                    self.config.registration.domain_allowlist.as_deref(),
+                ) {
+                    return Err(ExchangeFlowError::Attributed {
+                        error: Error::AccessDenied {
+                            reason: reason.to_string(),
+                        },
+                        actor: user.id,
+                    });
+                }
+                user
+            }
+            None => {
+                // Apply registration policy before creating a new user. The
+                // exchange wrapper emits the terminal RegistrationDenied
+                // security event for these typed errors.
+                if let Some(reason) = registration_policy_reason(
+                    claims.email.as_deref(),
+                    claims.email_verified,
+                    self.config.registration.domain_allowlist.as_deref(),
+                ) {
+                    return Err(ExchangeFlowError::from(Error::AccessDenied {
+                        reason: reason.to_string(),
+                    }));
+                }
+
+                match self.config.registration.mode {
+                    RegistrationMode::Open => {}
+                    RegistrationMode::ExistingUsersOnly => {
+                        return Err(ExchangeFlowError::from(Error::AccessDenied {
+                            reason: "registration is restricted to existing users only".to_string(),
+                        }));
+                    }
+                }
+
+                let new_user = NewUser {
+                    external_id: claims.subject.clone(),
+                    provider: provider_name.to_string(),
+                    email: claims.email.clone(),
+                    display_name: claims.name.clone(),
+                };
+                match self.user_repo.create_user(&new_user).await {
+                    Ok(created) => {
+                        // Principal creation is a state-change security event
+                        // emitted only by the successful creator, through the
+                        // mandatory (durability-governed) path.
+                        self.emit_security_event(
+                            SecurityEvent::PrincipalCreated,
+                            AuditOutcome::Success,
+                            Some(created.id.clone()),
+                            Some(provider_name.to_string()),
+                            client_addr.clone(),
+                            user_agent.clone(),
+                        )
+                        .await?;
+
+                        // Best-effort JIT user-sync notify, mirroring
+                        // `admin_create_user`: awaited (not spawned) so a
+                        // fast follow-up `user.updated` cannot overtake this
+                        // `user.created`, its result discarded, and a
+                        // failure logged rather than failing the exchange.
+                        if let Err(e) = self.user_sync.notify_user_created(&created).await {
+                            tracing::warn!(error = %e, user_id = %created.id, "user sync notify_user_created failed");
+                        }
+
+                        created
+                    }
+                    Err(Error::Conflict { .. }) => {
+                        // A concurrent first login for the same subject won the
+                        // race and created the row first (JIT-registration
+                        // race). Re-run the lookup and continue on the
+                        // found-user branch instead of surfacing a 500; do not
+                        // emit a second create or `UserCreated` audit event.
+                        let winner = self
+                            .user_repo
+                            .get_user_by_external_id(&claims.subject, provider_name)
+                            .await?;
+                        match winner {
+                            Some(user) => {
+                                // Postcondition: the re-lookup is keyed on
+                                // the exact identity we just tried to
+                                // create, so the row it returns must match —
+                                // an adapter that returned a different
+                                // identity's row would be a port-contract
+                                // violation.
+                                debug_assert_eq!(user.provider, provider_name);
+                                debug_assert_eq!(user.external_id, claims.subject);
+                                if user.status != UserStatus::Active {
+                                    return Err(ExchangeFlowError::from(Error::UserSuspended {
+                                        user_id: user.id,
+                                    }));
+                                }
+                                if let Some(reason) = registration_policy_reason(
+                                    claims.email.as_deref(),
+                                    claims.email_verified,
+                                    self.config.registration.domain_allowlist.as_deref(),
+                                ) {
+                                    return Err(ExchangeFlowError::Attributed {
+                                        error: Error::AccessDenied {
+                                            reason: reason.to_string(),
+                                        },
+                                        actor: user.id,
+                                    });
+                                }
+                                user
+                            }
+                            None => {
+                                // The winner's row is absent from a re-lookup
+                                // immediately after a uniqueness conflict was
+                                // reported — an adapter invariant violation.
+                                // Surface a distinct error rather than
+                                // panicking so the branch stays total.
+                                return Err(ExchangeFlowError::from(Error::StoreError {
+                                        detail: format!(
+                                            "create_user conflicted for provider={} external_id={} but re-lookup found no user",
+                                            provider_name, claims.subject
+                                        ),
+                                    }));
+                            }
+                        }
+                    }
+                    Err(other) => return Err(ExchangeFlowError::from(other)),
+                }
+            }
+        };
+        Ok(user)
+    }
+
     /// Consume one budgeted unit of the given limiter scope. A limiter
     /// infrastructure failure is logged and allowed through (fail-open for
     /// availability); a `Deny` maps to `TooManyRequests`, which the wrapper
@@ -631,7 +656,7 @@ struct ExchangeSuccess {
 /// rejection carries its control name so the wrapper can emit the one
 /// detail-enriched terminal event; everything else flows to the generic
 /// terminal mapping.
-enum ExchangeFlowError {
+pub(crate) enum ExchangeFlowError {
     Binding(crate::service::assertion::AssertionRejection),
     /// A denial attributable to a known principal — the terminal event names
     /// them as `actor` (e.g. an existing user denied by registration policy).
@@ -651,7 +676,9 @@ impl From<Error> for ExchangeFlowError {
 /// Maps every exchange error to a fixed, safe terminal event classification.
 /// It intentionally never consumes `Display`, as provider errors may include
 /// upstream response bodies.
-fn exchange_terminal_event(error: &Error) -> (SecurityEvent, AuditOutcome, Option<String>) {
+pub(crate) fn exchange_terminal_event(
+    error: &Error,
+) -> (SecurityEvent, AuditOutcome, Option<String>) {
     let (event, failure) = match error {
         Error::AccessDenied { .. } => (
             SecurityEvent::RegistrationDenied,
