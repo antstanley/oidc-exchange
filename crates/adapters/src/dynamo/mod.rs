@@ -14,8 +14,10 @@ use aws_sdk_dynamodb::types::{
 };
 use chrono::{DateTime, Utc};
 use oidc_exchange_core::domain::{
-    is_valid_family_id, NewUser, RefreshResolution, RetiredRefreshToken, Session, SessionKind,
-    User, UserPage, UserPatch, UserStatus, INITIAL_USER_VERSION, MAX_ADMIN_PAGE_SIZE,
+    is_valid_family_id, AuthCodeConsumeResult, AuthTransaction, AuthTransactionState,
+    AuthTxDecisionResult, AuthorizationCode, NewUser, RefreshResolution, RetiredRefreshToken,
+    Session, SessionKind, User, UserPage, UserPatch, UserStatus, INITIAL_USER_VERSION,
+    MAX_ADMIN_PAGE_SIZE,
 };
 use tracing::instrument;
 
@@ -24,15 +26,29 @@ use oidc_exchange_core::ports::{SessionRepository, UserRepository};
 use oidc_exchange_core::secret::Secret;
 
 use schema::{
-    guard_pk, guard_to_item, item_single_use_expiry, item_to_retired, item_to_session,
-    item_to_user, retired_to_item, scopes_attribute, session_to_item, single_use_pk,
-    single_use_to_item, user_to_item, FamilyRoster, UserRoster, GUARD_SK, RETIRED_SK,
+    auth_code_pk, auth_code_to_item, auth_tx_pk, auth_tx_to_item, epoch_seconds_attribute,
+    guard_pk, guard_to_item, item_single_use_expiry, item_to_auth_code, item_to_auth_tx,
+    item_to_retired, item_to_session, item_to_user, retired_to_item, scopes_attribute,
+    session_to_item, single_use_pk, single_use_to_item, user_to_item, FamilyRoster, UserRoster,
+    AUTH_CODE_SK, AUTH_TX_SK, GUARD_SK, RETIRED_SK,
 };
 
 /// DynamoDB cancellation-reason code reported for a failed `attribute_not_exists(pk)`
 /// condition inside a `TransactWriteItems` call — the signal that a `create_user` lost a
 /// uniqueness race, mapped to `Error::Conflict` rather than `Error::StoreError`.
 const CONDITIONAL_CHECK_FAILED_CODE: &str = "ConditionalCheckFailed";
+
+/// DynamoDB cancellation-reason code for a `TransactWriteItems` statement that
+/// collided with another in-flight transaction or write on the same item —
+/// a lost race to be re-classified, not a store fault.
+const TRANSACTION_CONFLICT_CODE: &str = "TransactionConflict";
+
+/// Maximum number of read-classify-write attempts an OAuth 2.1 consent
+/// decision or code redemption makes when its conditional write loses to a
+/// concurrent writer. Each failure is followed by a strongly consistent
+/// re-read that normally settles the outcome on the next pass; the bound
+/// stops a relentlessly contested row from looping forever.
+const OAUTH21_CAS_MAX_ATTEMPTS: u32 = 5;
 
 /// Partition key of the transactionally-maintained user-status counter item
 /// (`count_by_status` reads this item instead of scanning the table).
@@ -1527,6 +1543,142 @@ impl DynamoRepository {
     }
 }
 
+// ---------------------------------------------------------------------------
+// OAuth 2.1 transaction / authorization-code helpers
+// ---------------------------------------------------------------------------
+
+/// The store-side condition every consent decision's delete carries (OA3):
+/// still `AwaitingConsent`, still bound to the presented consent-cookie
+/// digest, still before its deadline. Binds `#state`, `:awaiting`, `:nonce`,
+/// and `:now` (see [`DynamoRepository::decision_condition_values`]).
+const DECISION_CONDITION: &str = "#state = :awaiting AND nonce_hash = :nonce AND expires_at > :now";
+
+/// How a strongly consistent read classifies a consent decision before any
+/// write (`approve`/`deny` steps 1–2): either the transaction is decidable,
+/// or the read alone settles the outcome and nothing is written.
+enum DecisionRead {
+    Decidable(AuthTransaction),
+    Settled(AuthTxDecisionResult),
+}
+
+impl DynamoRepository {
+    fn auth_tx_key() -> AttributeValue {
+        AttributeValue::S(AUTH_TX_SK.to_string())
+    }
+
+    fn auth_code_key() -> AttributeValue {
+        AttributeValue::S(AUTH_CODE_SK.to_string())
+    }
+
+    /// Strongly consistent read of one transaction row (OA1). Absent reads
+    /// `None`; a present row decodes strictly.
+    async fn get_auth_tx_item(&self, tx_id: &str) -> Result<Option<AuthTransaction>> {
+        let result = self
+            .client
+            .get_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(auth_tx_pk(tx_id)))
+            .key("sk", Self::auth_tx_key())
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(Self::store_err)?;
+        result.item.as_ref().map(item_to_auth_tx).transpose()
+    }
+
+    /// Strongly consistent read of one authorization-code row (OA1).
+    async fn get_auth_code_item(&self, code_hash: &str) -> Result<Option<AuthorizationCode>> {
+        let result = self
+            .client
+            .get_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(auth_code_pk(code_hash)))
+            .key("sk", Self::auth_code_key())
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(Self::store_err)?;
+        result.item.as_ref().map(item_to_auth_code).transpose()
+    }
+
+    /// Steps 1–2 of a consent decision, evaluated against a strongly
+    /// consistent read: absent, expired, or not `AwaitingConsent` settles as
+    /// `NotFoundOrExpired`; a stored `nonce_hash` that differs (compared in
+    /// constant time through `Secret`'s `PartialEq`) settles as
+    /// `NonceMismatch`. Either way nothing is written.
+    async fn read_decision(
+        &self,
+        tx_id: &str,
+        nonce_hash: &Secret<String>,
+        now: DateTime<Utc>,
+    ) -> Result<DecisionRead> {
+        let Some(tx) = self.get_auth_tx_item(tx_id).await? else {
+            return Ok(DecisionRead::Settled(
+                AuthTxDecisionResult::NotFoundOrExpired,
+            ));
+        };
+        if tx.state != AuthTransactionState::AwaitingConsent || tx.expires_at <= now {
+            return Ok(DecisionRead::Settled(
+                AuthTxDecisionResult::NotFoundOrExpired,
+            ));
+        }
+        // The strict decoder refuses an AwaitingConsent row without a nonce
+        // digest, so the stored digest is always present here.
+        let stored = tx.nonce_hash.as_ref().ok_or_else(|| Error::StoreError {
+            detail: "AwaitingConsent transaction lacks nonce_hash".to_string(),
+        })?;
+        if stored != nonce_hash {
+            return Ok(DecisionRead::Settled(AuthTxDecisionResult::NonceMismatch));
+        }
+        Ok(DecisionRead::Decidable(tx))
+    }
+
+    /// Expression values for [`DECISION_CONDITION`]. `:now` is whole epoch
+    /// seconds: for an integer stored deadline `E`, `E > floor(now)` holds
+    /// exactly when `E > now`, so truncation never admits an expired row.
+    fn decision_condition_values(
+        nonce_hash: &Secret<String>,
+        now: DateTime<Utc>,
+    ) -> HashMap<String, AttributeValue> {
+        HashMap::from([
+            (
+                ":awaiting".to_string(),
+                AttributeValue::S(AuthTransactionState::AwaitingConsent.as_str().to_string()),
+            ),
+            (
+                ":nonce".to_string(),
+                AttributeValue::S(nonce_hash.expose().clone()),
+            ),
+            (":now".to_string(), epoch_seconds_attribute(now)),
+        ])
+    }
+
+    /// Sleep before re-attempting a contested OAuth 2.1 compare-and-swap:
+    /// attempt `n` (n >= 2) waits `BATCH_WRITE_BACKOFF_BASE_MS * (n - 1)` ms,
+    /// long enough for a conflicting in-flight transaction to commit.
+    async fn oauth21_backoff(attempt: u32) {
+        if attempt > 1 {
+            let backoff_ms = BATCH_WRITE_BACKOFF_BASE_MS * u64::from(attempt - 1);
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        }
+    }
+
+    /// The cancellation-reason code `TransactWriteItems` reported for
+    /// statement `statement_index`, if the call was cancelled.
+    fn cancellation_code(
+        err: &aws_sdk_dynamodb::error::SdkError<TransactWriteItemsError>,
+        statement_index: usize,
+    ) -> Option<&str> {
+        match err.as_service_error() {
+            Some(TransactWriteItemsError::TransactionCanceledException(tce)) => tce
+                .cancellation_reasons()
+                .get(statement_index)
+                .and_then(|reason| reason.code()),
+            _ => None,
+        }
+    }
+}
+
 #[async_trait]
 impl SessionRepository for DynamoRepository {
     /// Write one generation-0 row as a single transaction with its roster
@@ -2092,10 +2244,17 @@ impl SessionRepository for DynamoRepository {
         Ok(count)
     }
 
+    /// DynamoDB TTL reaps every item natively, but only eventually; this
+    /// manual sweep removes what TTL has not yet fired on, in one paginated
+    /// scan: sessions past `expires_at` (RFC 3339), OAuth 2.1 transactions
+    /// past `expires_at`, and authorization codes past `retain_until` (both
+    /// numeric epoch seconds). A consumed code inside `retain_until` is
+    /// replay evidence and is kept. Neither OAuth row can leave its expired
+    /// state again (every transition requires `deadline > now`), so the
+    /// unconditioned batch delete cannot remove a row that came back to
+    /// life. Single-use records rely on TTL alone.
     #[instrument(skip(self))]
     async fn cleanup_expired_sessions(&self) -> Result<u64> {
-        // DynamoDB TTL handles cleanup automatically, but this provides
-        // a manual sweep for items where TTL hasn't fired yet.
         let now = Utc::now();
         let mut deleted: u64 = 0;
         let mut exclusive_start_key: Option<HashMap<String, AttributeValue>> = None;
@@ -2105,9 +2264,16 @@ impl SessionRepository for DynamoRepository {
                 .client
                 .scan()
                 .table_name(&self.table_name)
-                .filter_expression("sk = :sk AND expires_at < :now")
-                .expression_attribute_values(":sk", AttributeValue::S("SESSION".to_string()))
+                .filter_expression(
+                    "(sk = :session AND expires_at < :now) \
+                     OR (sk = :auth_tx AND expires_at < :now_epoch) \
+                     OR (sk = :auth_code AND retain_until < :now_epoch)",
+                )
+                .expression_attribute_values(":session", AttributeValue::S("SESSION".to_string()))
+                .expression_attribute_values(":auth_tx", Self::auth_tx_key())
+                .expression_attribute_values(":auth_code", Self::auth_code_key())
                 .expression_attribute_values(":now", AttributeValue::S(now.to_rfc3339()))
+                .expression_attribute_values(":now_epoch", epoch_seconds_attribute(now))
                 .projection_expression("pk, sk");
 
             if let Some(ref start_key) = exclusive_start_key {
@@ -2594,78 +2760,471 @@ impl SessionRepository for DynamoRepository {
     // ------------------------------------------------------------------
     // OAuth 2.1 transactions and authorization codes (contract: the
     // `SessionRepository` OA1–OA6 docs; conformance:
-    // `oidc_exchange_test_utils::oauth21_contract`). Not yet implemented.
+    // `oidc_exchange_test_utils::oauth21_contract`). Every read is a strongly
+    // consistent primary-key GetItem (OA1); every transition is one
+    // conditioned write evaluated against the caller's `now` (OA2, OA3).
     // ------------------------------------------------------------------
 
-    async fn put_auth_transaction(
-        &self,
-        _tx: &oidc_exchange_core::domain::AuthTransaction,
-    ) -> oidc_exchange_core::error::Result<()> {
-        todo!("oauth21: put_auth_transaction")
+    /// Insert-only `PutItem` (OA6): `attribute_not_exists(pk)` refuses any
+    /// existing row — live or expired-but-unreaped — as a store error.
+    #[instrument(skip(self, tx), fields(tx_id = %tx.tx_id))]
+    async fn put_auth_transaction(&self, tx: &AuthTransaction) -> Result<()> {
+        assert!(!tx.tx_id.is_empty(), "put_auth_transaction: empty tx_id");
+
+        let outcome = self
+            .client
+            .put_item()
+            .table_name(&self.table_name)
+            .set_item(Some(auth_tx_to_item(tx)))
+            .condition_expression("attribute_not_exists(pk)")
+            .send()
+            .await;
+        match outcome {
+            Ok(_) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.as_service_error(),
+                    Some(aws_sdk_dynamodb::operation::put_item::PutItemError::ConditionalCheckFailedException(_))
+                ) =>
+            {
+                Err(Error::StoreError {
+                    detail: "put_auth_transaction: a transaction already exists under this tx_id"
+                        .to_string(),
+                })
+            }
+            Err(err) => Err(Self::store_err(err)),
+        }
     }
 
+    /// One conditioned `UpdateItem` (OA3) moving `PendingUpstream` →
+    /// `Exchanging` iff the stored `upstream_state_hash` matches and the row
+    /// is unexpired, returning the row as it now stands (`ALL_NEW`). Every
+    /// refusal is a failed condition and writes nothing.
+    #[instrument(skip(self, upstream_state_hash), fields(tx_id))]
     async fn claim_auth_transaction_for_callback(
         &self,
-        _tx_id: &str,
-        _upstream_state_hash: &Secret<String>,
-        _now: DateTime<Utc>,
-    ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
-    {
-        todo!("oauth21: claim_auth_transaction_for_callback")
+        tx_id: &str,
+        upstream_state_hash: &Secret<String>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AuthTransaction>> {
+        let outcome = self
+            .client
+            .update_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(auth_tx_pk(tx_id)))
+            .key("sk", Self::auth_tx_key())
+            .update_expression("SET #state = :exchanging")
+            .condition_expression(
+                "#state = :pending AND upstream_state_hash = :hash AND expires_at > :now",
+            )
+            .expression_attribute_names("#state", "state")
+            .expression_attribute_values(
+                ":pending",
+                AttributeValue::S(AuthTransactionState::PendingUpstream.as_str().to_string()),
+            )
+            .expression_attribute_values(
+                ":exchanging",
+                AttributeValue::S(AuthTransactionState::Exchanging.as_str().to_string()),
+            )
+            .expression_attribute_values(
+                ":hash",
+                AttributeValue::S(upstream_state_hash.expose().clone()),
+            )
+            .expression_attribute_values(":now", epoch_seconds_attribute(now))
+            .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew)
+            .send()
+            .await;
+        use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
+        match outcome {
+            Ok(output) => {
+                let item = output.attributes.ok_or_else(|| Error::StoreError {
+                    detail: "claim_auth_transaction_for_callback: UpdateItem returned no \
+                             attributes"
+                        .to_string(),
+                })?;
+                Ok(Some(item_to_auth_tx(&item)?))
+            }
+            // A transaction conflict means the row is inside an in-flight
+            // approval — which only ever targets an `AwaitingConsent` row, so
+            // this claim's condition could not have held either.
+            Err(err)
+                if matches!(
+                    err.as_service_error(),
+                    Some(
+                        UpdateItemError::ConditionalCheckFailedException(_)
+                            | UpdateItemError::TransactionConflictException(_)
+                    )
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(Self::store_err(err)),
+        }
     }
 
+    /// One conditioned `UpdateItem` (OA3) moving `Exchanging` →
+    /// `AwaitingConsent` with the consent-time fields and the new deadline;
+    /// native expiry (`ttl`) moves with `expires_at`. Absent optional profile
+    /// fields are removed, so the row reads back exactly as requested.
+    #[instrument(skip(self, email, display_name, nonce_hash), fields(tx_id, user_id))]
     async fn set_auth_transaction_awaiting_consent(
         &self,
-        _tx_id: &str,
-        _user_id: &str,
-        _email: Option<&str>,
-        _display_name: Option<&str>,
-        _nonce_hash: &Secret<String>,
-        _expires_at: DateTime<Utc>,
-        _now: DateTime<Utc>,
-    ) -> oidc_exchange_core::error::Result<bool> {
-        todo!("oauth21: set_auth_transaction_awaiting_consent")
+        tx_id: &str,
+        user_id: &str,
+        email: Option<&str>,
+        display_name: Option<&str>,
+        nonce_hash: &Secret<String>,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        assert!(
+            !user_id.is_empty(),
+            "set_auth_transaction_awaiting_consent: empty user_id"
+        );
+
+        let mut set_clauses = vec![
+            "#state = :awaiting",
+            "user_id = :user",
+            "nonce_hash = :nonce",
+            "expires_at = :exp",
+            "#ttl = :exp",
+        ];
+        let mut remove_clauses = Vec::new();
+        let mut values = HashMap::from([
+            (
+                ":exchanging".to_string(),
+                AttributeValue::S(AuthTransactionState::Exchanging.as_str().to_string()),
+            ),
+            (
+                ":awaiting".to_string(),
+                AttributeValue::S(AuthTransactionState::AwaitingConsent.as_str().to_string()),
+            ),
+            (":user".to_string(), AttributeValue::S(user_id.to_string())),
+            (
+                ":nonce".to_string(),
+                AttributeValue::S(nonce_hash.expose().clone()),
+            ),
+            (":exp".to_string(), epoch_seconds_attribute(expires_at)),
+            (":now".to_string(), epoch_seconds_attribute(now)),
+        ]);
+        for (attribute, clause, placeholder, value) in [
+            ("email", "email = :email", ":email", email),
+            (
+                "display_name",
+                "display_name = :display_name",
+                ":display_name",
+                display_name,
+            ),
+        ] {
+            match value {
+                Some(value) => {
+                    set_clauses.push(clause);
+                    values.insert(
+                        placeholder.to_string(),
+                        AttributeValue::S(value.to_string()),
+                    );
+                }
+                None => remove_clauses.push(attribute),
+            }
+        }
+        let mut update_expression = format!("SET {}", set_clauses.join(", "));
+        if !remove_clauses.is_empty() {
+            update_expression.push_str(&format!(" REMOVE {}", remove_clauses.join(", ")));
+        }
+
+        let outcome = self
+            .client
+            .update_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(auth_tx_pk(tx_id)))
+            .key("sk", Self::auth_tx_key())
+            .update_expression(update_expression)
+            .condition_expression("#state = :exchanging AND expires_at > :now")
+            .expression_attribute_names("#state", "state")
+            .expression_attribute_names("#ttl", "ttl")
+            .set_expression_attribute_values(Some(values))
+            .send()
+            .await;
+        use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
+        match outcome {
+            Ok(_) => Ok(true),
+            // As for the claim: a conflicting in-flight approval implies the
+            // row is already `AwaitingConsent`, so this transition is refused.
+            Err(err)
+                if matches!(
+                    err.as_service_error(),
+                    Some(
+                        UpdateItemError::ConditionalCheckFailedException(_)
+                            | UpdateItemError::TransactionConflictException(_)
+                    )
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(Self::store_err(err)),
+        }
     }
 
+    /// Strongly consistent `GetItem`, filtered in process on
+    /// `AwaitingConsent` and `expires_at > now`. Read-only.
+    #[instrument(skip(self), fields(tx_id))]
     async fn get_auth_transaction(
         &self,
-        _tx_id: &str,
-        _now: DateTime<Utc>,
-    ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
-    {
-        todo!("oauth21: get_auth_transaction")
+        tx_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AuthTransaction>> {
+        Ok(self
+            .get_auth_tx_item(tx_id)
+            .await?
+            .filter(|tx| tx.state == AuthTransactionState::AwaitingConsent && tx.expires_at > now))
     }
 
+    /// Strongly consistent read for steps 1–2 (state, expiry, constant-time
+    /// nonce check), then one `TransactWriteItems` (OA4): the transaction's
+    /// `Delete` conditioned on [`DECISION_CONDITION`] plus the code's
+    /// insert-only `Put` (OA6). A cancelled delete (condition failed, or a
+    /// conflict with a concurrent decision) is re-classified by a fresh
+    /// strongly consistent read — normally `NotFoundOrExpired`, the loser's
+    /// answer. A cancelled code insert with the delete's condition intact is
+    /// an existing `code_hash`: a store error with neither effect applied.
+    #[instrument(skip(self, nonce_hash, code), fields(tx_id))]
     async fn approve_auth_transaction(
         &self,
-        _tx_id: &str,
-        _nonce_hash: &Secret<String>,
-        _code: &oidc_exchange_core::domain::AuthorizationCode,
-        _now: DateTime<Utc>,
-    ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult> {
-        todo!("oauth21: approve_auth_transaction")
+        tx_id: &str,
+        nonce_hash: &Secret<String>,
+        code: &AuthorizationCode,
+        now: DateTime<Utc>,
+    ) -> Result<AuthTxDecisionResult> {
+        for attempt in 1..=OAUTH21_CAS_MAX_ATTEMPTS {
+            Self::oauth21_backoff(attempt).await;
+            let tx = match self.read_decision(tx_id, nonce_hash, now).await? {
+                DecisionRead::Decidable(tx) => tx,
+                DecisionRead::Settled(outcome) => return Ok(outcome),
+            };
+
+            let tx_delete = Delete::builder()
+                .table_name(&self.table_name)
+                .key("pk", AttributeValue::S(auth_tx_pk(tx_id)))
+                .key("sk", Self::auth_tx_key())
+                .condition_expression(DECISION_CONDITION)
+                .expression_attribute_names("#state", "state")
+                .set_expression_attribute_values(Some(Self::decision_condition_values(
+                    nonce_hash, now,
+                )))
+                .build()
+                .map_err(Self::store_err)?;
+            let code_put = Put::builder()
+                .table_name(&self.table_name)
+                .set_item(Some(auth_code_to_item(code)))
+                .condition_expression("attribute_not_exists(pk)")
+                .build()
+                .map_err(Self::store_err)?;
+
+            let outcome = self
+                .client
+                .transact_write_items()
+                .transact_items(TransactWriteItem::builder().delete(tx_delete).build())
+                .transact_items(TransactWriteItem::builder().put(code_put).build())
+                .send()
+                .await;
+            let err = match outcome {
+                // The delete's condition pins state, nonce, and deadline, and
+                // an `AwaitingConsent` row is immutable until deleted, so the
+                // row read above is exactly the row this call consumed.
+                Ok(_) => return Ok(AuthTxDecisionResult::Applied(tx)),
+                Err(err) => err,
+            };
+            let tx_reason = Self::cancellation_code(&err, 0);
+            let code_reason = Self::cancellation_code(&err, 1);
+            if matches!(
+                tx_reason,
+                Some(CONDITIONAL_CHECK_FAILED_CODE | TRANSACTION_CONFLICT_CODE)
+            ) || code_reason == Some(TRANSACTION_CONFLICT_CODE)
+            {
+                // Lost (or collided in) a race on the transaction: re-read.
+                continue;
+            }
+            if code_reason == Some(CONDITIONAL_CHECK_FAILED_CODE) {
+                return Err(Error::StoreError {
+                    detail: "approve_auth_transaction: an authorization code already exists \
+                             under this code_hash; neither effect applied"
+                        .to_string(),
+                });
+            }
+            return Err(Self::store_err(err));
+        }
+        Err(Error::StoreError {
+            detail: format!(
+                "approve_auth_transaction: still contested after {OAUTH21_CAS_MAX_ATTEMPTS} \
+                 attempts"
+            ),
+        })
     }
 
+    /// Strongly consistent read for steps 1–2, then one `DeleteItem`
+    /// conditioned on [`DECISION_CONDITION`] returning the deleted row
+    /// (`ALL_OLD`). A failed condition or conflict re-classifies through a
+    /// fresh read, so concurrent denials yield exactly one `Applied`.
+    #[instrument(skip(self, nonce_hash), fields(tx_id))]
     async fn deny_auth_transaction(
         &self,
-        _tx_id: &str,
-        _nonce_hash: &Secret<String>,
-        _now: DateTime<Utc>,
-    ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult> {
-        todo!("oauth21: deny_auth_transaction")
+        tx_id: &str,
+        nonce_hash: &Secret<String>,
+        now: DateTime<Utc>,
+    ) -> Result<AuthTxDecisionResult> {
+        use aws_sdk_dynamodb::operation::delete_item::DeleteItemError;
+        for attempt in 1..=OAUTH21_CAS_MAX_ATTEMPTS {
+            Self::oauth21_backoff(attempt).await;
+            if let DecisionRead::Settled(outcome) =
+                self.read_decision(tx_id, nonce_hash, now).await?
+            {
+                return Ok(outcome);
+            }
+
+            let outcome = self
+                .client
+                .delete_item()
+                .table_name(&self.table_name)
+                .key("pk", AttributeValue::S(auth_tx_pk(tx_id)))
+                .key("sk", Self::auth_tx_key())
+                .condition_expression(DECISION_CONDITION)
+                .expression_attribute_names("#state", "state")
+                .set_expression_attribute_values(Some(Self::decision_condition_values(
+                    nonce_hash, now,
+                )))
+                .return_values(aws_sdk_dynamodb::types::ReturnValue::AllOld)
+                .send()
+                .await;
+            match outcome {
+                Ok(output) => {
+                    let item = output.attributes.ok_or_else(|| Error::StoreError {
+                        detail: "deny_auth_transaction: DeleteItem returned no attributes"
+                            .to_string(),
+                    })?;
+                    return Ok(AuthTxDecisionResult::Applied(item_to_auth_tx(&item)?));
+                }
+                Err(err)
+                    if matches!(
+                        err.as_service_error(),
+                        Some(
+                            DeleteItemError::ConditionalCheckFailedException(_)
+                                | DeleteItemError::TransactionConflictException(_)
+                        )
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(Self::store_err(err)),
+            }
+        }
+        Err(Error::StoreError {
+            detail: format!(
+                "deny_auth_transaction: still contested after {OAUTH21_CAS_MAX_ATTEMPTS} attempts"
+            ),
+        })
     }
 
-    async fn delete_auth_transaction(&self, _tx_id: &str) -> oidc_exchange_core::error::Result<()> {
-        todo!("oauth21: delete_auth_transaction")
+    /// Unconditional `DeleteItem` on the transaction key: idempotent, and
+    /// never touches `AUTH_CODE#` items.
+    #[instrument(skip(self), fields(tx_id))]
+    async fn delete_auth_transaction(&self, tx_id: &str) -> Result<()> {
+        self.client
+            .delete_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(auth_tx_pk(tx_id)))
+            .key("sk", Self::auth_tx_key())
+            .send()
+            .await
+            .map_err(Self::store_err)?;
+        Ok(())
     }
 
+    /// One conditioned `UpdateItem` (OA3, OA5): iff the code exists, is
+    /// unconsumed, and is before `expires_at`, set `consumed_at`, the
+    /// extended `retain_until`, and the matching `ttl`, returning the row as
+    /// it now stands. A failed condition is classified by a strongly
+    /// consistent re-read: consumed and inside `retain_until` →
+    /// `AlreadyConsumed`; absent or past its deadline → `NotFoundOrExpired`.
+    #[instrument(skip(self, code_hash))]
     async fn consume_authorization_code(
         &self,
-        _code_hash: &Secret<String>,
-        _now: DateTime<Utc>,
-        _retain_until: DateTime<Utc>,
-    ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthCodeConsumeResult> {
-        todo!("oauth21: consume_authorization_code")
+        code_hash: &Secret<String>,
+        now: DateTime<Utc>,
+        retain_until: DateTime<Utc>,
+    ) -> Result<AuthCodeConsumeResult> {
+        use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
+        let code_hash = code_hash.expose().as_str();
+        for attempt in 1..=OAUTH21_CAS_MAX_ATTEMPTS {
+            Self::oauth21_backoff(attempt).await;
+            let outcome = self
+                .client
+                .update_item()
+                .table_name(&self.table_name)
+                .key("pk", AttributeValue::S(auth_code_pk(code_hash)))
+                .key("sk", Self::auth_code_key())
+                .update_expression(
+                    "SET consumed_at = :consumed, retain_until = :retain, #ttl = :retain",
+                )
+                .condition_expression(
+                    "attribute_exists(pk) AND attribute_not_exists(consumed_at) \
+                     AND expires_at > :now",
+                )
+                .expression_attribute_names("#ttl", "ttl")
+                .expression_attribute_values(":consumed", AttributeValue::S(now.to_rfc3339()))
+                .expression_attribute_values(":retain", epoch_seconds_attribute(retain_until))
+                .expression_attribute_values(":now", epoch_seconds_attribute(now))
+                .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew)
+                .send()
+                .await;
+            match outcome {
+                Ok(output) => {
+                    let item = output.attributes.ok_or_else(|| Error::StoreError {
+                        detail: "consume_authorization_code: UpdateItem returned no attributes"
+                            .to_string(),
+                    })?;
+                    return Ok(AuthCodeConsumeResult::Consumed(item_to_auth_code(&item)?));
+                }
+                Err(err)
+                    if matches!(
+                        err.as_service_error(),
+                        Some(
+                            UpdateItemError::ConditionalCheckFailedException(_)
+                                | UpdateItemError::TransactionConflictException(_)
+                        )
+                    ) => {}
+                Err(err) => return Err(Self::store_err(err)),
+            }
+
+            // The redemption was refused: classify against the row as it now
+            // stands. Nothing has been written.
+            match self.get_auth_code_item(code_hash).await? {
+                None => return Ok(AuthCodeConsumeResult::NotFoundOrExpired),
+                Some(code) if code.consumed_at.is_some() => {
+                    if code.retain_until > now {
+                        return Ok(AuthCodeConsumeResult::AlreadyConsumed {
+                            family_id: code.family_id,
+                            user_id: code.user_id,
+                            client_id: code.client_id,
+                            resource: code.resource,
+                            scopes: code.scopes,
+                        });
+                    }
+                    return Ok(AuthCodeConsumeResult::NotFoundOrExpired);
+                }
+                Some(code) if code.expires_at <= now => {
+                    return Ok(AuthCodeConsumeResult::NotFoundOrExpired);
+                }
+                // Unconsumed and live: the refusal was a conflict with the
+                // code's own in-flight insert. Retry the redemption.
+                Some(_) => {}
+            }
+        }
+        Err(Error::StoreError {
+            detail: format!(
+                "consume_authorization_code: still contested after {OAUTH21_CAS_MAX_ATTEMPTS} \
+                 attempts"
+            ),
+        })
     }
 }
 
@@ -4568,6 +5127,32 @@ mod tests {
         )
         .with_stats_cache_ttl(MIN_STATS_CACHE_TTL);
         session_contract::assert_full_conformance(&repo, tag).await;
+
+        // Clean up
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    /// The full OA1–OA6 OAuth 2.1 persistence suite against the DynamoDB
+    /// store, including the sweep-reclamation case: DynamoDB TTL is eventual,
+    /// so `cleanup_expired_sessions` must reap expired `AUTH_TX#` /
+    /// `AUTH_CODE#` items itself. Own table, so concurrent ignored runs and
+    /// re-runs cannot collide.
+    #[tokio::test]
+    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    async fn dynamo_oauth21_store_meets_oa1_through_oa6() {
+        let table_name = "oidc-exchange-test-oauth21-conformance";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let repo = DynamoRepository::new(
+            client.clone(),
+            table_name.to_string(),
+            TEST_REUSE_RETENTION_SECS,
+        );
+        oidc_exchange_test_utils::oauth21_contract::assert_full_oauth21_conformance(
+            &repo,
+            "dynamo-oauth21-conformance",
+        )
+        .await;
 
         // Clean up
         let _ = client.delete_table().table_name(table_name).send().await;

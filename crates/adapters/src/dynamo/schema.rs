@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use aws_sdk_dynamodb::types::AttributeValue;
 use chrono::{DateTime, Utc};
 use oidc_exchange_core::domain::{
-    RetiredRefreshToken, Session, SessionKind, User, UserStatus, INITIAL_USER_VERSION,
+    AuthTransaction, AuthTransactionState, AuthorizationCode, RetiredRefreshToken, Session,
+    SessionKind, User, UserStatus, INITIAL_USER_VERSION,
 };
 use oidc_exchange_core::error::{Error, Result};
 use oidc_exchange_core::Secret;
@@ -466,6 +467,263 @@ pub fn item_single_use_expiry(item: &HashMap<String, AttributeValue>) -> Result<
     DateTime::from_timestamp(epoch, 0).ok_or_else(|| Error::StoreError {
         detail: format!("expires_at epoch seconds out of range: {epoch}"),
     })
+}
+
+// ---------------------------------------------------------------------------
+// OAuth 2.1 transaction / authorization code <-> DynamoDB Item
+// ---------------------------------------------------------------------------
+
+/// Sort key value for every OAuth 2.1 transaction item.
+pub const AUTH_TX_SK: &str = "AUTH_TX";
+
+/// Sort key value for every OAuth 2.1 authorization-code item.
+pub const AUTH_CODE_SK: &str = "AUTH_CODE";
+
+/// Partition key of a transaction item: `AUTH_TX#<tx_id>`.
+pub fn auth_tx_pk(tx_id: &str) -> String {
+    format!("AUTH_TX#{tx_id}")
+}
+
+/// Partition key of an authorization-code item: `AUTH_CODE#<code_hash>`. The
+/// digest is the key; the raw code never reaches storage.
+pub fn auth_code_pk(code_hash: &str) -> String {
+    format!("AUTH_CODE#{code_hash}")
+}
+
+/// Encode an instant as the numeric epoch-seconds attribute OAuth 2.1 items
+/// carry for `expires_at`, `retain_until`, and `ttl` (the `SINGLEUSE`
+/// convention), so condition expressions compare numbers rather than
+/// RFC 3339 strings. Sub-second precision is truncated, which only ever
+/// shortens a deadline.
+pub fn epoch_seconds_attribute(instant: DateTime<Utc>) -> AttributeValue {
+    AttributeValue::N(instant.timestamp().to_string())
+}
+
+/// Builds the transaction item: `pk = AUTH_TX#<tx_id>`, `sk = AUTH_TX`, no GSI
+/// keys (every access is a strongly consistent primary-key operation), the
+/// numeric `expires_at` the transition conditions compare, and the duplicate
+/// numeric `ttl` DynamoDB's native expiry reaps on. Optional fields are
+/// omitted when `None`.
+pub fn auth_tx_to_item(tx: &AuthTransaction) -> HashMap<String, AttributeValue> {
+    let mut item = HashMap::new();
+    item.insert("pk".to_string(), AttributeValue::S(auth_tx_pk(&tx.tx_id)));
+    item.insert("sk".to_string(), AttributeValue::S(AUTH_TX_SK.to_string()));
+
+    let required = [
+        ("tx_id", tx.tx_id.as_str()),
+        ("state", tx.state.as_str()),
+        ("upstream_provider", tx.upstream_provider.as_str()),
+        (
+            "upstream_state_hash",
+            tx.upstream_state_hash.expose().as_str(),
+        ),
+        (
+            "upstream_nonce_hash",
+            tx.upstream_nonce_hash.expose().as_str(),
+        ),
+        ("client_id", tx.client_id.as_str()),
+        ("client_name", tx.client_name.as_str()),
+        ("redirect_uri", tx.redirect_uri.as_str()),
+        ("code_challenge", tx.code_challenge.as_str()),
+        ("resource", tx.resource.as_str()),
+    ];
+    for (key, value) in required {
+        item.insert(key.to_string(), AttributeValue::S(value.to_string()));
+    }
+
+    let optional = [
+        ("client_uri", tx.client_uri.as_deref()),
+        ("logo_uri", tx.logo_uri.as_deref()),
+        ("client_state", tx.client_state.as_deref()),
+        ("user_id", tx.user_id.as_deref()),
+        ("email", tx.email.as_deref()),
+        ("display_name", tx.display_name.as_deref()),
+        (
+            "nonce_hash",
+            tx.nonce_hash.as_ref().map(|hash| hash.expose().as_str()),
+        ),
+    ];
+    for (key, value) in optional {
+        if let Some(value) = value {
+            item.insert(key.to_string(), AttributeValue::S(value.to_string()));
+        }
+    }
+
+    item.insert(
+        "requested_scopes".to_string(),
+        scopes_attribute(&tx.requested_scopes),
+    );
+    item.insert(
+        "created_at".to_string(),
+        AttributeValue::S(tx.created_at.to_rfc3339()),
+    );
+    item.insert(
+        "expires_at".to_string(),
+        epoch_seconds_attribute(tx.expires_at),
+    );
+    item.insert("ttl".to_string(), epoch_seconds_attribute(tx.expires_at));
+    item
+}
+
+/// Parses a transaction item strictly: every attribute
+/// [`auth_tx_to_item`] always writes must be present with its written type, a
+/// present optional attribute of the wrong type is corruption, and an
+/// `AwaitingConsent` row must carry the consent-time `user_id` and
+/// `nonce_hash` — a half-row could otherwise skip the nonce check.
+pub fn item_to_auth_tx(item: &HashMap<String, AttributeValue>) -> Result<AuthTransaction> {
+    let raw_state = get_s(item, "state")?;
+    let state = AuthTransactionState::parse(&raw_state).ok_or_else(|| Error::StoreError {
+        detail: format!("transaction item carries an unknown state: {raw_state:?}"),
+    })?;
+    let tx = AuthTransaction {
+        tx_id: get_s(item, "tx_id")?,
+        state,
+        upstream_provider: get_s(item, "upstream_provider")?,
+        upstream_state_hash: Secret::new(get_s(item, "upstream_state_hash")?),
+        upstream_nonce_hash: Secret::new(get_s(item, "upstream_nonce_hash")?),
+        client_id: get_s(item, "client_id")?,
+        client_name: get_s(item, "client_name")?,
+        client_uri: get_s_strict(item, "client_uri")?,
+        logo_uri: get_s_strict(item, "logo_uri")?,
+        redirect_uri: get_s(item, "redirect_uri")?,
+        code_challenge: get_s(item, "code_challenge")?,
+        resource: get_s(item, "resource")?,
+        requested_scopes: get_string_list(item, "requested_scopes")?,
+        client_state: get_s_strict(item, "client_state")?,
+        user_id: get_s_strict(item, "user_id")?,
+        email: get_s_strict(item, "email")?,
+        display_name: get_s_strict(item, "display_name")?,
+        nonce_hash: get_s_strict(item, "nonce_hash")?.map(Secret::new),
+        created_at: parse_datetime(&get_s(item, "created_at")?)?,
+        expires_at: get_epoch_seconds(item, "expires_at")?,
+    };
+    if tx.state == AuthTransactionState::AwaitingConsent
+        && (tx.user_id.is_none() || tx.nonce_hash.is_none())
+    {
+        return Err(Error::StoreError {
+            detail: "AwaitingConsent transaction item lacks user_id or nonce_hash".to_string(),
+        });
+    }
+    Ok(tx)
+}
+
+/// Builds the authorization-code item: `pk = AUTH_CODE#<code_hash>`,
+/// `sk = AUTH_CODE`, numeric `expires_at` / `retain_until`, `consumed_at`
+/// (RFC 3339) only once redeemed, and a numeric `ttl` tracking
+/// `retain_until` — the row's reap deadline.
+pub fn auth_code_to_item(code: &AuthorizationCode) -> HashMap<String, AttributeValue> {
+    let mut item = HashMap::new();
+    item.insert(
+        "pk".to_string(),
+        AttributeValue::S(auth_code_pk(code.code_hash.expose())),
+    );
+    item.insert(
+        "sk".to_string(),
+        AttributeValue::S(AUTH_CODE_SK.to_string()),
+    );
+
+    let required = [
+        ("code_hash", code.code_hash.expose().as_str()),
+        ("family_id", code.family_id.as_str()),
+        ("user_id", code.user_id.as_str()),
+        ("client_id", code.client_id.as_str()),
+        ("client_name", code.client_name.as_str()),
+        ("redirect_uri", code.redirect_uri.as_str()),
+        ("resource", code.resource.as_str()),
+        ("code_challenge", code.code_challenge.as_str()),
+        ("provider", code.provider.as_str()),
+    ];
+    for (key, value) in required {
+        item.insert(key.to_string(), AttributeValue::S(value.to_string()));
+    }
+
+    item.insert("scopes".to_string(), scopes_attribute(&code.scopes));
+    item.insert(
+        "created_at".to_string(),
+        AttributeValue::S(code.created_at.to_rfc3339()),
+    );
+    if let Some(consumed_at) = code.consumed_at {
+        item.insert(
+            "consumed_at".to_string(),
+            AttributeValue::S(consumed_at.to_rfc3339()),
+        );
+    }
+    item.insert(
+        "expires_at".to_string(),
+        epoch_seconds_attribute(code.expires_at),
+    );
+    item.insert(
+        "retain_until".to_string(),
+        epoch_seconds_attribute(code.retain_until),
+    );
+    item.insert(
+        "ttl".to_string(),
+        epoch_seconds_attribute(code.retain_until),
+    );
+    item
+}
+
+/// Parses an authorization-code item strictly (see [`item_to_auth_tx`]): a
+/// missing or mistyped attribute is a store error, never a defaulted field
+/// that could misclassify a replay.
+pub fn item_to_auth_code(item: &HashMap<String, AttributeValue>) -> Result<AuthorizationCode> {
+    Ok(AuthorizationCode {
+        code_hash: Secret::new(get_s(item, "code_hash")?),
+        family_id: get_s(item, "family_id")?,
+        user_id: get_s(item, "user_id")?,
+        client_id: get_s(item, "client_id")?,
+        client_name: get_s(item, "client_name")?,
+        redirect_uri: get_s(item, "redirect_uri")?,
+        resource: get_s(item, "resource")?,
+        scopes: get_string_list(item, "scopes")?,
+        code_challenge: get_s(item, "code_challenge")?,
+        provider: get_s(item, "provider")?,
+        created_at: parse_datetime(&get_s(item, "created_at")?)?,
+        expires_at: get_epoch_seconds(item, "expires_at")?,
+        consumed_at: match get_s_strict(item, "consumed_at")? {
+            Some(raw) => Some(parse_datetime(&raw)?),
+            None => None,
+        },
+        retain_until: get_epoch_seconds(item, "retain_until")?,
+    })
+}
+
+/// Reads a required numeric epoch-seconds attribute. Missing, non-`N`,
+/// non-integer, or unrepresentable values are store errors.
+fn get_epoch_seconds(item: &HashMap<String, AttributeValue>, key: &str) -> Result<DateTime<Utc>> {
+    let raw = item
+        .get(key)
+        .and_then(|v| v.as_n().ok())
+        .ok_or_else(|| Error::StoreError {
+            detail: format!("missing or invalid attribute: {key}"),
+        })?;
+    let epoch = raw.parse::<i64>().map_err(|e| Error::StoreError {
+        detail: format!("invalid {key} epoch seconds: {e}"),
+    })?;
+    DateTime::from_timestamp(epoch, 0).ok_or_else(|| Error::StoreError {
+        detail: format!("{key} epoch seconds out of range: {epoch}"),
+    })
+}
+
+/// Reads a required `L`-of-`S` attribute. A missing attribute, a non-list,
+/// or a non-string element is a store error.
+fn get_string_list(item: &HashMap<String, AttributeValue>, key: &str) -> Result<Vec<String>> {
+    let list = item
+        .get(key)
+        .ok_or_else(|| Error::StoreError {
+            detail: format!("missing attribute: {key}"),
+        })?
+        .as_l()
+        .map_err(|_| Error::StoreError {
+            detail: format!("invalid attribute: {key} is not a list"),
+        })?;
+    list.iter()
+        .map(|element| {
+            element.as_s().cloned().map_err(|_| Error::StoreError {
+                detail: format!("invalid attribute: {key} holds a non-string element"),
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1580,5 +1838,178 @@ mod tests {
             parsed < Utc::now(),
             "a pre-1970-plus-one-second timestamp parses as firmly expired"
         );
+    }
+
+    fn sample_auth_tx() -> AuthTransaction {
+        let created_at = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+        AuthTransaction {
+            tx_id: "tx_01hzzzzzzzzzzzzzzzzzzzzzzz".to_string(),
+            state: AuthTransactionState::AwaitingConsent,
+            upstream_provider: "google".to_string(),
+            upstream_state_hash: Secret::new("a".repeat(64)),
+            upstream_nonce_hash: Secret::new("b".repeat(64)),
+            client_id: "client-1".to_string(),
+            client_name: "Client One".to_string(),
+            client_uri: Some("https://client.example.com".to_string()),
+            logo_uri: Some("https://client.example.com/logo.png".to_string()),
+            redirect_uri: "http://127.0.0.1:8765/callback".to_string(),
+            code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".to_string(),
+            resource: "https://mcp.example.com".to_string(),
+            requested_scopes: vec!["mcp:read".to_string(), "mcp:write".to_string()],
+            client_state: Some("xyz".to_string()),
+            user_id: Some("usr_1".to_string()),
+            email: Some("u@example.com".to_string()),
+            display_name: Some("User".to_string()),
+            nonce_hash: Some(Secret::new("c".repeat(64))),
+            created_at,
+            expires_at: created_at + chrono::Duration::minutes(10),
+        }
+    }
+
+    fn sample_auth_code() -> AuthorizationCode {
+        let created_at = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+        AuthorizationCode {
+            code_hash: Secret::new("d".repeat(64)),
+            family_id: "fam_01hzzzzzzzzzzzzzzzzzzzzzzz".to_string(),
+            user_id: "usr_1".to_string(),
+            client_id: "client-1".to_string(),
+            client_name: "Client One".to_string(),
+            redirect_uri: "http://127.0.0.1:8765/callback".to_string(),
+            resource: "https://mcp.example.com".to_string(),
+            scopes: vec!["mcp:read".to_string()],
+            code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".to_string(),
+            provider: "google".to_string(),
+            created_at,
+            expires_at: created_at + chrono::Duration::seconds(60),
+            consumed_at: None,
+            retain_until: created_at + chrono::Duration::seconds(60),
+        }
+    }
+
+    #[test]
+    fn auth_tx_round_trips_full_and_sparse_with_numeric_expiry() {
+        let tx = sample_auth_tx();
+        let item = auth_tx_to_item(&tx);
+        assert_eq!(
+            item.get("pk").unwrap().as_s().unwrap(),
+            &format!("AUTH_TX#{}", tx.tx_id)
+        );
+        assert_eq!(item.get("sk").unwrap().as_s().unwrap(), AUTH_TX_SK);
+        assert!(!item.contains_key("GSI1pk"), "transactions never use GSI1");
+        let expires = tx.expires_at.timestamp().to_string();
+        assert_eq!(item.get("expires_at").unwrap().as_n().unwrap(), &expires);
+        assert_eq!(item.get("ttl").unwrap().as_n().unwrap(), &expires);
+        assert_eq!(item_to_auth_tx(&item).unwrap(), tx);
+
+        let mut sparse = sample_auth_tx();
+        sparse.state = AuthTransactionState::PendingUpstream;
+        sparse.client_uri = None;
+        sparse.logo_uri = None;
+        sparse.client_state = None;
+        sparse.requested_scopes = Vec::new();
+        sparse.user_id = None;
+        sparse.email = None;
+        sparse.display_name = None;
+        sparse.nonce_hash = None;
+        let item = auth_tx_to_item(&sparse);
+        for absent in [
+            "client_uri",
+            "logo_uri",
+            "client_state",
+            "user_id",
+            "nonce_hash",
+        ] {
+            assert!(
+                !item.contains_key(absent),
+                "{absent} must be omitted when None"
+            );
+        }
+        assert_eq!(item_to_auth_tx(&item).unwrap(), sparse);
+    }
+
+    #[test]
+    fn item_to_auth_tx_rejects_corruption() {
+        let base = auth_tx_to_item(&sample_auth_tx());
+        let corruptions: Vec<(&str, Option<AttributeValue>)> = vec![
+            ("state", Some(AttributeValue::S("approved".to_string()))),
+            (
+                "expires_at",
+                Some(AttributeValue::S("2030-01-01T00:00:00Z".to_string())),
+            ),
+            ("expires_at", Some(AttributeValue::N("1.5".to_string()))),
+            ("email", Some(AttributeValue::N("1".to_string()))),
+            (
+                "requested_scopes",
+                Some(AttributeValue::S("mcp:read".to_string())),
+            ),
+            ("requested_scopes", None),
+            ("upstream_state_hash", None),
+            // An AwaitingConsent row without its nonce digest must not decode.
+            ("nonce_hash", None),
+        ];
+        for (key, value) in corruptions {
+            let mut item = base.clone();
+            match value {
+                Some(value) => item.insert(key.to_string(), value),
+                None => item.remove(key),
+            };
+            assert!(
+                matches!(item_to_auth_tx(&item), Err(Error::StoreError { .. })),
+                "corrupt {key} must be a StoreError"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_code_round_trips_and_ttl_tracks_retain_until() {
+        let code = sample_auth_code();
+        let item = auth_code_to_item(&code);
+        assert_eq!(
+            item.get("pk").unwrap().as_s().unwrap(),
+            &format!("AUTH_CODE#{}", code.code_hash.expose())
+        );
+        assert_eq!(item.get("sk").unwrap().as_s().unwrap(), AUTH_CODE_SK);
+        assert!(!item.contains_key("consumed_at"));
+        assert_eq!(item_to_auth_code(&item).unwrap(), code);
+
+        let mut consumed = sample_auth_code();
+        consumed.consumed_at = Some(Utc::now());
+        consumed.retain_until = consumed.expires_at + chrono::Duration::hours(1);
+        let item = auth_code_to_item(&consumed);
+        assert_eq!(
+            item.get("ttl").unwrap().as_n().unwrap(),
+            &consumed.retain_until.timestamp().to_string()
+        );
+        assert_eq!(item_to_auth_code(&item).unwrap(), consumed);
+    }
+
+    #[test]
+    fn item_to_auth_code_rejects_corruption() {
+        let base = auth_code_to_item(&sample_auth_code());
+        let corruptions: Vec<(&str, Option<AttributeValue>)> = vec![
+            ("retain_until", None),
+            ("retain_until", Some(AttributeValue::S("soon".to_string()))),
+            ("consumed_at", Some(AttributeValue::N("1".to_string()))),
+            (
+                "consumed_at",
+                Some(AttributeValue::S("yesterday".to_string())),
+            ),
+            (
+                "scopes",
+                Some(AttributeValue::L(vec![AttributeValue::N("1".to_string())])),
+            ),
+            ("family_id", None),
+        ];
+        for (key, value) in corruptions {
+            let mut item = base.clone();
+            match value {
+                Some(value) => item.insert(key.to_string(), value),
+                None => item.remove(key),
+            };
+            assert!(
+                matches!(item_to_auth_code(&item), Err(Error::StoreError { .. })),
+                "corrupt {key} must be a StoreError"
+            );
+        }
     }
 }

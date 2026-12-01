@@ -68,6 +68,58 @@
       "description": "One DeleteItem burns the key and returns the removed item; liveness is decided from the returned item's expires_at (re-validated on read), so absent, already-burned, and expired keys all report not-found.",
       "pk": "SINGLEUSE#<namespaced digest>",
       "sk": "SINGLEUSE"
+    },
+    "put_auth_transaction": {
+      "operation": "PutItem (conditioned)",
+      "description": "Insert-only: conditioned on attribute_not_exists(pk), so an existing row under the same tx_id (live or expired but not yet reaped) is never overwritten and the call fails with StoreError. Writes numeric expires_at and ttl (epoch seconds). No GSI keys: embedding tx_id in the upstream state keeps every lookup a strongly consistent primary-key operation.",
+      "pk": "AUTH_TX#<tx_id>",
+      "sk": "AUTH_TX"
+    },
+    "claim_auth_transaction_for_callback": {
+      "operation": "UpdateItem (conditioned, ReturnValues=ALL_NEW)",
+      "description": "SET state = exchanging, conditioned on state = pending_upstream AND upstream_state_hash = :hash AND expires_at > :now (epoch seconds). Returns the row as it now stands; a ConditionalCheckFailedException (absent, expired, wrong state, or digest mismatch) maps to None and writes nothing, as does a TransactionConflictException (the row is inside an in-flight approval, so it is already awaiting_consent).",
+      "pk": "AUTH_TX#<tx_id>",
+      "sk": "AUTH_TX"
+    },
+    "set_auth_transaction_awaiting_consent": {
+      "operation": "UpdateItem (conditioned)",
+      "description": "SET state = awaiting_consent, user_id, nonce_hash, expires_at and ttl (the consent window, epoch seconds), email / display_name when present (REMOVE when absent), conditioned on state = exchanging AND expires_at > :now. A failed condition maps to false and writes nothing.",
+      "pk": "AUTH_TX#<tx_id>",
+      "sk": "AUTH_TX"
+    },
+    "get_auth_transaction": {
+      "operation": "GetItem (consistent)",
+      "description": "Strongly consistent read, filtered in process: Some only when state = awaiting_consent and expires_at > now.",
+      "pk": "AUTH_TX#<tx_id>",
+      "sk": "AUTH_TX"
+    },
+    "approve_auth_transaction": {
+      "operation": "GetItem (consistent) + TransactWriteItems (Delete + Put)",
+      "description": "Strongly consistent GetItem classifies absent / expired / wrong state (NotFoundOrExpired) and a constant-time nonce_hash mismatch (NonceMismatch) with nothing written. Otherwise one TransactWriteItems: Delete of AUTH_TX#<tx_id> conditioned on state = awaiting_consent AND nonce_hash = :nonce AND expires_at > :now, plus Put of AUTH_CODE#<code_hash> conditioned on attribute_not_exists(pk). A cancellation on the Delete (ConditionalCheckFailed or TransactionConflict) is re-classified by a fresh consistent read (a concurrent loser observes NotFoundOrExpired); a cancellation on the Put alone is an existing code_hash and fails with StoreError, applying neither effect. Bounded retries.",
+      "pk": "AUTH_TX#<tx_id>",
+      "sk": "AUTH_TX"
+    },
+    "deny_auth_transaction": {
+      "operation": "GetItem (consistent) + DeleteItem (conditioned, ReturnValues=ALL_OLD)",
+      "description": "The same consistent-read classification as approve, then DeleteItem conditioned on state = awaiting_consent AND nonce_hash = :nonce AND expires_at > :now, returning the deleted row. A failed condition or transaction conflict is re-classified by a fresh consistent read, so concurrent denials yield exactly one Applied. Bounded retries.",
+      "pk": "AUTH_TX#<tx_id>",
+      "sk": "AUTH_TX"
+    },
+    "delete_auth_transaction": {
+      "operation": "DeleteItem",
+      "description": "Unconditional and idempotent; aborts a transaction in any state. Never touches AUTH_CODE items.",
+      "pk": "AUTH_TX#<tx_id>",
+      "sk": "AUTH_TX"
+    },
+    "consume_authorization_code": {
+      "operation": "UpdateItem (conditioned, ReturnValues=ALL_NEW) + GetItem (consistent) on refusal",
+      "description": "SET consumed_at = :now (ISO 8601), retain_until and ttl = :retain (epoch seconds), conditioned on attribute_exists(pk) AND attribute_not_exists(consumed_at) AND expires_at > :now; returns Consumed with the row as it now stands. On ConditionalCheckFailedException a strongly consistent GetItem classifies: consumed_at present and retain_until > now is AlreadyConsumed (family_id, user_id, client_id, resource, scopes); absent, unconsumed past expires_at, or consumed past retain_until is NotFoundOrExpired. Nothing is written on refusal.",
+      "pk": "AUTH_CODE#<code_hash>",
+      "sk": "AUTH_CODE"
+    },
+    "cleanup_expired_sessions": {
+      "operation": "Scan (paginated, projection pk, sk) + BatchWrite (delete)",
+      "description": "Manual sweep for items DynamoDB TTL has not yet reaped, in one scan filtered on (sk = SESSION AND expires_at < :now ISO 8601) OR (sk = AUTH_TX AND expires_at < :now epoch seconds) OR (sk = AUTH_CODE AND retain_until < :now epoch seconds). Consumed codes inside retain_until (replay evidence) and live transactions are kept. Returns the combined number of items deleted. SINGLEUSE and RETIRED items rely on TTL alone."
     }
   },
   "item_schemas": {
@@ -124,6 +176,56 @@
       "attributes": {
         "expires_at": "N (epoch seconds; evaluated by both claim operations)",
         "ttl": "N (epoch seconds, DynamoDB TTL)"
+      }
+    },
+    "AuthTransaction": {
+      "pk": "AUTH_TX#<tx_id>",
+      "sk": "AUTH_TX",
+      "description": "One in-flight OAuth 2.1 browser authorization (pending_upstream -> exchanging -> awaiting_consent). No GSI keys. Holds only digests of the upstream state, upstream nonce, and consent nonce; never raw values. Reaped by TTL from expires_at and by the cleanup sweep.",
+      "attributes": {
+        "tx_id": "S",
+        "state": "S (\"pending_upstream\" | \"exchanging\" | \"awaiting_consent\")",
+        "upstream_provider": "S",
+        "upstream_state_hash": "S (SHA-256 hex)",
+        "upstream_nonce_hash": "S (SHA-256 hex)",
+        "client_id": "S",
+        "client_name": "S",
+        "client_uri": "S (optional)",
+        "logo_uri": "S (optional)",
+        "redirect_uri": "S",
+        "code_challenge": "S (PKCE S256)",
+        "resource": "S",
+        "requested_scopes": "L of S",
+        "client_state": "S (optional)",
+        "user_id": "S (set on awaiting_consent)",
+        "email": "S (optional)",
+        "display_name": "S (optional)",
+        "nonce_hash": "S (SHA-256 hex; set on awaiting_consent)",
+        "created_at": "S (ISO 8601)",
+        "expires_at": "N (epoch seconds; evaluated by every transition)",
+        "ttl": "N (epoch seconds, DynamoDB TTL; tracks expires_at)"
+      }
+    },
+    "AuthorizationCode": {
+      "pk": "AUTH_CODE#<code_hash>",
+      "sk": "AUTH_CODE",
+      "description": "Single-use OAuth 2.1 authorization code keyed by the SHA-256 digest of the raw code (never stored). Retained after first redemption until retain_until for replay detection. No GSI keys.",
+      "attributes": {
+        "code_hash": "S (SHA-256 hex)",
+        "family_id": "S",
+        "user_id": "S",
+        "client_id": "S",
+        "client_name": "S",
+        "redirect_uri": "S",
+        "resource": "S",
+        "scopes": "L of S (sorted, deduplicated)",
+        "code_challenge": "S (PKCE S256)",
+        "provider": "S",
+        "created_at": "S (ISO 8601)",
+        "expires_at": "N (epoch seconds; redemption deadline)",
+        "consumed_at": "S (ISO 8601; absent until first redemption)",
+        "retain_until": "N (epoch seconds; reap deadline, extended on redemption)",
+        "ttl": "N (epoch seconds, DynamoDB TTL; tracks retain_until)"
       }
     }
   }
