@@ -18,6 +18,10 @@ pub struct TokenResponse {
     pub token_type: String,
     /// Seconds until expiry
     pub expires_in: u64,
+    /// Space-delimited granted scopes. Present on `oauth_client` responses
+    /// with a non-empty scope set; omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 impl std::fmt::Debug for TokenResponse {
@@ -30,6 +34,7 @@ impl std::fmt::Debug for TokenResponse {
             )
             .field("token_type", &self.token_type)
             .field("expires_in", &self.expires_in)
+            .field("scope", &self.scope)
             .finish()
     }
 }
@@ -53,6 +58,13 @@ pub struct AccessTokenClaims {
     pub sid: String,
     pub iat: u64,
     pub exp: u64,
+    /// OAuth 2.1 client identifier; present on `oauth_client` tokens only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// Space-delimited granted scopes; present on `oauth_client` tokens with a
+    /// non-empty scope set only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     /// Merged: config template claims + user.claims
     #[serde(flatten)]
     pub custom: HashMap<String, Value>,
@@ -113,6 +125,7 @@ mod tests {
             refresh_token: Some(Secret::new("minted-refresh-token".to_string())),
             token_type: "Bearer".to_string(),
             expires_in: 900,
+            scope: None,
         }
     }
 
@@ -151,6 +164,7 @@ mod tests {
             refresh_token: None,
             token_type: "Bearer".to_string(),
             expires_in: 900,
+            scope: None,
         };
 
         let serialized = serde_json::to_value(&response).expect("serialize token response");

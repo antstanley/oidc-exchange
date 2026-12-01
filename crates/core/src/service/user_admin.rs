@@ -3,8 +3,9 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::domain::{
-    clamp_admin_page_limit, session_id_for_family, AdminMutationKind, AuditEvent, AuditOutcome,
-    ClientAddr, NewUser, OperatorPrincipal, SecurityEvent, SessionSummary, User, UserPage,
+    clamp_admin_page_limit, normalize_scope_tokens, scopes_subset, session_id_for_family,
+    AdminMutationKind, AuditEvent, AuditOutcome, ClientAddr, NarrowSessionScopesRequest, NewUser,
+    OperatorPrincipal, ScopeError, SecurityEvent, SessionKind, SessionSummary, User, UserPage,
     UserPatch, UserStatus, DEFAULT_ADMIN_PAGE_SIZE, MAX_ADMIN_PAGE_SIZE,
 };
 use crate::error::{Error, Result};
@@ -20,6 +21,15 @@ const SESSION_ID_DETAIL_KEY: &str = "session_id";
 /// `detail` key carrying the removed-session count in a bulk revocation audit
 /// event.
 const SESSIONS_REVOKED_DETAIL_KEY: &str = "sessions_revoked";
+
+/// `detail` key carrying the `session_kind` filter of a filtered bulk
+/// revocation audit event (omitted when unfiltered).
+const SESSION_KIND_DETAIL_KEY: &str = "session_kind";
+
+/// Attempts `admin_narrow_user_session_scopes` makes before reporting
+/// `Conflict` when concurrent rotations or narrowings keep winning the
+/// compare-and-swap.
+pub const MAX_SCOPE_NARROWING_ATTEMPTS: usize = 5;
 
 /// Key under which the claims-mutation operation name (`set_claims` /
 /// `merge_claims` / `clear_claims`) is recorded in a `UserUpdated` audit
@@ -127,11 +137,12 @@ impl AppService {
             .session_repo
             .list_live_sessions(user_id, chrono::Utc::now(), MAX_LISTED_SESSIONS)
             .await?;
+        let default_audience = self.config.token.audience.as_str();
         Ok(Some(
             sessions
                 .iter()
                 .filter(|s| !s.family_id.is_empty())
-                .map(SessionSummary::from)
+                .map(|s| SessionSummary::from_session(s, default_audience))
                 .collect(),
         ))
     }
@@ -201,17 +212,27 @@ impl AppService {
         self.emit_admin_mutation_with_detail(event).await
     }
 
-    /// Revoke every live session of `user_id` and return how many were
-    /// removed. The user stays active. Emits the operator-attributed
-    /// `AllSessionsRevoked` event with `detail.sessions_revoked`, including
-    /// when the count is zero.
+    /// Revoke the live sessions of `user_id` and return how many were
+    /// removed: every family when `session_kind` is `None`, or only families
+    /// of that kind (preserving the other kind) when it is `Some`. The user
+    /// stays active. Emits the operator-attributed `AllSessionsRevoked` event
+    /// with `detail.sessions_revoked`, including when the count is zero, and
+    /// `detail.session_kind` when filtered.
     pub async fn admin_revoke_user_sessions(
         &self,
         operator: &OperatorPrincipal,
         user_id: &str,
+        session_kind: Option<SessionKind>,
     ) -> Result<u64> {
         let user = self.load_live_user(user_id).await?;
-        let revoked = self.session_repo.revoke_all_user_sessions(user_id).await?;
+        let revoked = match session_kind {
+            None => self.session_repo.revoke_all_user_sessions(user_id).await?,
+            Some(kind) => {
+                self.session_repo
+                    .revoke_user_sessions_by_kind(user_id, kind)
+                    .await?
+            }
+        };
 
         let mut event = attributed(
             SecurityEvent::AdminMutation {
@@ -230,8 +251,145 @@ impl AppService {
             SESSIONS_REVOKED_DETAIL_KEY.to_string(),
             Value::from(revoked),
         );
+        if let Some(kind) = session_kind {
+            event.detail.insert(
+                SESSION_KIND_DETAIL_KEY.to_string(),
+                Value::from(kind.as_str()),
+            );
+        }
         self.emit_admin_mutation_with_detail(event).await?;
         Ok(revoked)
+    }
+
+    /// Permanently narrow the granted scopes of one live `oauth_client`
+    /// session family of `user_id`, returning the updated summary.
+    ///
+    /// The requested scopes are validated (RFC 6749 §3.3, at most 64),
+    /// deduplicated, and sorted before any store read. The session id is
+    /// resolved among the user's listed sessions (`NotFound` when absent or
+    /// another user's); a `first_party` session or a scope not already
+    /// granted is `InvalidRequest`. A request equal to the current scopes is
+    /// an accepted no-op that writes and audits nothing. Otherwise the write
+    /// is a compare-and-swap on the scopes the subset check ran against,
+    /// retried (re-resolving and re-checking) up to
+    /// [`MAX_SCOPE_NARROWING_ATTEMPTS`] times when a concurrent rotation,
+    /// revocation, or narrowing wins; exhaustion is `Conflict`. On success
+    /// emits the operator-attributed `SessionScopesNarrowed` event. The write
+    /// is not rolled back if that mandatory emit then fails under enforce
+    /// durability — the fail-safe direction; a repeat is a no-op.
+    pub async fn admin_narrow_user_session_scopes(
+        &self,
+        operator: &OperatorPrincipal,
+        user_id: &str,
+        session_id: &str,
+        request: &NarrowSessionScopesRequest,
+    ) -> Result<SessionSummary> {
+        let new_scopes = normalize_scope_tokens(&request.scopes).map_err(|err| match err {
+            ScopeError::TooMany => Error::InvalidRequest {
+                reason: "too many scopes".to_string(),
+            },
+            ScopeError::Malformed => Error::InvalidRequest {
+                reason: "malformed scope".to_string(),
+            },
+        })?;
+        let user = self.load_live_user(user_id).await?;
+        let default_audience = self.config.token.audience.as_str();
+        let not_found = || Error::NotFound {
+            detail: "session not found".to_string(),
+        };
+
+        for _ in 0..MAX_SCOPE_NARROWING_ATTEMPTS {
+            let sessions = self
+                .session_repo
+                .list_live_sessions(user_id, chrono::Utc::now(), MAX_LISTED_SESSIONS)
+                .await?;
+            let live = sessions
+                .into_iter()
+                .filter(|s| !s.family_id.is_empty())
+                .find(|s| session_id_for_family(&s.family_id) == session_id)
+                .ok_or_else(not_found)?;
+            if live.session_kind != SessionKind::OauthClient {
+                return Err(Error::InvalidRequest {
+                    reason: "only oauth_client session scopes can be narrowed".to_string(),
+                });
+            }
+            let current_scopes = live.scopes.clone();
+            if !scopes_subset(&new_scopes, &current_scopes) {
+                return Err(Error::InvalidRequest {
+                    reason: "scopes can only be narrowed, not added".to_string(),
+                });
+            }
+            if new_scopes == current_scopes {
+                return Ok(SessionSummary::from_session(&live, default_audience));
+            }
+
+            let swapped = self
+                .session_repo
+                .update_session_scopes(
+                    &live.refresh_token_hash,
+                    &live.family_id,
+                    &current_scopes,
+                    &new_scopes,
+                )
+                .await?;
+            if !swapped {
+                // A concurrent rotation, revocation, or narrowing won:
+                // re-resolve and re-check against what is stored now.
+                continue;
+            }
+
+            let mut narrowed = live;
+            narrowed.scopes = new_scopes.clone();
+            let summary = SessionSummary::from_session(&narrowed, default_audience);
+            let removed_scopes: Vec<&String> = current_scopes
+                .iter()
+                .filter(|scope| !new_scopes.contains(scope))
+                .collect();
+
+            let mut event = attributed(
+                SecurityEvent::AdminMutation {
+                    kind: AdminMutationKind::SessionScopesNarrowed,
+                }
+                .into_audit_event(
+                    AuditOutcome::Success,
+                    Some(user.id.clone()),
+                    Some(user.provider.clone()),
+                    ClientAddr::Unknown,
+                    None,
+                ),
+                operator,
+            );
+            event.detail.insert(
+                SESSION_ID_DETAIL_KEY.to_string(),
+                Value::String(summary.id.clone()),
+            );
+            event.detail.insert(
+                "audience".to_string(),
+                Value::String(summary.audience.clone()),
+            );
+            if let Some(client_id) = &summary.client_id {
+                event
+                    .detail
+                    .insert("client_id".to_string(), Value::String(client_id.clone()));
+            }
+            event.detail.insert(
+                "previous_scopes".to_string(),
+                Value::from(current_scopes.clone()),
+            );
+            event
+                .detail
+                .insert("new_scopes".to_string(), Value::from(new_scopes.clone()));
+            event.detail.insert(
+                "removed_scopes".to_string(),
+                Value::from(removed_scopes.into_iter().cloned().collect::<Vec<String>>()),
+            );
+            self.emit_admin_mutation_with_detail(event).await?;
+            return Ok(summary);
+        }
+
+        Err(Error::Conflict {
+            detail: "session scopes changed concurrently; retry budget exhausted".to_string(),
+        })
     }
 
     /// Fetch the user (missing id -> `Error::NotFound`), validate any status

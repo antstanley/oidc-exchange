@@ -281,6 +281,11 @@ pub fn item_to_session(item: &HashMap<String, AttributeValue>) -> Result<Session
             None => None,
         },
         created_at: parse_datetime(&get_s(item, "created_at")?)?,
+        session_kind: Default::default(),
+        audience: String::new(),
+        client_id: None,
+        client_name: None,
+        scopes: Vec::new(),
     })
 }
 
@@ -362,6 +367,7 @@ pub fn item_to_retired(item: &HashMap<String, AttributeValue>) -> Result<Retired
         successor_hash: get_s(item, "successor_hash")?,
         retired_at: parse_datetime(&get_s(item, "retired_at")?)?,
         expires_at: parse_datetime(&get_s(item, "expires_at")?)?,
+        session_kind: Default::default(),
     })
 }
 
@@ -678,6 +684,11 @@ mod tests {
             ip_address: Some("127.0.0.1".to_string()),
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         }
     }
 
@@ -911,6 +922,11 @@ mod tests {
             ip_address: None,
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
 
         let item = session_to_item(&session);
@@ -965,6 +981,7 @@ mod tests {
             successor_hash: "sha256_live_gen1".to_string(),
             retired_at: now,
             expires_at: now + chrono::Duration::hours(24),
+            session_kind: Default::default(),
         }
     }
 

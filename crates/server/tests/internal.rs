@@ -1146,6 +1146,11 @@ async fn seed_user_with_session(
         ip_address: Some("203.0.113.9".into()),
         location: SessionLocation::new(Some("Cape Town".into()), None, Some("ZA".into())),
         created_at: chrono::Utc::now(),
+        session_kind: Default::default(),
+        audience: String::new(),
+        client_id: None,
+        client_name: None,
+        scopes: Vec::new(),
     };
     repo.store_refresh_token(&session).await.expect("store");
     (user.id, session)
@@ -1207,9 +1212,15 @@ async fn list_sessions_returns_summaries_without_credentials() {
         json!({"city": "Cape Town", "country": "ZA"})
     );
     assert!(entry["created_at"].is_string() && entry["expires_at"].is_string());
+    // A first-party family reports the current `[token].audience` and no
+    // OAuth binding.
+    assert_eq!(entry["session_kind"], "first_party");
+    assert!(!entry["audience"].as_str().unwrap().is_empty());
+    assert!(entry["client_id"].is_null() && entry["client_name"].is_null());
+    assert_eq!(entry["scopes"], json!([]));
     oidc_exchange_test_utils::session_list_contract::assert_listing_contract(&body);
     let keys: Vec<&String> = entry.as_object().unwrap().keys().collect();
-    assert_eq!(keys.len(), 7, "only the SessionSummary fields: {keys:?}");
+    assert_eq!(keys.len(), 12, "only the SessionSummary fields: {keys:?}");
 
     // No JSON value in the listing equals (or contains) any stored credential.
     let serialized = body.to_string();
@@ -1285,6 +1296,11 @@ async fn seed_extra_session(
         ip_address: None,
         location: None,
         created_at: chrono::Utc::now(),
+        session_kind: Default::default(),
+        audience: String::new(),
+        client_id: None,
+        client_name: None,
+        scopes: Vec::new(),
     };
     repo.store_refresh_token(&session).await.expect("store");
     session

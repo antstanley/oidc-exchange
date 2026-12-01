@@ -353,6 +353,7 @@ fn retirement_record(
             reuse_retention_secs,
             replacement.expires_at,
         ),
+        session_kind: Default::default(),
     }
 }
 
@@ -2176,6 +2177,24 @@ impl SessionRepository for DynamoRepository {
         })
     }
 
+    async fn revoke_user_sessions_by_kind(
+        &self,
+        _user_id: &str,
+        _session_kind: oidc_exchange_core::domain::SessionKind,
+    ) -> Result<u64> {
+        todo!("multi-audience: revoke_user_sessions_by_kind")
+    }
+
+    async fn update_session_scopes(
+        &self,
+        _token_hash: &oidc_exchange_core::Secret<String>,
+        _family_id: &str,
+        _expected_scopes: &[String],
+        _new_scopes: &[String],
+    ) -> Result<bool> {
+        todo!("multi-audience: update_session_scopes")
+    }
+
     #[instrument(skip(self, key))]
     async fn put_single_use(&self, key: &str, expires_at: chrono::DateTime<Utc>) -> Result<bool> {
         assert!(!key.is_empty(), "single-use key must be non-empty");
@@ -2670,6 +2689,11 @@ mod tests {
             ip_address: Some("10.0.0.1".to_string()),
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
 
         // Store session
@@ -2711,6 +2735,11 @@ mod tests {
             ip_address: None,
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
         repo.store_refresh_token(&session2)
             .await
@@ -3910,6 +3939,11 @@ mod tests {
             ip_address: None,
             location: None,
             created_at: Utc::now(),
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
         repo.store_refresh_token(&session_for("cache_hash_a".to_string()))
             .await
@@ -4206,6 +4240,11 @@ mod tests {
             location: None,
             created_at: base,
             generation: 0,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
 
         let won = repo

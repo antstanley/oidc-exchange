@@ -1,8 +1,14 @@
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-use crate::domain::{is_valid_family_id, AuditFailure, AuditOutcome, ClientAddr, SecurityEvent};
+use chrono::Utc;
+
+use crate::domain::{
+    is_valid_family_id, is_valid_session_id, session_id_for_family, AuditFailure, AuditOutcome,
+    ClientAddr, SecurityEvent, SessionKind,
+};
 use crate::error::Result;
+use crate::service::user_admin::MAX_LISTED_SESSIONS;
 use crate::service::AppService;
 
 /// Length in hex characters of a SHA-256 digest (32 bytes -> 64 hex chars).
@@ -61,10 +67,15 @@ impl AppService {
         }
     }
 
-    /// Validate once through the first-party validator, then revoke exactly
-    /// the one session family the token's `sid` names. The token's `sub` is
-    /// never consulted for authority: a stateless access token is not a
-    /// session credential for its whole subject.
+    /// Validate once through the access-token validator, then revoke exactly
+    /// the one session family the token's `sid` names: a `fam_…` family id on
+    /// a first-party token, or an opaque `ses_…` id on an OAuth client token,
+    /// resolved among the subject's 50 newest live families (the
+    /// `list_live_sessions` window shared with the admin API). The token's
+    /// `sub` only scopes that lookup and is never authority on its own: a
+    /// stateless access token is not a session credential for its whole
+    /// subject, so the subject's other families — across all audiences — are
+    /// untouched.
     async fn revoke_access_token(
         &self,
         request: &RevokeRequest,
@@ -85,20 +96,52 @@ impl AppService {
             "revoke: validated access token must carry a non-empty sid"
         );
 
-        // A validated token whose `sid` is not a well-formed family id cannot
-        // name a family (a pre-rotation legacy token whose sentinel family is
-        // empty, or an interim hash-form sid): reject audibly, mutate
-        // nothing.
-        if !is_valid_family_id(&claims.sid) {
-            return self.emit_revoke_rejection(client_addr, user_agent).await;
-        }
-
-        let family_id = claims.sid;
         let user_id = claims.sub;
         assert!(
             !user_id.is_empty(),
             "revoke: verified token sub claim must not be empty"
         );
+
+        // Resolve the family the token names, by audience. A first-party
+        // token carries the family id directly; an OAuth client token carries
+        // the opaque `ses_…` id, resolved among the subject's live families.
+        // Anything else (a pre-rotation hash-form sid, a malformed id, or no
+        // matching live family) is rejected audibly and mutates nothing.
+        let family_id = if claims.aud == self.config.token.audience.as_str() {
+            if !is_valid_family_id(&claims.sid) {
+                return self.emit_revoke_rejection(client_addr, user_agent).await;
+            }
+            claims.sid
+        } else if self
+            .config
+            .oauth21
+            .find_resource_by_uri(&claims.aud)
+            .is_some()
+        {
+            if !is_valid_session_id(&claims.sid) {
+                return self.emit_revoke_rejection(client_addr, user_agent).await;
+            }
+            let live = self
+                .session_repo
+                .list_live_sessions(&user_id, Utc::now(), MAX_LISTED_SESSIONS)
+                .await?;
+            let found = live.into_iter().find(|s| {
+                !s.family_id.is_empty()
+                    && s.session_kind == SessionKind::OauthClient
+                    && session_id_for_family(&s.family_id) == claims.sid
+                    && s.audience == claims.aud
+            });
+            match found {
+                Some(session) => session.family_id,
+                None => return self.emit_revoke_rejection(client_addr, user_agent).await,
+            }
+        } else {
+            // `validate_access_token` admits only the audiences above; a
+            // configuration change between validation and here is the only
+            // way to arrive, and it names nothing revocable.
+            return self.emit_revoke_rejection(client_addr, user_agent).await;
+        };
+        assert!(is_valid_family_id(&family_id));
 
         let sessions_revoked = self.session_repo.revoke_family(&family_id).await?;
 

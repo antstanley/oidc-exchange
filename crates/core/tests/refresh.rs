@@ -353,6 +353,9 @@ async fn refresh_unknown_token_under_default_threshold_emits_nothing() {
         client_addr: oidc_exchange_core::domain::ClientAddr::Peer("203.0.113.20".parse().unwrap()),
         user_agent: Some("test-agent/1.0".to_string()),
         device_id: None,
+        resource: None,
+        client_id: None,
+        scope: None,
     };
     svc.refresh(request)
         .await
@@ -394,6 +397,9 @@ async fn refresh_unknown_token_under_debug_threshold_emits_validation_failed() {
         client_addr: oidc_exchange_core::domain::ClientAddr::Peer("203.0.113.21".parse().unwrap()),
         user_agent: Some("test-agent/2.0".to_string()),
         device_id: None,
+        resource: None,
+        client_id: None,
+        scope: None,
     };
     svc.refresh(request)
         .await
@@ -512,6 +518,9 @@ async fn refresh_suspended_user_emits_user_suspended_event() {
         client_addr: oidc_exchange_core::domain::ClientAddr::Peer("203.0.113.22".parse().unwrap()),
         user_agent: Some("test-agent/3.0".to_string()),
         device_id: None,
+        resource: None,
+        client_id: None,
+        scope: None,
     };
     svc2.refresh(request)
         .await
@@ -559,6 +568,9 @@ async fn refresh_success_emits_token_refresh_event() {
         client_addr: oidc_exchange_core::domain::ClientAddr::Peer("203.0.113.23".parse().unwrap()),
         user_agent: Some("test-agent/4.0".to_string()),
         device_id: None,
+        resource: None,
+        client_id: None,
+        scope: None,
     };
     svc2.refresh(request).await.expect("refresh should succeed");
 
@@ -629,6 +641,9 @@ async fn rotation_replaces_generation_and_inherits_family_metadata() {
             ),
             user_agent: Some("rotation-agent/1.0".to_string()),
             device_id: original.device_id.clone(),
+            resource: None,
+            client_id: None,
+            scope: None,
         })
         .await
         .expect("rotation should succeed");
@@ -996,6 +1011,26 @@ async fn concurrent_loser_refuses_without_revocation_or_alarm() {
         async fn revoke_all_user_sessions(&self, user_id: &str) -> Result<u64> {
             self.inner.revoke_all_user_sessions(user_id).await
         }
+        async fn revoke_user_sessions_by_kind(
+            &self,
+            user_id: &str,
+            session_kind: oidc_exchange_core::domain::SessionKind,
+        ) -> Result<u64> {
+            self.inner
+                .revoke_user_sessions_by_kind(user_id, session_kind)
+                .await
+        }
+        async fn update_session_scopes(
+            &self,
+            token_hash: &oidc_exchange_core::Secret<String>,
+            family_id: &str,
+            expected_scopes: &[String],
+            new_scopes: &[String],
+        ) -> Result<bool> {
+            self.inner
+                .update_session_scopes(token_hash, family_id, expected_scopes, new_scopes)
+                .await
+        }
         async fn list_live_sessions(
             &self,
             user_id: &str,
@@ -1192,6 +1227,11 @@ async fn legacy_row_first_redemption_mints_family_without_retirement_record() {
         ip_address: None,
         location: None,
         created_at: Utc::now(),
+        session_kind: Default::default(),
+        audience: String::new(),
+        client_id: None,
+        client_name: None,
+        scopes: Vec::new(),
     };
     repo.store_refresh_token(&legacy)
         .await
@@ -1372,6 +1412,26 @@ async fn missing_user_is_refused_before_any_write() {
         }
         async fn revoke_all_user_sessions(&self, user_id: &str) -> Result<u64> {
             self.inner.revoke_all_user_sessions(user_id).await
+        }
+        async fn revoke_user_sessions_by_kind(
+            &self,
+            user_id: &str,
+            session_kind: oidc_exchange_core::domain::SessionKind,
+        ) -> Result<u64> {
+            self.inner
+                .revoke_user_sessions_by_kind(user_id, session_kind)
+                .await
+        }
+        async fn update_session_scopes(
+            &self,
+            token_hash: &oidc_exchange_core::Secret<String>,
+            family_id: &str,
+            expected_scopes: &[String],
+            new_scopes: &[String],
+        ) -> Result<bool> {
+            self.inner
+                .update_session_scopes(token_hash, family_id, expected_scopes, new_scopes)
+                .await
         }
         async fn list_live_sessions(
             &self,

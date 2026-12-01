@@ -82,6 +82,8 @@ fn oauth_error_response(status: StatusCode, body: ErrorResponse, error_code: &st
             "invalid_request" => "invalid_request",
             "invalid_grant" => "invalid_grant",
             "invalid_token" => "invalid_token",
+            "invalid_target" => "invalid_target",
+            "invalid_scope" => "invalid_scope",
             "unsupported_grant_type" => "unsupported_grant_type",
             "access_denied" => "access_denied",
             "not_found" => "not_found",
@@ -149,6 +151,16 @@ fn map_domain_error_inner(err: &Error) -> (StatusCode, String, String) {
             StatusCode::BAD_REQUEST,
             "invalid_request".to_string(),
             reason.clone(),
+        ),
+        Error::InvalidTarget { .. } => (
+            StatusCode::BAD_REQUEST,
+            "invalid_target".to_string(),
+            description_for(err),
+        ),
+        Error::InvalidScope { .. } => (
+            StatusCode::BAD_REQUEST,
+            "invalid_scope".to_string(),
+            description_for(err),
         ),
         Error::UnknownProvider { .. } => (
             StatusCode::BAD_REQUEST,

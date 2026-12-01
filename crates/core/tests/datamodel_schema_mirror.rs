@@ -31,6 +31,7 @@ fn all_event_types() -> Vec<AuditEventType> {
         TokenRevocation,
         SessionRevoked,
         AllSessionsRevoked,
+        SessionScopesNarrowed,
         UserCreated,
         UserUpdated,
         UserSuspended,
@@ -48,11 +49,26 @@ fn all_event_types() -> Vec<AuditEventType> {
     ];
     for variant in &all {
         match variant {
-            TokenExchange | TokenRefresh | TokenRevocation | SessionRevoked
-            | AllSessionsRevoked | UserCreated | UserUpdated | UserSuspended | UserDeleted
-            | ValidationFailed | RegistrationDenied | ProviderError | Unauthorized
-            | ThrottleExceeded | RefreshTokenReuse | MissingCredential | InvalidCredential
-            | NotConfigured | StoreError => {}
+            TokenExchange
+            | TokenRefresh
+            | TokenRevocation
+            | SessionRevoked
+            | AllSessionsRevoked
+            | SessionScopesNarrowed
+            | UserCreated
+            | UserUpdated
+            | UserSuspended
+            | UserDeleted
+            | ValidationFailed
+            | RegistrationDenied
+            | ProviderError
+            | Unauthorized
+            | ThrottleExceeded
+            | RefreshTokenReuse
+            | MissingCredential
+            | InvalidCredential
+            | NotConfigured
+            | StoreError => {}
         }
     }
     all

@@ -8,9 +8,9 @@ use sha2::{Digest, Sha256};
 
 use crate::config::MAX_REFRESH_ROTATION_GRACE_SECS;
 use crate::domain::{
-    is_valid_family_id, new_family_id, AuditEventType, AuditFailure, AuditOutcome, AuditSeverity,
-    AuthenticationKind, ClientAddr, RefreshResolution, SecurityEvent, Session, TokenResponse,
-    UserStatus,
+    is_valid_family_id, new_family_id, parse_scope_list, scopes_subset, AuditEventType,
+    AuditFailure, AuditOutcome, AuditSeverity, AuthenticationKind, ClientAddr, RefreshResolution,
+    SecurityEvent, Session, SessionKind, TokenResponse, UserStatus,
 };
 use crate::error::{Error, Result};
 use crate::service::{create_audit_event, AppService};
@@ -51,7 +51,26 @@ pub struct RefreshRequest {
     /// Client-supplied device identifier (`X-Device-Id`), extracted by the
     /// server's audit-context middleware.
     pub device_id: Option<String>,
+    /// RFC 8707 resource indicator. When present it must equal the family's
+    /// bound audience exactly.
+    pub resource: Option<String>,
+    /// OAuth 2.1 client identifier: required (and must match) for an
+    /// `oauth_client` family, refused for a `first_party` family.
+    pub client_id: Option<String>,
+    /// Space-delimited requested scopes (RFC 6749 §6): narrows only the
+    /// minted access token, never the family's stored grant.
+    pub scope: Option<String>,
 }
+
+/// Static reasons for the binding refusals of refresh step 5. Each is an
+/// internal diagnostic only; the client sees the error variant's fixed
+/// description.
+const RESOURCE_MISMATCH_REASON: &str = "resource does not match the session audience";
+const RESOURCE_REMOVED_REASON: &str = "session resource profile is not configured";
+const CLIENT_ID_FORBIDDEN_REASON: &str = "client_id is not accepted for a first-party session";
+const CLIENT_ID_MISMATCH_REASON: &str = "client_id does not match the session client";
+const SCOPE_MALFORMED_REASON: &str = "malformed scope parameter";
+const SCOPE_EXCEEDS_REASON: &str = "requested scope exceeds the grantable scopes";
 
 impl AppService {
     /// Redeem a refresh token.
@@ -241,6 +260,102 @@ impl AppService {
         Err(err)
     }
 
+    /// Step 5: audience, client, resource, and scope binding, evaluated before
+    /// any user lookup or store write. Returns the effective scopes for the
+    /// minted access token. Every refusal emits the mandatory
+    /// `AuthenticationFailed` security event (`ValidationFailed` at Warning)
+    /// and never rotates the family.
+    async fn check_refresh_binding(
+        &self,
+        session: &Session,
+        request: &RefreshRequest,
+    ) -> Result<Vec<String>> {
+        match self.evaluate_refresh_binding(session, request) {
+            Ok(effective_scopes) => Ok(effective_scopes),
+            Err(err) => {
+                self.emit_security_event(
+                    SecurityEvent::AuthenticationFailed,
+                    AuditOutcome::Failure(AuditFailure::AuthenticationFailed),
+                    Some(session.user_id.clone()),
+                    None,
+                    request.client_addr.clone(),
+                    request.user_agent.clone(),
+                )
+                .await?;
+                Err(err)
+            }
+        }
+    }
+
+    /// The pure decision behind [`Self::check_refresh_binding`].
+    fn evaluate_refresh_binding(
+        &self,
+        session: &Session,
+        request: &RefreshRequest,
+    ) -> Result<Vec<String>> {
+        let family_audience = session.effective_audience(self.config.token.audience.as_str());
+        if request
+            .resource
+            .as_deref()
+            .is_some_and(|resource| resource != family_audience)
+        {
+            return Err(Error::InvalidTarget {
+                reason: RESOURCE_MISMATCH_REASON.to_string(),
+            });
+        }
+
+        let grantable_scopes: Vec<String> = match session.session_kind {
+            SessionKind::FirstParty => {
+                if request.client_id.is_some() {
+                    return Err(Error::InvalidGrant {
+                        reason: CLIENT_ID_FORBIDDEN_REASON.to_string(),
+                    });
+                }
+                session.scopes.clone()
+            }
+            SessionKind::OauthClient => {
+                let client_matches = matches!(
+                    (request.client_id.as_deref(), session.client_id.as_deref()),
+                    (Some(presented), Some(bound)) if !bound.is_empty() && presented == bound
+                );
+                if !client_matches {
+                    return Err(Error::InvalidGrant {
+                        reason: CLIENT_ID_MISMATCH_REASON.to_string(),
+                    });
+                }
+                // A profile removed from configuration fails closed; an empty
+                // stored audience (malformed row) can match no profile.
+                let Some((_, resource)) = self.config.oauth21.find_resource_by_uri(family_audience)
+                else {
+                    return Err(Error::InvalidTarget {
+                        reason: RESOURCE_REMOVED_REASON.to_string(),
+                    });
+                };
+                session
+                    .scopes
+                    .iter()
+                    .filter(|scope| resource.scopes.contains(scope))
+                    .cloned()
+                    .collect()
+            }
+        };
+
+        match request.scope.as_deref() {
+            None => Ok(grantable_scopes),
+            Some(raw) => {
+                let requested = parse_scope_list(raw).map_err(|_| Error::InvalidScope {
+                    reason: SCOPE_MALFORMED_REASON.to_string(),
+                })?;
+                if !scopes_subset(&requested, &grantable_scopes) {
+                    return Err(Error::InvalidScope {
+                        reason: SCOPE_EXCEEDS_REASON.to_string(),
+                    });
+                }
+                Ok(requested)
+            }
+        }
+    }
+
     /// Mint the next generation of `live`'s family. The replacement inherits
     /// everything identifying the sign-in — user, provider, device context,
     /// `created_at`, and the absolute `expires_at` — and advances the
@@ -285,6 +400,16 @@ impl AppService {
             user_agent: live.user_agent.clone(),
             ip_address: live.ip_address.clone(),
             location: live.location.clone(),
+            // The family binding is immutable and inherited unchanged; a
+            // first-party audience is written as the current effective value,
+            // which also materializes a legacy empty one.
+            session_kind: live.session_kind,
+            audience: live
+                .effective_audience(self.config.token.audience.as_str())
+                .to_string(),
+            client_id: live.client_id.clone(),
+            client_name: live.client_name.clone(),
+            scopes: live.scopes.clone(),
             created_at: live.created_at,
         };
 
@@ -330,6 +455,10 @@ impl AppService {
                 .await;
         }
 
+        // Audience, client, resource, and scope binding before any user
+        // lookup or write.
+        let effective_scopes = self.check_refresh_binding(&live, request).await?;
+
         // User gates before any write.
         let user = match self.user_repo.get_user_by_id(&live.user_id).await? {
             Some(user) => user,
@@ -362,10 +491,11 @@ impl AppService {
 
         let (raw_token, replacement) = self.mint_replacement(&live)?;
 
-        // One atomic compare-and-swap conditioned on the live generation.
-        // A `false` return means a concurrent redemption won: refuse without
-        // revoking or alarming — the winner holds the replacement, and the
-        // loser's retry lands on the grace path.
+        // One atomic compare-and-swap conditioned on the live generation and
+        // its stored scopes. A `false` return means a concurrent redemption
+        // or scope narrowing won: refuse without revoking or alarming — on a
+        // redemption the loser's retry lands on the grace path; on a
+        // narrowing the retry reads the narrowed scopes.
         let won = self
             .session_repo
             .rotate_refresh_token(live.refresh_token_hash.expose(), &replacement)
@@ -382,23 +512,19 @@ impl AppService {
 
         // The sid names the family this rotation just served — the mint
         // postcondition guarantees it is well-formed here.
-        let family_id_for_sid = &replacement.family_id;
-        debug_assert!(is_valid_family_id(family_id_for_sid));
-        let (access_token, expires_in) = self.build_access_token(&user, family_id_for_sid).await?;
-        self.audit_successful_refresh(
-            &user.id,
-            &replacement.family_id,
-            replacement.generation,
-            via_grace,
-            request,
-        )
-        .await?;
+        debug_assert!(is_valid_family_id(&replacement.family_id));
+        let (access_token, expires_in) = self
+            .build_access_token(&user, &replacement, &effective_scopes)
+            .await?;
+        self.audit_successful_refresh(&user.id, &replacement, via_grace, request)
+            .await?;
 
         Ok(TokenResponse {
             access_token,
             refresh_token: Some(crate::secret::Secret::new(raw_token)),
             token_type: "Bearer".to_string(),
             expires_in,
+            scope: response_scope(&replacement, &effective_scopes),
         })
     }
 
@@ -438,6 +564,9 @@ impl AppService {
                 .await;
         }
 
+        // Binding checks are enforced identically with rotation disabled.
+        let effective_scopes = self.check_refresh_binding(&session, request).await?;
+
         let user = match self.user_repo.get_user_by_id(&session.user_id).await? {
             Some(user) => user,
             None => {
@@ -472,54 +601,60 @@ impl AppService {
         // minting a family would be rotation work, which this switch is off,
         // so the token is issued with an unusable sid and fails closed at
         // consumption time — the same posture as any hash-form sid.
-        let family_id_for_sid = &session.family_id;
-        debug_assert!(family_id_for_sid.is_empty() || is_valid_family_id(family_id_for_sid));
-        let (access_token, expires_in) = self.build_access_token(&user, family_id_for_sid).await?;
-        self.audit_successful_refresh(
-            &user.id,
-            &session.family_id,
-            session.generation,
-            false,
-            request,
-        )
-        .await?;
+        debug_assert!(session.family_id.is_empty() || is_valid_family_id(&session.family_id));
+        let (access_token, expires_in) = self
+            .build_access_token(&user, &session, &effective_scopes)
+            .await?;
+        self.audit_successful_refresh(&user.id, &session, false, request)
+            .await?;
 
         Ok(TokenResponse {
             access_token,
             refresh_token: None,
             token_type: "Bearer".to_string(),
             expires_in,
+            scope: response_scope(&session, &effective_scopes),
         })
     }
 
     /// Emit the successful-refresh audit: `TokenRefresh` at Info with
-    /// `detail {family_id, generation, grace}`. No token hash appears here —
-    /// family and generation are enough to correlate redemptions of one
-    /// credential chain.
+    /// `detail {family_id, generation, grace, session_kind, audience}` plus
+    /// `client_id` when present. No token hash appears here — family and
+    /// generation are enough to correlate redemptions of one credential
+    /// chain.
     async fn audit_successful_refresh(
         &self,
         user_id: &str,
-        family_id: &str,
-        generation: u32,
+        session: &Session,
         via_grace: bool,
         request: &RefreshRequest,
     ) -> Result<()> {
+        let family_id = session.family_id.as_str();
         assert!(!user_id.is_empty(), "audit needs a real actor");
         assert!(
             family_id.is_empty() || is_valid_family_id(family_id),
             "audit detail carries the session family id, got {family_id:?}"
         );
 
-        let detail = HashMap::from([
+        let mut detail = HashMap::from([
             ("family_id".to_string(), Value::from(family_id)),
-            ("generation".to_string(), Value::from(generation)),
+            ("generation".to_string(), Value::from(session.generation)),
             ("grace".to_string(), Value::from(via_grace)),
+            (
+                "session_kind".to_string(),
+                Value::from(session.session_kind.as_str()),
+            ),
+            (
+                "audience".to_string(),
+                Value::from(session.effective_audience(self.config.token.audience.as_str())),
+            ),
         ]);
+        if let Some(client_id) = &session.client_id {
+            detail.insert("client_id".to_string(), Value::from(client_id.as_str()));
+        }
         // Refresh success is a security outcome: emit on the mandatory channel,
         // finally constructing the long-mapped
         // `AuthenticationSucceeded { kind: Refresh }` arm (`domain/audit.rs`).
-        // Rendered `TokenRefresh` at Info with `{family_id, generation, grace}`
-        // as before; only the channel changes.
         self.emit_security_event_with_detail(
             SecurityEvent::AuthenticationSucceeded {
                 kind: AuthenticationKind::Refresh,
@@ -533,4 +668,12 @@ impl AppService {
         )
         .await
     }
+}
+
+/// `TokenResponse.scope`: the space-joined effective scopes for an
+/// `oauth_client` response with a non-empty set; `None` otherwise (RFC 6749
+/// §3.3 forbids an empty scope value).
+fn response_scope(session: &Session, effective_scopes: &[String]) -> Option<String> {
+    (session.session_kind == SessionKind::OauthClient && !effective_scopes.is_empty())
+        .then(|| effective_scopes.join(" "))
 }

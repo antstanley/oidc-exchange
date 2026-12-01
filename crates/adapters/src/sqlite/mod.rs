@@ -374,6 +374,11 @@ fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> Result<Session> {
             None => None,
         },
         created_at,
+        session_kind: Default::default(),
+        audience: String::new(),
+        client_id: None,
+        client_name: None,
+        scopes: Vec::new(),
     })
 }
 
@@ -399,6 +404,7 @@ fn row_to_retired(row: &sqlx::sqlite::SqliteRow) -> Result<RetiredRefreshToken> 
         successor_hash: row.get("successor_hash"),
         retired_at: parse_rfc3339(&retired_at_str, "retired_at")?,
         expires_at: parse_rfc3339(&expires_at_str, "expires_at")?,
+        session_kind: Default::default(),
     })
 }
 
@@ -434,6 +440,7 @@ fn retirement_record(
             reuse_retention_secs,
             replacement.expires_at,
         ),
+        session_kind: Default::default(),
     }
 }
 
@@ -1079,6 +1086,24 @@ impl SessionRepository for SqliteRepository {
         Ok(live.rows_affected())
     }
 
+    async fn revoke_user_sessions_by_kind(
+        &self,
+        _user_id: &str,
+        _session_kind: oidc_exchange_core::domain::SessionKind,
+    ) -> Result<u64> {
+        todo!("multi-audience: revoke_user_sessions_by_kind")
+    }
+
+    async fn update_session_scopes(
+        &self,
+        _token_hash: &oidc_exchange_core::Secret<String>,
+        _family_id: &str,
+        _expected_scopes: &[String],
+        _new_scopes: &[String],
+    ) -> Result<bool> {
+        todo!("multi-audience: update_session_scopes")
+    }
+
     #[instrument(skip(self))]
     async fn cleanup_expired_sessions(&self) -> Result<u64> {
         let now_str = Utc::now().to_rfc3339();
@@ -1321,6 +1346,11 @@ mod tests {
             ip_address: Some("10.0.0.1".to_string()),
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
 
         // Store
@@ -1358,6 +1388,11 @@ mod tests {
             ip_address: None,
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
         repo.store_refresh_token(&session2)
             .await
@@ -2079,6 +2114,11 @@ mod tests {
             location: None,
             created_at: base,
             generation: 0,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
 
         let won = repo

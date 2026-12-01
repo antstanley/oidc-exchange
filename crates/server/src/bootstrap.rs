@@ -4132,6 +4132,11 @@ mod postgres_bootstrap_tests {
             ip_address: None,
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
         session_repo.store_refresh_token(&session).await.expect(
             "store_refresh_token must succeed once bootstrap has migrated the session pool",

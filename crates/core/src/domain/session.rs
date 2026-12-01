@@ -56,6 +56,156 @@ pub const SESSION_ID_PREFIX: &str = "ses_";
 /// Domain-separation prefix hashed ahead of the family id.
 const SESSION_ID_DOMAIN: &str = "oidc-exchange/session-id/v1:";
 
+/// Number of unpadded base64url characters after [`SESSION_ID_PREFIX`] in an
+/// opaque session id (16 digest bytes).
+pub const SESSION_ID_BODY_LEN: usize = 22;
+
+/// Whether `id` is a well-formed opaque session identifier:
+/// [`SESSION_ID_PREFIX`] + exactly [`SESSION_ID_BODY_LEN`] unpadded base64url
+/// characters, the shape [`session_id_for_family`] produces.
+pub fn is_valid_session_id(id: &str) -> bool {
+    let Some(body) = id.strip_prefix(SESSION_ID_PREFIX) else {
+        return false;
+    };
+    body.len() == SESSION_ID_BODY_LEN
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Which flow created a session family. Immutable for the family's life.
+///
+/// Rows persisted before the field existed deserialize as
+/// [`SessionKind::FirstParty`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    /// Created by the first-party exchange path; bound to `[token].audience`.
+    #[default]
+    FirstParty,
+    /// Created by an OAuth 2.1 client flow; bound to one
+    /// `[oauth21.resources.<name>].uri`.
+    OauthClient,
+}
+
+impl SessionKind {
+    /// The stable wire/storage spelling (`"first_party"` / `"oauth_client"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FirstParty => "first_party",
+            Self::OauthClient => "oauth_client",
+        }
+    }
+
+    /// Parse the stable spelling; any other value (including `""`) is `None`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "first_party" => Some(Self::FirstParty),
+            "oauth_client" => Some(Self::OauthClient),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SessionKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Longest accepted RFC 6749 §3.3 `scope-token`, in characters.
+pub const MAX_SCOPE_TOKEN_LEN: usize = 128;
+
+/// Most scope tokens accepted in one scope list (request parameter, stored
+/// grant, resource profile, or narrowing request).
+pub const MAX_SCOPES: usize = 64;
+
+/// Why a scope token or list was refused. Each variant carries only a static
+/// description — never the caller-supplied text — so it can travel into an
+/// error `reason` without echoing input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeError {
+    /// A token was empty, too long, or contained a character outside
+    /// `%x21 / %x23-5B / %x5D-7E`; or the list had a leading, trailing, or
+    /// doubled space, or was empty.
+    Malformed,
+    /// More than [`MAX_SCOPES`] tokens.
+    TooMany,
+}
+
+impl ScopeError {
+    /// Static, input-free description.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Malformed => "malformed scope",
+            Self::TooMany => "too many scopes",
+        }
+    }
+}
+
+/// Whether `token` is one RFC 6749 §3.3 `scope-token`
+/// (`1*( %x21 / %x23-5B / %x5D-7E )`) of at most [`MAX_SCOPE_TOKEN_LEN`]
+/// characters.
+pub fn validate_scope_token(token: &str) -> Result<(), ScopeError> {
+    if token.is_empty() || token.len() > MAX_SCOPE_TOKEN_LEN {
+        return Err(ScopeError::Malformed);
+    }
+    let ok = token
+        .bytes()
+        .all(|b| b == 0x21 || (0x23..=0x5B).contains(&b) || (0x5D..=0x7E).contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(ScopeError::Malformed)
+    }
+}
+
+/// Validate every token of an already-split scope list and return it
+/// deduplicated and lexicographically sorted. More than [`MAX_SCOPES`] input
+/// entries is refused before deduplication.
+pub fn normalize_scope_tokens<S: AsRef<str>>(tokens: &[S]) -> Result<Vec<String>, ScopeError> {
+    if tokens.len() > MAX_SCOPES {
+        return Err(ScopeError::TooMany);
+    }
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        validate_scope_token(token.as_ref())?;
+        out.push(token.as_ref().to_string());
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Parse a space-delimited scope parameter under the strict RFC 6749 §3.3
+/// grammar `scope-token *( SP scope-token )`: an empty value, a leading,
+/// trailing, or doubled space, a bad token, or more than [`MAX_SCOPES`]
+/// tokens is refused. Duplicates are accepted and removed; the result is
+/// sorted.
+pub fn parse_scope_list(value: &str) -> Result<Vec<String>, ScopeError> {
+    if value.is_empty() {
+        return Err(ScopeError::Malformed);
+    }
+    // `split(' ')` yields an empty piece for every leading, trailing, or
+    // doubled space, which `validate_scope_token` refuses.
+    let tokens: Vec<&str> = value.split(' ').collect();
+    normalize_scope_tokens(&tokens)
+}
+
+/// Whether every element of `subset` is in `superset`.
+pub fn scopes_subset(subset: &[String], superset: &[String]) -> bool {
+    subset.iter().all(|s| superset.contains(s))
+}
+
+/// Body accepted by `PATCH /internal/users/{id}/sessions/{sessionId}/scopes`:
+/// the replacement granted scope set, which must be a subset of the family's
+/// current scopes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NarrowSessionScopesRequest {
+    pub scopes: Vec<String>,
+}
+
 /// Provider-neutral, caller-supplied place a session was created from.
 ///
 /// Plain data: no knowledge of headers or providers. Core records the value as
@@ -109,6 +259,15 @@ pub struct SessionSummary {
     /// `ses_…`: opaque and stable per family; see [`session_id_for_family`].
     pub id: String,
     pub provider: String,
+    pub session_kind: SessionKind,
+    /// [`Session::effective_audience`]; never empty for a well-formed row.
+    pub audience: String,
+    /// OAuth client identifier; `null` for `first_party`.
+    pub client_id: Option<String>,
+    /// Optional OAuth client display name; `null` for `first_party`.
+    pub client_name: Option<String>,
+    /// Granted scopes; `[]` for `first_party`.
+    pub scopes: Vec<String>,
     pub user_agent: Option<String>,
     pub ip_address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,11 +293,19 @@ pub fn session_id_for_family(family_id: &str) -> String {
     )
 }
 
-impl From<&Session> for SessionSummary {
-    fn from(s: &Session) -> Self {
+impl SessionSummary {
+    /// Build the read model from a live session. `default_audience` is the
+    /// current `[token].audience`, which every `first_party` family reports
+    /// (see [`Session::effective_audience`]).
+    pub fn from_session(s: &Session, default_audience: &str) -> Self {
         Self {
             id: session_id_for_family(&s.family_id),
             provider: s.provider.clone(),
+            session_kind: s.session_kind,
+            audience: s.effective_audience(default_audience).to_string(),
+            client_id: s.client_id.clone(),
+            client_name: s.client_name.clone(),
+            scopes: s.scopes.clone(),
             user_agent: s.user_agent.clone(),
             ip_address: s.ip_address.clone(),
             location: s.location.clone(),
@@ -192,8 +359,39 @@ pub struct Session {
     /// before this field existed and whenever the caller supplied none.
     #[serde(default)]
     pub location: Option<SessionLocation>,
+    /// Which flow created the family; immutable. `FirstParty` for older rows.
+    #[serde(default)]
+    pub session_kind: SessionKind,
+    /// Stored audience. `oauth_client`: the bound resource URI, fixed at
+    /// creation. `first_party`: the `[token].audience` in force when this
+    /// generation was written (`""` on older rows). Core reads it only
+    /// through [`Session::effective_audience`].
+    #[serde(default)]
+    pub audience: String,
+    /// Bound OAuth client identifier; `None` for `first_party` and older rows.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// Optional OAuth client display name; `None` for `first_party`.
+    #[serde(default)]
+    pub client_name: Option<String>,
+    /// Deduplicated, sorted RFC 6749 §3.3 scope tokens granted to the family.
+    #[serde(default)]
+    pub scopes: Vec<String>,
     /// When the family was created (not when this generation was issued).
     pub created_at: DateTime<Utc>,
+}
+
+impl Session {
+    /// The audience this family is bound to. A `first_party` family follows
+    /// the current `[token].audience` (`default_audience`) whatever is stored;
+    /// an `oauth_client` family returns its stored resource URI, which is
+    /// fixed at creation (an empty value is malformed and matches nothing).
+    pub fn effective_audience<'a>(&'a self, default_audience: &'a str) -> &'a str {
+        match self.session_kind {
+            SessionKind::FirstParty => default_audience,
+            SessionKind::OauthClient => &self.audience,
+        }
+    }
 }
 
 /// A retired refresh-token generation, retained so that its re-presentation is
@@ -214,6 +412,10 @@ pub struct RetiredRefreshToken {
     /// SHA-256 hex of the generation that replaced this one. Grace applies
     /// only while this successor is still the family's live generation.
     pub successor_hash: String,
+    /// Copied from the retired live generation so kind-filtered bulk
+    /// revocation can find it. `FirstParty` for older records.
+    #[serde(default)]
+    pub session_kind: SessionKind,
     /// When the retirement happened (the instant of its replacing rotation).
     pub retired_at: DateTime<Utc>,
     /// `min(retired_at + refresh_reuse_retention, family expires_at)`; past
@@ -401,6 +603,11 @@ mod tests {
             user_agent: None,
             ip_address: None,
             location: None,
+            session_kind: SessionKind::FirstParty,
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
             created_at: Utc::now(),
         }
     }
@@ -488,6 +695,7 @@ impl std::fmt::Debug for RetiredRefreshToken {
             .field("family_id", &self.family_id)
             .field("user_id", &self.user_id)
             .field("successor_hash", &"<redacted>")
+            .field("session_kind", &self.session_kind)
             .field("retired_at", &self.retired_at)
             .field("expires_at", &self.expires_at)
             .finish()
@@ -513,6 +721,11 @@ impl std::fmt::Debug for Session {
             .field("device_id", &self.device_id)
             .field("user_agent", &self.user_agent)
             .field("ip_address", &self.ip_address)
+            .field("session_kind", &self.session_kind)
+            .field("audience", &self.audience)
+            .field("client_id", &self.client_id)
+            .field("client_name", &self.client_name)
+            .field("scopes", &self.scopes)
             .field("created_at", &self.created_at)
             .finish()
     }
@@ -538,6 +751,11 @@ mod debug_redaction_tests {
             user_agent: Some("ua/1".to_string()),
             ip_address: Some("192.0.2.9".to_string()),
             location: None,
+            session_kind: SessionKind::FirstParty,
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
             created_at: now,
         }
     }
@@ -600,5 +818,170 @@ mod debug_redaction_tests {
         assert_eq!(back.refresh_token_hash.expose(), &HASH_SENTINEL.to_string());
         assert_eq!(back.user_id, session.user_id);
         assert_eq!(back.device_id, session.device_id);
+    }
+}
+
+#[cfg(test)]
+mod multi_audience_tests {
+    use super::*;
+
+    fn session(kind: SessionKind, audience: &str) -> Session {
+        let now = Utc::now();
+        Session {
+            user_id: "usr_x".into(),
+            refresh_token_hash: Secret::new("h".repeat(64)),
+            family_id: new_family_id(),
+            generation: 0,
+            provider: "mock".into(),
+            expires_at: now + chrono::Duration::hours(1),
+            rotated_at: None,
+            device_id: None,
+            user_agent: None,
+            ip_address: None,
+            location: None,
+            session_kind: kind,
+            audience: audience.into(),
+            client_id: (kind == SessionKind::OauthClient).then(|| "client-1".into()),
+            client_name: None,
+            scopes: vec!["mcp:read".into()],
+            created_at: now,
+        }
+    }
+
+    #[test]
+    fn session_kind_round_trips_its_wire_spelling() {
+        for kind in [SessionKind::FirstParty, SessionKind::OauthClient] {
+            assert_eq!(SessionKind::parse(kind.as_str()), Some(kind));
+            assert_eq!(
+                serde_json::to_value(kind).expect("serialize"),
+                serde_json::Value::from(kind.as_str())
+            );
+        }
+        assert_eq!(SessionKind::parse(""), None);
+        assert_eq!(SessionKind::parse("First_Party"), None);
+        assert_eq!(SessionKind::default(), SessionKind::FirstParty);
+    }
+
+    #[test]
+    fn effective_audience_follows_token_audience_for_first_party_only() {
+        let fp = session(SessionKind::FirstParty, "https://old.example");
+        assert_eq!(
+            fp.effective_audience("https://api.example"),
+            "https://api.example"
+        );
+        let legacy = session(SessionKind::FirstParty, "");
+        assert_eq!(
+            legacy.effective_audience("https://api.example"),
+            "https://api.example"
+        );
+        let oc = session(SessionKind::OauthClient, "https://mcp.example.com");
+        assert_eq!(
+            oc.effective_audience("https://api.example"),
+            "https://mcp.example.com"
+        );
+        let malformed = session(SessionKind::OauthClient, "");
+        assert_eq!(malformed.effective_audience("https://api.example"), "");
+    }
+
+    #[test]
+    fn legacy_rows_deserialize_with_multi_audience_defaults() {
+        let live = session(SessionKind::OauthClient, "https://mcp.example.com");
+        let mut json = serde_json::to_value(&live).expect("serialize");
+        let obj = json.as_object_mut().expect("object");
+        for key in [
+            "session_kind",
+            "audience",
+            "client_id",
+            "client_name",
+            "scopes",
+        ] {
+            assert!(obj.remove(key).is_some(), "{key} serialized");
+        }
+        let parsed: Session = serde_json::from_value(json).expect("legacy row parses");
+        assert_eq!(parsed.session_kind, SessionKind::FirstParty);
+        assert_eq!(parsed.audience, "");
+        assert_eq!(parsed.client_id, None);
+        assert_eq!(parsed.client_name, None);
+        assert!(parsed.scopes.is_empty());
+
+        let retired = serde_json::json!({
+            "refresh_token_hash": "a",
+            "family_id": "fam_x",
+            "user_id": "usr_x",
+            "successor_hash": "b",
+            "retired_at": "2026-01-01T00:00:00Z",
+            "expires_at": "2026-01-02T00:00:00Z",
+        });
+        let parsed: RetiredRefreshToken = serde_json::from_value(retired).expect("legacy retired");
+        assert_eq!(parsed.session_kind, SessionKind::FirstParty);
+    }
+
+    #[test]
+    fn summary_reports_effective_audience() {
+        let fp = session(SessionKind::FirstParty, "");
+        let summary = SessionSummary::from_session(&fp, "https://api.example");
+        assert_eq!(summary.audience, "https://api.example");
+        assert_eq!(summary.session_kind, SessionKind::FirstParty);
+        assert_eq!(summary.id, session_id_for_family(&fp.family_id));
+        let oc = session(SessionKind::OauthClient, "https://mcp.example.com");
+        let summary = SessionSummary::from_session(&oc, "https://api.example");
+        assert_eq!(summary.audience, "https://mcp.example.com");
+        assert_eq!(summary.client_id.as_deref(), Some("client-1"));
+        assert_eq!(summary.scopes, vec!["mcp:read".to_string()]);
+    }
+
+    #[test]
+    fn session_ids_validate_their_derived_shape() {
+        let id = session_id_for_family(&new_family_id());
+        assert!(is_valid_session_id(&id));
+        assert!(!is_valid_session_id(""));
+        assert!(!is_valid_session_id("ses_"));
+        assert!(!is_valid_session_id(&format!("{id}a")));
+        assert!(!is_valid_session_id(&id.replacen("ses_", "fam_", 1)));
+        assert!(!is_valid_session_id("ses_aaaaaaaaaaaaaaaaaaaaa+"));
+    }
+
+    #[test]
+    fn scope_tokens_follow_rfc6749_grammar() {
+        assert!(validate_scope_token("mcp:read").is_ok());
+        assert!(validate_scope_token("!#[]~").is_ok());
+        assert!(validate_scope_token(&"a".repeat(MAX_SCOPE_TOKEN_LEN)).is_ok());
+        for bad in ["", " ", "a b", "a\"b", "a\\b", "é", "a\tb"] {
+            assert_eq!(
+                validate_scope_token(bad),
+                Err(ScopeError::Malformed),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            validate_scope_token(&"a".repeat(MAX_SCOPE_TOKEN_LEN + 1)),
+            Err(ScopeError::Malformed)
+        );
+    }
+
+    #[test]
+    fn scope_lists_parse_strictly_dedupe_and_sort() {
+        assert_eq!(
+            parse_scope_list("b a b").expect("valid"),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        for bad in ["", " a", "a ", "a  b", " "] {
+            assert_eq!(parse_scope_list(bad), Err(ScopeError::Malformed), "{bad:?}");
+        }
+        let max = (0..MAX_SCOPES)
+            .map(|i| format!("s{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(parse_scope_list(&max).expect("64 ok").len(), MAX_SCOPES);
+        let over = format!("{max} extra");
+        assert_eq!(parse_scope_list(&over), Err(ScopeError::TooMany));
+    }
+
+    #[test]
+    fn subset_check_is_elementwise() {
+        let granted = vec!["a".to_string(), "b".to_string()];
+        assert!(scopes_subset(&[], &granted));
+        assert!(scopes_subset(&["a".to_string()], &granted));
+        assert!(!scopes_subset(&["c".to_string()], &granted));
     }
 }

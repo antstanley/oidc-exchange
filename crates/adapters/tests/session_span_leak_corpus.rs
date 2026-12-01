@@ -71,6 +71,11 @@ fn sentinel_session(s: &Sentinels, user_id: &str) -> Session {
         ip_address: Some(s.ip.to_string()),
         location: None,
         created_at: now,
+        session_kind: Default::default(),
+        audience: String::new(),
+        client_id: None,
+        client_name: None,
+        scopes: Vec::new(),
     }
 }
 

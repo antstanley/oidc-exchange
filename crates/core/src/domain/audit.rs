@@ -59,6 +59,9 @@ pub enum AuditEventType {
     TokenRevocation,
     SessionRevoked,
     AllSessionsRevoked,
+    /// An operator permanently narrowed an `oauth_client` session family's
+    /// granted scopes. Operator-attributed, mandatory channel, `Notice`.
+    SessionScopesNarrowed,
     UserCreated,
     UserUpdated,
     UserSuspended,
@@ -225,6 +228,9 @@ pub enum AdminMutationKind {
     /// An operator revoked all of a user's sessions. Renders as
     /// [`AuditEventType::AllSessionsRevoked`].
     SessionsRevoked,
+    /// An operator narrowed an `oauth_client` session's granted scopes.
+    /// Renders as [`AuditEventType::SessionScopesNarrowed`].
+    SessionScopesNarrowed,
 }
 
 impl SecurityEvent {
@@ -277,6 +283,9 @@ impl SecurityEvent {
             Self::AdminMutation {
                 kind: AdminMutationKind::SessionsRevoked,
             } => AuditEventType::AllSessionsRevoked,
+            Self::AdminMutation {
+                kind: AdminMutationKind::SessionScopesNarrowed,
+            } => AuditEventType::SessionScopesNarrowed,
             Self::OperatorAuthenticationFailed { .. } => AuditEventType::Unauthorized,
             Self::RefreshTokenReuse => AuditEventType::RefreshTokenReuse,
             Self::ThrottleExceeded => AuditEventType::ThrottleExceeded,

@@ -246,6 +246,7 @@ impl ValkeySessionRepository {
             successor_hash: get_field("successor_hash")?,
             retired_at: parse_dt("retired_at")?,
             expires_at: parse_dt("expires_at")?,
+            session_kind: Default::default(),
         }))
     }
 
@@ -503,6 +504,11 @@ impl SessionRepository for ValkeySessionRepository {
                 _ => None,
             },
             created_at: parse_dt(&created_at_str)?,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         }))
     }
 
@@ -1207,6 +1213,24 @@ impl SessionRepository for ValkeySessionRepository {
         Ok(deleted_count)
     }
 
+    async fn revoke_user_sessions_by_kind(
+        &self,
+        _user_id: &str,
+        _session_kind: oidc_exchange_core::domain::SessionKind,
+    ) -> Result<u64> {
+        todo!("multi-audience: revoke_user_sessions_by_kind")
+    }
+
+    async fn update_session_scopes(
+        &self,
+        _token_hash: &oidc_exchange_core::Secret<String>,
+        _family_id: &str,
+        _expected_scopes: &[String],
+        _new_scopes: &[String],
+    ) -> Result<bool> {
+        todo!("multi-audience: update_session_scopes")
+    }
+
     #[instrument(skip(self, key))]
     async fn put_single_use(&self, key: &str, expires_at: DateTime<Utc>) -> Result<bool> {
         assert!(!key.is_empty(), "single-use key must be non-empty");
@@ -1331,6 +1355,11 @@ mod tests {
             ip_address: Some("10.0.0.1".to_string()),
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         }
     }
 
@@ -2579,6 +2608,11 @@ mod tests {
             ip_address: Some(IP_SENTINEL.to_string()),
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         }
     }
 

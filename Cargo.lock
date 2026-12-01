@@ -2512,6 +2512,7 @@ dependencies = [
  "tracing",
  "trybuild",
  "ulid",
+ "url",
 ]
 
 [[package]]

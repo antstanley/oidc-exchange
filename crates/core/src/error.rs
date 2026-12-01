@@ -12,6 +12,16 @@ pub enum Error {
     #[error("invalid request: {reason}")]
     InvalidRequest { reason: String },
 
+    /// RFC 8707 `invalid_target`: the requested resource is invalid, unknown,
+    /// or not permitted for this grant.
+    #[error("invalid target: {reason}")]
+    InvalidTarget { reason: String },
+
+    /// RFC 6749 §5.2 `invalid_scope`: the requested scope is malformed,
+    /// unknown, or exceeds the granted scopes.
+    #[error("invalid scope: {reason}")]
+    InvalidScope { reason: String },
+
     #[error("unknown provider: {provider}")]
     UnknownProvider { provider: String },
 
@@ -83,6 +93,12 @@ impl Error {
             Error::InvalidToken { .. } => "the provided token could not be validated",
             Error::InvalidRequest { .. } => {
                 "the request is missing a required parameter or is otherwise malformed"
+            }
+            Error::InvalidTarget { .. } => {
+                "the requested resource target is invalid or not permitted for this grant"
+            }
+            Error::InvalidScope { .. } => {
+                "the requested scope is invalid, unknown, or exceeds the granted scopes"
             }
             Error::UnknownProvider { .. } => "no identity provider matched the requested name",
             Error::AccessDenied { .. } => "access was denied for this account or request",

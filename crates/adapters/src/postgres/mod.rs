@@ -392,6 +392,11 @@ fn row_to_session(row: &sqlx::postgres::PgRow) -> Result<Session> {
         created_at: row
             .try_get("created_at")
             .map_err(PostgresRepository::store_err)?,
+        session_kind: Default::default(),
+        audience: String::new(),
+        client_id: None,
+        client_name: None,
+        scopes: Vec::new(),
     })
 }
 
@@ -418,6 +423,7 @@ fn row_to_retired(row: &sqlx::postgres::PgRow) -> Result<RetiredRefreshToken> {
         expires_at: row
             .try_get("expires_at")
             .map_err(PostgresRepository::store_err)?,
+        session_kind: Default::default(),
     })
 }
 
@@ -453,6 +459,7 @@ fn retirement_record(
             reuse_retention_secs,
             replacement.expires_at,
         ),
+        session_kind: Default::default(),
     }
 }
 
@@ -1032,6 +1039,24 @@ impl SessionRepository for PostgresRepository {
         tx.commit().await.map_err(Self::store_err)?;
 
         Ok(live.rows_affected())
+    }
+
+    async fn revoke_user_sessions_by_kind(
+        &self,
+        _user_id: &str,
+        _session_kind: oidc_exchange_core::domain::SessionKind,
+    ) -> Result<u64> {
+        todo!("multi-audience: revoke_user_sessions_by_kind")
+    }
+
+    async fn update_session_scopes(
+        &self,
+        _token_hash: &oidc_exchange_core::Secret<String>,
+        _family_id: &str,
+        _expected_scopes: &[String],
+        _new_scopes: &[String],
+    ) -> Result<bool> {
+        todo!("multi-audience: update_session_scopes")
     }
 
     #[instrument(skip(self))]

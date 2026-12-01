@@ -169,6 +169,7 @@ fn retirement_record(
             reuse_retention_secs,
             replacement.expires_at,
         ),
+        session_kind: Default::default(),
     }
 }
 
@@ -918,6 +919,24 @@ impl SessionRepository for LmdbSessionRepository {
         })?
     }
 
+    async fn revoke_user_sessions_by_kind(
+        &self,
+        _user_id: &str,
+        _session_kind: oidc_exchange_core::domain::SessionKind,
+    ) -> oidc_exchange_core::error::Result<u64> {
+        todo!("multi-audience: revoke_user_sessions_by_kind")
+    }
+
+    async fn update_session_scopes(
+        &self,
+        _token_hash: &oidc_exchange_core::Secret<String>,
+        _family_id: &str,
+        _expected_scopes: &[String],
+        _new_scopes: &[String],
+    ) -> oidc_exchange_core::error::Result<bool> {
+        todo!("multi-audience: update_session_scopes")
+    }
+
     #[instrument(skip(self, key))]
     async fn put_single_use(
         &self,
@@ -1060,6 +1079,11 @@ mod tests {
             ip_address: None,
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         }
     }
 
@@ -1479,6 +1503,11 @@ mod single_use_tests {
             user_agent: None,
             ip_address: None,
             location: None,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
         repo.store_refresh_token(&legacy)
             .await
@@ -1563,6 +1592,11 @@ mod single_use_tests {
             user_agent: None,
             ip_address: None,
             location: None,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         };
         repo.store_refresh_token(&legacy)
             .await
@@ -2023,6 +2057,11 @@ mod leak_span_tests_2 {
             ip_address: Some(IP_SENTINEL.to_string()),
             location: None,
             created_at: now,
+            session_kind: Default::default(),
+            audience: String::new(),
+            client_id: None,
+            client_name: None,
+            scopes: Vec::new(),
         }
     }
 

@@ -142,6 +142,9 @@ async fn full_lifecycle_leaks_no_credentials_into_telemetry() {
                 .unwrap_or(oidc_exchange_core::domain::ClientAddr::Unknown),
             user_agent,
             device_id: device,
+            resource: None,
+            client_id: None,
+            scope: None,
         })
         .await
         .expect("refresh");
@@ -252,6 +255,9 @@ async fn audit_fallback_payloads_carry_no_credentials() {
             client_addr: oidc_exchange_core::domain::ClientAddr::Unknown,
             user_agent: None,
             device_id: None,
+            resource: None,
+            client_id: None,
+            scope: None,
         })
         .await
         .expect_err("an unknown refresh token must be rejected");
