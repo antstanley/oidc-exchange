@@ -7,7 +7,7 @@
 import { env } from "#lib/server/env";
 
 import { requestViaTls } from "./tls-transport";
-import type { ClaimsMap, NewUser, Stats, User, UserPage, UserPatch } from "./types";
+import type { ClaimsMap, NarrowSessionScopesRequest, NewUser, SessionKind, SessionList, SessionSummary, SessionsRevokedResponse, Stats, User, UserPage, UserPatch } from "./types";
 
 /** The documented default is the admin listener, not the public one. */
 const INTERNAL_API_URL = env.INTERNAL_API_URL || "http://localhost:8081";
@@ -159,6 +159,11 @@ export async function getUserClaims(id: string): Promise<ClaimsMap> {
   return (await request(target)) as ClaimsMap;
 }
 
+export async function listUserSessions(id: string): Promise<SessionList> {
+  const target = `/internal/users/${encodeURIComponent(id)}/sessions`;
+  return (await request(target)) as SessionList;
+}
+
 export async function listUsersPage({
   cursor,
   limit,
@@ -181,6 +186,30 @@ export async function mergeClaims(id: string, body: ClaimsMap): Promise<void> {
     body: JSON.stringify(body),
   };
   await request(target, init);
+}
+
+export async function narrowUserSessionScopes(id: string, sessionId: string, body: NarrowSessionScopesRequest): Promise<SessionSummary> {
+  const target = `/internal/users/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sessionId)}/scopes`;
+  const init: RequestInit = {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+  return (await request(target, init)) as SessionSummary;
+}
+
+export async function revokeUserSession(id: string, sessionId: string): Promise<void> {
+  const target = `/internal/users/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sessionId)}`;
+  const init: RequestInit = { method: "DELETE" };
+  await request(target, init);
+}
+
+export async function revokeUserSessions(id: string, { session_kind }: { session_kind?: SessionKind } = {}): Promise<SessionsRevokedResponse> {
+  const search = new URLSearchParams();
+  if (session_kind !== undefined) search.set("session_kind", session_kind);
+  const target = search.size === 0 ? `/internal/users/${encodeURIComponent(id)}/sessions` : `/internal/users/${encodeURIComponent(id)}/sessions?${search.toString()}`;
+  const init: RequestInit = { method: "DELETE" };
+  return (await request(target, init)) as SessionsRevokedResponse;
 }
 
 export async function setClaims(id: string, body: ClaimsMap): Promise<void> {

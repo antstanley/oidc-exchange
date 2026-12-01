@@ -1,6 +1,6 @@
 # Service Flows
 
-**Status:** Implemented · **Date:** 2026-11-06 · **Owner:** Ant Stanley · **Scope:** crates/core/src/service
+**Status:** Implemented · **Date:** 2026-12-01 · **Owner:** Ant Stanley · **Scope:** crates/core/src/service
 
 `AppService` orchestrates the ports. It holds `user_repo`, `session_repo`, `keys`, `audit`,
 `user_sync`, the configured retained `rate_limiter`, a `providers` map, and `config`. The
@@ -104,12 +104,16 @@ losing JIT-registration racer emits none.
        create already audited it — and the flow otherwise proceeds as for a found user.
 5. **Mint refresh token** — 32 random bytes, base64url-no-pad for the opaque token; SHA-256
    hex of the bytes is the stored hash.
-6. **Store session** — mint the family id (`fam_` + lowercase ULID), set `generation = 0`
-   and `rotated_at = None`, `expires_at = now + refresh_token_ttl`; `store_refresh_token`.
-7. **Sign access token** — `build_access_token(user, &family_id)` (below): the token is
-   minted bound to the family stored in step 6.
+6. **Store session** — mint the family id (`fam_` + lowercase ULID), set `generation = 0`,
+   `rotated_at = None`, `expires_at = now + refresh_token_ttl`,
+   `session_kind = SessionKind::FirstParty`, `audience = config.token.audience`,
+   `client_id = None`, `client_name = None`, `scopes = []`; `store_refresh_token`. First-party
+   exchange never accepts a resource indicator and can never target an
+   `[oauth21.resources.*]` URI.
+7. **Sign access token** — `build_access_token(&user, &session, &[])` (below): the token is
+   minted for `[token].audience` with `sid = session.family_id`.
 8. **Respond** — `TokenResponse { access_token, refresh_token: Some(opaque), token_type:
-   "Bearer", expires_in }`.
+   "Bearer", expires_in, scope: None }` (`scope` omitted on serialization).
 
 `ExchangeRequest` carries the client context (`ip_address`, `user_agent`, `device_id`)
 extracted by the server's audit-context middleware; the stored session records all three,
@@ -153,24 +157,39 @@ sign-in shares a `family_id`, and a family has exactly one live generation at an
    blocking audit failure cannot leave the family alive.
 4. `session.expires_at < now` → `InvalidToken`. The family's absolute expiry is fixed at
    exchange; rotation never moves it.
-5. `get_user_by_id(session.user_id)`; missing → `InvalidToken`; suspended → `UserSuspended`.
+5. **Audience, client, resource, and scope binding** (evaluated before any user lookup or store write; failure never rotates the family and emits mandatory `SecurityEvent::AuthenticationFailed` — rendered as `ValidationFailed` at `Warning` with `AuditOutcome::Failure(AuditFailure::AuthenticationFailed)`):
+   - Resolve `family_audience = session.effective_audience(config.token.audience.as_str())`.
+   - If `request.resource` is present and differs from `family_audience` → emit `ValidationFailed` (`Warning`) and return `Error::InvalidTarget` (`400 invalid_target`).
+   - For `SessionKind::FirstParty`: if `request.client_id` is present → emit `ValidationFailed` (`Warning`) and return `Error::InvalidGrant` (`400 invalid_grant`).
+   - For `SessionKind::OauthClient`:
+     - `request.client_id` must be present and equal to `session.client_id`; absence or mismatch → emit `ValidationFailed` (`Warning`) and return `Error::InvalidGrant` (`400 invalid_grant`).
+     - Look up the configured `[oauth21.resources.<name>]` profile whose `uri == family_audience`. If the profile was removed from configuration, fail closed: emit `ValidationFailed` (`Warning`) and return `Error::InvalidTarget` (`400 invalid_target`).
+   - Scope check. Let `grantable_scopes` be `session.scopes` for a `first_party` family (always `[]`) and `session.scopes ∩ resource.scopes` for an `oauth_client` family, so a scope the operator has since removed from the resource profile is no longer mintable even though the family still stores it. If `request.scope` is present, parse it with `parse_scope_list` under the strict RFC 6749 §3.3 grammar `scope-token *( SP scope-token )`: an empty value, a leading, trailing, or doubled space, a token outside `%x21 / %x23-5B / %x5D-7E`, a token longer than 128 characters, or more than 64 tokens is malformed → emit `ValidationFailed` (`Warning`) and return `Error::InvalidScope`; duplicate tokens are accepted and deduplicated. Then verify `requested_scopes ⊆ grantable_scopes` (any other scope, including any scope requested on a `first_party` session → emit `ValidationFailed` (`Warning`) and return `Error::InvalidScope`). Set `effective_scopes` to the deduplicated sorted requested scopes, or to `grantable_scopes` when `request.scope` is absent. `effective_scopes` shapes only the access token and `TokenResponse.scope`; the family's stored `scopes` are never rewritten by a refresh.
+6. `get_user_by_id(session.user_id)`; missing → `InvalidToken`; suspended → `UserSuspended`.
    Both are decided before anything is written.
-6. Mint the replacement — 32 random bytes, base64url-no-pad for the opaque token, SHA-256
+7. Mint the replacement — 32 random bytes, base64url-no-pad for the opaque token, SHA-256
    hex of the bytes for the new hash. The replacement `Session` inherits `family_id`,
-   `user_id`, `provider`, `created_at`, `expires_at`, `location` (copied from `live.location`) and the device fields unchanged, sets
+   `user_id`, `provider`, `created_at`, `expires_at`, `location`, device fields,
+   `session_kind`, `audience` (written as `family_audience`), `client_id`, `client_name`, and
+   `scopes` (`live.scopes` unchanged) from the live generation, and sets
    `generation = live.generation + 1` and `rotated_at = now`.
-7. `rotate_refresh_token(live_hash, replacement)` — one atomic compare-and-swap conditioned
-   on `live_hash` still being the family's live generation. It deletes the live session,
-   writes a `RetiredRefreshToken` for `live_hash` naming the replacement as its successor,
-   and installs the replacement, or it writes nothing. A `false` return means a concurrent
-   redemption won the race; the caller returns `InvalidToken` without revoking the family,
-   and the loser's retry lands on the grace path.
-8. `build_access_token(user, &family_id)` — the access token's `sid` claim carries the
-   family identifier, which rotation never moves (see the *Build access token* section).
-9. Audit `TokenRefresh` at `Info` with `detail { family_id, generation, grace }`. No token
-   hash appears in an audit event.
-10. Respond `TokenResponse { access_token, refresh_token: Some(replacement), token_type:
-    "Bearer", expires_in }`.
+8. `rotate_refresh_token(live_hash, replacement)` — one atomic compare-and-swap conditioned
+   on `live_hash` still being the family's live generation and its stored `scopes` still
+   equalling `replacement.scopes`. It deletes the live session, writes a `RetiredRefreshToken`
+   for `live_hash` naming the replacement as its successor, and installs the replacement, or
+   it writes nothing. A `false` return means a concurrent redemption or scope narrowing won
+   the race; the caller returns `InvalidToken` without revoking the family (on a concurrent
+   redemption, the loser's retry lands on the grace path; on a concurrent scope narrowing, the
+   retry reads the narrowed scopes).
+9. `build_access_token(&user, &replacement, &effective_scopes)` — signs the access token with
+   the family's bound audience, TTL, `sid`, optional `client_id`, and optional `scope` (see
+   *Build access token*).
+10. Audit `TokenRefresh` at `Info` with `detail { family_id, generation, grace, session_kind,
+    audience }` (where `audience` is the resolved non-empty `family_audience`, plus
+    `client_id` when present). No token hash appears in an audit event.
+11. Respond `TokenResponse { access_token, refresh_token: Some(replacement), token_type:
+    "Bearer", expires_in, scope }` (`scope` is `effective_scopes.join(" ")` for
+    `oauth_client` responses with non-empty `effective_scopes`, and `None` otherwise).
 
 **Grace.** A client that loses the response to a rotation still holds the generation the
 server just retired. Returning the current token again is impossible here — the store keeps
@@ -182,12 +201,14 @@ same condition, and it needs no extra state: a retirement record grants grace on
 successor it names is still live, and a grace rotation retires that successor. Every later
 presentation of the same generation is reuse.
 
-**Rotation disabled.** With `token.refresh_rotation = false` the flow is steps 1–2, 4, 5,
-8, 9 and a response with `refresh_token: None`. Nothing is minted and nothing is retired.
-Retirement records left over from a rotation-enabled period still resolve until they expire;
-while rotation is off, `Superseded` and `Retired` are treated as `Unknown` — refused as
-`InvalidToken`, no alarm, no family revocation — because the switch disables the response
-along with the rotation.
+**Rotation disabled.** With `token.refresh_rotation = false` the flow runs steps 1–2, 4, 5,
+6, 9 (passing `&session` instead of `&replacement`), and 10 and responds with
+`refresh_token: None` (and optional `scope` for `oauth_client`). Audience, `client_id`,
+resource-profile existence, and scope-subset checks remain enforced identically. Nothing is
+minted and nothing is retired. Retirement records left over from a rotation-enabled period
+still resolve until they expire; while rotation is off, `Superseded` and `Retired` are
+treated as `Unknown` — refused as `InvalidToken`, no alarm, no family revocation — because
+the switch disables the response along with the rotation.
 
 `RefreshRequest` carries the same client context as exchange; audit events in the flow
 record its `ip_address` and `user_agent`. A suspended user audits `UserSuspended` (warning,
@@ -215,18 +236,11 @@ an audit sink failure cannot make token existence observable.
   `TokenRevocation`). A missing session is `Ok` toward the client (idempotent delete, 200)
   and records one fixed-classification `ValidationFailed` outcome; a store error propagates,
   and the server maps it to 503.
-- hint `access_token` → `validate_access_token(token)` (below). The returned claims carry
-  `sid`, the `family_id` of the session the token was minted for, which must additionally
-  be a well-formed family identifier (`fam_` + lowercase ULID) — a validated token whose
-  `sid` is not (including one minted before rotation shipped, carrying a 64-hex
-  refresh-token hash) fails closed with the same fixed-reason rejection and revokes
-  nothing; passing a hash-valued `sid` onward would "revoke" a family that does not exist
-  and hide the miss. `revoke_family(claims.sid)` then removes the live generation and every
-  retained retirement record of exactly that family (audited `TokenRevocation`, with
-  `family_id` and the removed count in `detail`). One family is one sign-in, so the
-  authority is unchanged: the credential revokes exactly the session it was minted for,
-  under whichever generation that session has rotated to. The subject's other families are
-  untouched, and `revoke_all_user_sessions` is not reachable from this endpoint.
+- hint `access_token` → `validate_access_token(token)` (below).
+  - When `claims.aud == config.token.audience` (a `first_party` token), `claims.sid` must be a well-formed family identifier (`fam_` + lowercase ULID) — a validated token whose `sid` is not (including one minted before rotation shipped, carrying a 64-hex refresh-token hash) fails closed with the same fixed-reason rejection and revokes nothing. `revoke_family(claims.sid)` removes the live generation and every retained retirement record of that family and audits `TokenRevocation` with `family_id` and `sessions_revoked` in `detail`.
+  - When `claims.aud` matches a configured `[oauth21.resources.<name>].uri` (an `oauth_client` token), `claims.sid` must be a well-formed opaque session identifier (`ses_` + 22 base64url characters). The flow resolves `claims.sid` against `list_live_sessions(&claims.sub, now, 50)` requiring `!s.family_id.is_empty()`, `s.session_kind == SessionKind::OauthClient`, `session_id_for_family(&s.family_id) == claims.sid`, and `s.audience == claims.aud`, then calls `revoke_family(&family_id)` and audits `TokenRevocation` with `family_id` and `sessions_revoked` in `detail`. If no matching live family exists, it emits the same `ValidationFailed` rejection and returns 200.
+  - The `ses_…` lookup shares the 50-entry `list_live_sessions` window with `admin_revoke_user_session`: an `oauth_client` family older than the subject's 50 newest live families is not found, so the call revokes nothing, emits the `ValidationFailed` rejection, and returns 200. The refresh-token arm has no such bound and is the arm an OAuth client holding a refresh token should use.
+  - In both arms, the subject's other families — across all audiences — are untouched, and `revoke_all_user_sessions` is not reachable from `/revoke`.
 - Any validation failure — malformed, wrong type, bad signature, expired, wrong issuer or
   audience, or an unusable `sid` — revokes nothing and emits one `ValidationFailed` event
   carrying a fixed reason string, then returns 200 like every other token-state outcome.
@@ -237,19 +251,22 @@ an audit sink failure cannot make token existence observable.
   durability model as well as in normal operation. A session-repo error from
   `revoke_family` propagates, and the server maps it to 503.
 
+The refresh-token arm (hint `refresh_token`, absent, or unknown) is unchanged and independent of
+`session_kind`: possession of the live refresh token is the authority, for `first_party` and
+`oauth_client` families alike, and no `client_id` is read from a `/revoke` request.
+
 `RevokeRequest` carries the same client context; audit events in the flow record its
 `ip_address` and `user_agent`.
 
 ## Build access token (`service/mod.rs::build_access_token`)
 
-1. Parse `token.access_token_ttl` to seconds (`parse_duration_secs`).
-2. Assemble `AccessTokenClaims { sub: user.id, iss: server.issuer, aud: token.audience,
-   iat, exp, sid, custom }`, where `sid` is the `family_id` of the session this token is
-   minted for — supplied by the caller, from the family `exchange` has just created or the
-   one `refresh` has just rotated — and `custom` comes from `resolve_custom_claims`.
-   `family_id` is stable across every rotation, so a `sid` minted at exchange names its
-   session for the token's whole validity however often the refresh token rotates beneath
-   it. `iss` and `aud` are required non-empty configuration values.
+1. Select the TTL, audience, and OAuth claims from the session:
+   - `SessionKind::FirstParty` → `aud = config.token.audience`, `ttl = config.token.access_token_ttl`, `sid = session.family_id`, `client_id = None`, `scope = None` (`effective_scopes` must be empty; a non-empty slice fails closed with `Error::InvalidGrant` before anything is signed).
+   - `SessionKind::OauthClient` → require a well-formed `session.family_id` (`fam_` + lowercase ULID), a present non-empty `session.client_id`, and a configured `[oauth21.resources.<name>]` profile matching `session.audience` and `effective_scopes ⊆ session.scopes ∩ resource.scopes` (any violation fails closed with `Error::InvalidGrant` before anything is signed); `aud = resource.uri`, `ttl = resource.effective_access_token_ttl(&config.token)`, `sid = session_id_for_family(&session.family_id)`, `client_id = session.client_id`, `scope = (!effective_scopes.is_empty()).then(|| effective_scopes.join(" "))`.
+2. Assemble `AccessTokenClaims { sub: user.id, iss: server.issuer, aud, sid, iat, exp,
+   client_id, scope, custom }`, where `custom` comes from
+   `resolve_custom_claims(&config.token.custom_claims, user)`. Every issued access JWT carries
+   exactly one `aud` string — never an array.
 3. Header `{ alg: keys.algorithm(), typ: "at+jwt", kid: keys.key_id() }` — the RFC 9068 media
    type for a JWT access token, which `validate_access_token` requires.
 4. base64url(header).base64url(payload), `keys.sign` the signing input, append
@@ -271,8 +288,8 @@ reaches the client — and a caller cannot reach `sub` without having proved eve
 4. Deserialize the payload into `AccessTokenClaims`. `sub`, `iss`, `aud`, `iat`, `exp` and
    `sid` are required fields, so a missing claim is a parse failure rather than a check that
    can be omitted.
-5. `iss == server.issuer`; `aud == token.audience` (the empty string when unset — the same
-   value `build_access_token` stamps, so the two agree by construction).
+5. `iss == server.issuer`; `aud` equals `token.audience` or a configured
+   `[oauth21.resources.<name>].uri`.
 6. Validity window against one captured `Utc::now()` with 60 seconds of clock skew
    (`CLOCK_SKEW_SECS`) on every comparison, saturating arithmetic throughout: expired when
    `now > exp + skew` — expiry exactly at the skew edge is still inside the window;
@@ -290,9 +307,7 @@ Two sources merge into `AccessTokenClaims.custom`:
 2. **Per-user claims** — `user.claims`, applied on top (per-user overrides config on key
    collision).
 
-Reserved names `sub`, `iss`, `aud`, `iat`, `exp`, `nbf` and `sid` are silently dropped from
-both sources. `sid` carries revocation authority and `nbf` bounds validity, so neither may be
-set from a config template or a per-user claim.
+The closed 24-name `RESERVED_CLAIMS` set — covering the RFC 7519 §4.1 registered claims (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`), OpenID Connect / RFC 9068 / RFC 7800 claims (`acr`, `amr`, `at_hash`, `auth_time`, `azp`, `c_hash`, `cnf`, `nonce`, `sid`, `typ`, `client_id`), and de-facto authorization claims (`scope`, `scp`, `roles`, `groups`, `entitlements`, `permissions`) — is rejected at config validation and admin claim-write boundaries and defensively dropped from both sources at token build. `[token.custom_claims]` and `user.claims` render for both `first_party` and `oauth_client` access tokens; because `client_id`, `scope`, `sid`, and `aud` are in `RESERVED_CLAIMS`, neither config templates nor per-user claims can shadow or forge OAuth 2.1 access-token claims.
 
 Template language (config values only):
 
@@ -352,18 +367,16 @@ so an audit write failure follows `audit.durability`; their events have
 | `admin_clear_claims` | set claims to empty |
 | `admin_stats` | `count_by_status` + `count_active_sessions` → `AdminStats` |
 | `admin_list_users` | `list_users(offset, limit)` |
-| `admin_list_user_sessions` | `get_user_by_id`; `None` when the user is absent or soft-deleted, otherwise `list_live_sessions(user_id, now, 50)` mapped to `SessionSummary` values (one per family, newest first); a pre-rotation row with no `family_id` has no stable id and is omitted |
-| `admin_revoke_user_session` | `get_user_by_id`; `NotFound` when the user is absent or soft-deleted. Resolve `session_id` by mapping the user's live sessions (`list_live_sessions(user_id, now, 50)`, skipping rows with an empty `family_id`, as the list does) through `session_id_for_family`; `NotFound` when none matches, including a malformed id. Otherwise `revoke_family(family_id)`; when it removes `0` records (a concurrent revocation won) return `NotFound` and emit nothing, else emit the operator-attributed `SessionRevoked` event. |
-| `admin_revoke_user_sessions` | `get_user_by_id`; `NotFound` when the user is absent or soft-deleted. `revoke_all_user_sessions(user_id)` returns `n`; emit the operator-attributed `AllSessionsRevoked` event with `n`, including when `n = 0`. The user's status is unchanged. |
+| `admin_list_user_sessions` | `get_user_by_id`; `None` when the user is absent or soft-deleted, otherwise `list_live_sessions(user_id, now, 50)` mapped via `SessionSummary::from_session(s, config.token.audience)` (one per family, newest first, including `session_kind`, `audience`, `client_id`, `client_name`, and `scopes`); a pre-rotation row with no `family_id` has no stable id and is omitted |
+| `admin_revoke_user_session` | `get_user_by_id`; `NotFound` when the user is absent or soft-deleted. Resolve `session_id` by mapping the user's live sessions (`list_live_sessions(user_id, now, 50)`, skipping rows with an empty `family_id`, as the list does) through `session_id_for_family`; `NotFound` when none matches, including a malformed id. Otherwise `revoke_family(family_id)`; when it removes `0` records (a concurrent revocation won) return `NotFound` and emit nothing, else emit the operator-attributed `SessionRevoked` event. Revokes only the named session family regardless of `session_kind`, leaving all other families of the user (across all audiences) intact. |
+| `admin_revoke_user_sessions` | Takes `(operator, user_id, session_kind: Option<SessionKind>)`. `get_user_by_id`; `NotFound` when the user is absent or soft-deleted. When `session_kind` is `None`, calls `revoke_all_user_sessions(user_id)` to revoke every live session family (and retained retirement records) of the user regardless of `session_kind`; when `Some(kind)`, calls `revoke_user_sessions_by_kind(user_id, kind)` to revoke only live session families (and retained retirement records) matching `kind`, preserving families of the other kind. Returns `n` (matching live families removed) and emits the operator-attributed `AllSessionsRevoked` event with `detail.sessions_revoked = n` (including when `n = 0`) and, when filtered, `detail.session_kind`. The user's status is unchanged. `admin_delete_user` and `admin_update_user` (on transition to `Suspended` or `Deleted`) always call `revoke_all_user_sessions` and revoke every family regardless of `session_kind`. |
+| `admin_narrow_user_session_scopes` | Takes `(operator, user_id, session_id, request: NarrowSessionScopesRequest)`. Validate every requested scope token per RFC 6749 §3.3 (malformed, longer than 128 characters, or more than 64 entries → `InvalidRequest`), deduplicate, and sort, before any store read. `load_live_user(user_id)` (`NotFound` if absent or soft-deleted). Retry up to 5 times on concurrent rotation: resolve `session_id` among `list_live_sessions(user_id, now, 50)` (skipping rows with an empty `family_id`; `NotFound` when absent, malformed, or owned by another user); require `session_kind == OauthClient` (`InvalidRequest` on `first_party`); require `new_scopes ⊆ current_scopes` (`InvalidRequest` if adding any scope not already granted); when `new_scopes == current_scopes` return the unchanged `SessionSummary` without writing or auditing (an accepted no-op, like a status patch to the current status); otherwise call `update_session_scopes(&live.refresh_token_hash, &live.family_id, &current_scopes, &new_scopes)`. On `true`, emit the operator-attributed `SessionScopesNarrowed` event with `previous_scopes = current_scopes` and return the updated `SessionSummary`; on `false` (a concurrent rotation, revocation, or narrowing won), retry from the resolve step so the subset check is re-evaluated against the scopes now stored (returning `NotFound` if the family was revoked or `Conflict` if the retry budget exhausts). The store write is not rolled back if the mandatory audit emit then fails under `audit.durability = "enforce"`: the call returns the audit error with the narrowing applied, the fail-safe direction, and a repeat of the same request is then a no-op `200`. |
 
 Admin mutations are audited: `admin_create_user` → `UserCreated`, `admin_update_user` →
 `UserUpdated` (and `UserSuspended` when the patch sets `status = Suspended`),
 `admin_delete_user` → `UserDeleted`, and the claims mutations → `UserUpdated` with the
-operation in `detail`; `admin_revoke_user_session` → `SessionRevoked` with `detail.session_id`;
-`admin_revoke_user_sessions` → `AllSessionsRevoked` with `detail.sessions_revoked`. Both session
-events are operator-attributed, mandatory-channel, and carry the user id as the subject. Neither
-`detail` ever holds a token, hash, or family id. A single revocation that finds no matching session
-emits nothing. Read-only operations (get, list, list-sessions, stats, get-claims) are not audited.
+operation in `detail`; `admin_revoke_user_session` → `SessionRevoked` with `detail.session_id`; `admin_revoke_user_sessions` → `AllSessionsRevoked` with `detail.sessions_revoked` (and `detail.session_kind` when a `session_kind` filter is supplied; omitted on unfiltered bulk revocation); `admin_narrow_user_session_scopes` → `SessionScopesNarrowed` (`Notice`) with `detail { session_id, audience, client_id?, previous_scopes, new_scopes, removed_scopes }`. All three session events are operator-attributed, mandatory-channel, and carry the user id as the subject. None of those `detail` maps ever holds a token, hash, or family id. A single revocation that finds no matching session, a rejected scope-narrowing call (`404`, `400`, `409`), and a no-op scope-narrowing call (requested scopes equal to the stored scopes) mutate nothing and emit no session audit event. Scope narrowing takes effect on the next refresh immediately and does not invalidate already-issued access JWTs before their `exp`.
+Read-only operations (get, list, list-sessions, stats, get-claims) are not audited.
 Audit failures follow `emit_audit`'s blocking rules, unlike best-effort user sync. Admin
 operations carry no client `ip_address`/`user_agent` context.
 
@@ -427,12 +440,13 @@ until they expire, as with `POST /revoke`.
   `blocking_threshold = "warning"`, so `Warning` is the least severe level that both
   survives a default deployment and fails the request rather than being silently dropped
   when the audit backend is down.
-- *`sid` is the session's family identifier.* **The access token carries `family_id` as its
-  `sid` claim, and `/revoke`'s access-token arm resolves it with `revoke_family`.** The hash
-  was the right identifier while refresh never rotated, and rotation is exactly the change
-  that orphans it — after one refresh every outstanding access token would name a retired
-  hash and access-token revocation would silently become a no-op. A rotation-independent
-  identifier keeps the `sid` resolvable for the token's full TTL.
+- *`sid` is a rotation-independent session-family identifier.* **`first_party` access tokens
+  carry `family_id` (`fam_…`) as their `sid` claim and `oauth_client` access tokens carry the
+  deterministic opaque `session_id_for_family(&family_id)` (`ses_…`), and `/revoke`'s
+  access-token arm resolves `fam_…` directly or `ses_…` against the subject's live sessions
+  before calling `revoke_family`.** A refresh-token hash is orphaned after one rotation,
+  whereas a rotation-independent family identifier stays resolvable for the token's full TTL
+  while avoiding exposure of internal `fam_` keys to third-party OAuth clients.
 - *Registration demands a verified email.* **Every just-in-time user creation requires
   `email_verified == true`, whether or not an allowlist is configured.** The
   requirement is a property of accepting the email claim, not of the allowlist; nesting

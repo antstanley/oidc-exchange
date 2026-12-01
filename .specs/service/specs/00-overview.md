@@ -1,6 +1,6 @@
 # OIDC Exchange Service — Overview
 
-**Status:** Implemented · **Date:** 2026-08-22 · **Owner:** Ant Stanley · **Scope:** crates/*
+**Status:** Implemented · **Date:** 2026-12-01 · **Owner:** Ant Stanley · **Scope:** crates/*
 
 The Rust service at the heart of `oidc-exchange`. It validates ID tokens from third-party
 OIDC providers and exchanges them for self-issued, short-lived access tokens and long-lived
@@ -130,8 +130,11 @@ operator ──Bearer secret──► /internal/* (user CRUD, claims, stats)  �
   leak-resistant, and consuming the credential on use is what makes a second holder
   observable; `token.refresh_rotation = false` restores reusable tokens for deployments with
   clients that cannot discard a rotated token.
-- *Single `aud` string.* **The access token carries one audience string, not an array.**
-  Multi-audience is not implemented.
+- *Single `aud` string per token, multi-audience by profile.* **Every issued access JWT
+  carries exactly one `aud` string, never an array.** First-party sessions bind to
+  `[token].audience`; OAuth 2.1 client sessions bind to one named
+  `[oauth21.resources.<name>].uri` profile. Each session family is isolated to its bound
+  audience for its entire lifetime.
 
 ### Open questions
 

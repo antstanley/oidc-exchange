@@ -54,6 +54,11 @@
         "updated_at": { "type": "string", "format": "date-time" }
       }
     },
+    "SessionKind": {
+      "type": "string",
+      "enum": ["first_party", "oauth_client"],
+      "description": "Whether a session family was created by the first-party exchange path or an OAuth 2.1 client flow (serde snake_case)."
+    },
     "SessionLocation": {
       "type": "object",
       "additionalProperties": false,
@@ -67,11 +72,16 @@
     "SessionSummary": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "provider", "created_at", "expires_at"],
+      "required": ["id", "provider", "session_kind", "audience", "scopes", "created_at", "expires_at"],
       "description": "A user's live session (one per refresh-token family). Carries no refresh-token hash, device id, or family id.",
       "properties": {
         "id": { "type": "string", "pattern": "^ses_[A-Za-z0-9_-]{22}$", "description": "Opaque; stable per family across rotation." },
         "provider": { "type": "string" },
+        "session_kind": { "$ref": "#/$defs/SessionKind" },
+        "audience": { "type": "string", "minLength": 1, "description": "Effective audience: the current token.audience for first_party sessions, the bound resource URI for oauth_client sessions." },
+        "client_id": { "type": ["string", "null"], "description": "OAuth 2.1 client identifier; null for first_party sessions." },
+        "client_name": { "type": ["string", "null"], "description": "Optional OAuth 2.1 client display name; null for first_party sessions." },
+        "scopes": { "type": "array", "maxItems": 64, "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[\\x21\\x23-\\x5B\\x5D-\\x7E]+$" }, "description": "Granted scopes; [] for first_party sessions." },
         "user_agent": { "type": ["string", "null"] },
         "ip_address": { "type": ["string", "null"] },
         "location": { "$ref": "#/$defs/SessionLocation" },
@@ -85,6 +95,15 @@
       "required": ["sessions_revoked"],
       "properties": {
         "sessions_revoked": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "NarrowSessionScopesRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scopes"],
+      "description": "Replacement granted scope set for an oauth_client session; must be a subset of the session's current scopes.",
+      "properties": {
+        "scopes": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[\\x21\\x23-\\x5B\\x5D-\\x7E]+$" } }
       }
     },
     "SessionList": {
@@ -271,12 +290,14 @@
       },
       "delete": {
         "operationId": "revokeUserSessions",
-        "description": "Revoke every live session of the user. The user stays active. Access tokens already issued remain valid until they expire. 404 for an unknown or soft-deleted user.",
+        "description": "Revoke every live session of the user, or only those of one session_kind when the filter is supplied (families of the other kind are preserved). The user stays active. Access tokens already issued remain valid until they expire. 400 (invalid_request) for an unrecognized or empty session_kind, checked before the user lookup; 404 for an unknown or soft-deleted user.",
         "parameters": [
-          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "session_kind", "in": "query", "schema": { "$ref": "#/$defs/SessionKind" }, "description": "Optional filter; omitted revokes every family regardless of kind." }
         ],
         "responses": {
           "200": { "$ref": "#/$defs/SessionsRevokedResponse" },
+          "400": { "$ref": "#/$defs/ErrorResponse" },
           "404": { "$ref": "#/$defs/ErrorResponse" },
           "401": { "$ref": "#/$defs/ErrorResponse" },
           "429": { "$ref": "#/$defs/ErrorResponse", "x-throttled": true }
@@ -294,6 +315,25 @@
         "responses": {
           "204": { "type": "null" },
           "404": { "$ref": "#/$defs/ErrorResponse" },
+          "401": { "$ref": "#/$defs/ErrorResponse" },
+          "429": { "$ref": "#/$defs/ErrorResponse", "x-throttled": true }
+        }
+      }
+    },
+    "/internal/users/{id}/sessions/{sessionId}/scopes": {
+      "patch": {
+        "operationId": "narrowUserSessionScopes",
+        "description": "Permanently narrow the granted scopes of one live oauth_client session; takes effect on the next refresh. A body equal to the current scopes is a 200 no-op. 400 (invalid_request) for a first_party session, malformed scopes, more than 64 scopes, or any scope not already granted; 404 for an unknown or soft-deleted user, or an id that is not one of that user's live sessions; 409 (conflict) when concurrent rotations or narrowings exhaust the retry budget. Access tokens already issued keep their scopes until they expire.",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "sessionId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "body": { "$ref": "#/$defs/NarrowSessionScopesRequest" },
+        "responses": {
+          "200": { "$ref": "#/$defs/SessionSummary" },
+          "400": { "$ref": "#/$defs/ErrorResponse" },
+          "404": { "$ref": "#/$defs/ErrorResponse" },
+          "409": { "$ref": "#/$defs/ErrorResponse" },
           "401": { "$ref": "#/$defs/ErrorResponse" },
           "429": { "$ref": "#/$defs/ErrorResponse", "x-throttled": true }
         }

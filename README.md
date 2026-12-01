@@ -160,11 +160,16 @@ mode = "open"
 [token]
 access_token_ttl = "15m"
 refresh_token_ttl = "30d"
-audience = "https://api.example.com"
+audience = "https://api.example.com"   # first-party aud claim
 
 [token.custom_claims]
 org = "example"
 role = "{{ user.metadata.role | default: 'user' }}"
+
+# Optional named audience for an OAuth 2.1 resource server (e.g. a remote MCP server)
+# [oauth21.resources.mcp]
+# uri = "https://mcp.example.com"
+# scopes = ["mcp:read", "mcp:write"]
 
 [key_manager]
 adapter = "local"
@@ -210,7 +215,7 @@ The server starts on the configured host/port. Set `AWS_LAMBDA_RUNTIME_API` to r
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | `/token` | Token exchange (`grant_type=authorization_code`) and refresh (`grant_type=refresh_token`) |
+| POST | `/token` | Token exchange (`grant_type=authorization_code`) and refresh (`grant_type=refresh_token`, optional `resource`, `client_id`, `scope`) |
 | POST | `/revoke` | Token revocation (RFC 7009) |
 | GET | `/keys` | JWKS endpoint |
 | GET | `/.well-known/openid-configuration` | OpenID Connect discovery |
@@ -228,9 +233,16 @@ The server starts on the configured host/port. Set `AWS_LAMBDA_RUNTIME_API` to r
 | PUT | `/internal/users/{id}/claims` | Replace user claims |
 | PATCH | `/internal/users/{id}/claims` | Merge user claims |
 | DELETE | `/internal/users/{id}/claims` | Clear user claims |
-| GET | `/internal/users/{id}/sessions` | List the user's live sessions, newest first (at most 50) |
-| DELETE | `/internal/users/{id}/sessions` | Revoke all of the user's live sessions; returns `{ "sessions_revoked": <n> }` (the user stays active) |
+| GET | `/internal/users/{id}/sessions` | List the user's live sessions, newest first (at most 50), with `session_kind`, `audience`, `client_id`, `client_name`, and `scopes` |
+| DELETE | `/internal/users/{id}/sessions` | Revoke all of the user's live sessions, or only one kind with `?session_kind=first_party\|oauth_client`; returns `{ "sessions_revoked": <n> }` (the user stays active) |
 | DELETE | `/internal/users/{id}/sessions/{sessionId}` | Revoke one live session by the `ses_…` id the list returned; `204` |
+| PATCH | `/internal/users/{id}/sessions/{sessionId}/scopes` | Permanently narrow an OAuth client session's granted scopes (`{ "scopes": [...] }`, a subset of the current ones) |
+
+Every session is bound for life to one audience: first-party sessions to `[token].audience`,
+OAuth 2.1 client sessions to a named `[oauth21.resources.<name>]` profile. A refresh can never
+switch audience (`invalid_target`), and `scope` on refresh may only narrow the granted scopes
+(`invalid_scope`). First-party callers that send `resource`, `client_id`, or `scope` to `/token`,
+which were previously ignored, are now rejected.
 
 ## Token Exchange Flow
 

@@ -1,6 +1,6 @@
 # Ports and Adapters
 
-**Status:** Implemented · **Date:** 2026-11-06 · **Owner:** Ant Stanley · **Scope:** crates/core/src/ports, crates/adapters
+**Status:** Implemented · **Date:** 2026-12-01 · **Owner:** Ant Stanley · **Scope:** crates/core/src/ports, crates/adapters
 
 > **Read first:** [.specs/architecture-principles.md](../../architecture-principles.md) for
 > the inward-dependency rule and why ports are `Box<dyn Trait>`.
@@ -44,6 +44,18 @@ async fn resolve_refresh_token(&self, token_hash: &str) -> Result<RefreshResolut
 async fn rotate_refresh_token(&self, live_hash: &str, replacement: &Session) -> Result<bool>;
 async fn revoke_family(&self, family_id: &str) -> Result<u64>;
 async fn revoke_all_user_sessions(&self, user_id: &str) -> Result<u64>;
+async fn revoke_user_sessions_by_kind(
+    &self,
+    user_id: &str,
+    session_kind: SessionKind,
+) -> Result<u64>;
+async fn update_session_scopes(
+    &self,
+    token_hash: &Secret<String>,
+    family_id: &str,
+    expected_scopes: &[String],
+    new_scopes: &[String],
+) -> Result<bool>;
 async fn list_live_sessions(&self, user_id: &str, now: DateTime<Utc>, limit: usize) -> Result<Vec<Session>>;
 async fn count_active_sessions(&self) -> Result<u64>;
 async fn cleanup_expired_sessions(&self) -> Result<u64>;  // returns rows deleted
@@ -76,10 +88,10 @@ either meets them or it does not ship.
 | | Obligation |
 |---|---|
 | **SR1** | **Consistency.** `resolve_refresh_token` is strongly consistent with the most recent write. Its negative and retired answers *are* security outcomes — an eventually consistent read turns a revoked token into a live one and a reuse alarm into a silent rejection. |
-| **SR2** | **Atomicity.** `rotate_refresh_token` applies its three effects — delete the live session, write the retirement record, install the replacement — as one atomic unit conditioned on `live_hash` still being live, or applies none of them. A partial application either strands the old generation as still-valid or locks the holder out of a session they legitimately hold. |
+| **SR2** | **Atomicity.** `rotate_refresh_token` applies its three effects — delete the live session, write the retirement record, install the replacement — as one atomic unit conditioned on `live_hash` still being live **and** its stored `scopes` still matching `replacement.scopes`, or applies none of them. A partial application either strands the old generation as still-valid or locks the holder out of a session they legitimately hold; conditioning on `scopes` prevents a concurrent refresh from overwriting a scope narrowing applied by `update_session_scopes`. |
 | **SR3** | **Single live generation.** At most one generation of a family is live at any instant, under concurrent redemption. Two callers redeeming the same hash produce exactly one `true` return. |
 | **SR4** | **Retirement durability.** By the time a rotation is observable, the retirement record it wrote is readable. A rotation whose replacement is visible before its retirement record leaves a window in which reuse reads as `Unknown`. |
-| **SR5** | **Revocation completeness.** `revoke_family` removes the family's live generation and every retained retirement record, and returns the count removed, or it errors. `revoke_all_user_sessions` gives the same removal guarantee across all of a user's families and returns the number of live sessions (families with a live generation) removed. Neither reports success for work it did not do. |
+| **SR5** | **Revocation completeness.** `revoke_family` removes the family's live generation and every retained retirement record, and returns the count removed, or it errors. `revoke_all_user_sessions` gives the same removal guarantee across all of a user's families and returns the number of live sessions (families with a live generation) removed. `revoke_user_sessions_by_kind` gives the same removal guarantee across every family of a user matching the given `SessionKind`, leaves families of the other kind and their retirement records untouched, and returns the number of matching live sessions removed. None reports success for work it did not do. |
 
 `list_live_sessions` returns the live generation of each of the user's families whose `expires_at`
 is after `now`, ordered by `created_at` descending, at most `limit` entries. Retired generations are
@@ -93,6 +105,10 @@ removed, that is, families that had a live generation (including one whose `expi
 but that the reaper has not yet swept, and a pre-rotation row with no `family_id`, which counts as
 one). Retirement records are not counted. Idempotent: a user with no live sessions returns `Ok(0)`.
 Callers that ignore the value (suspend, delete) are unchanged.
+
+`revoke_user_sessions_by_kind` removes every live generation and retained retirement record across every family of `user_id` whose `session_kind` equals `session_kind` (the SR5 guarantee, scoped to that kind), while leaving families of the other `SessionKind` and their retained retirement records untouched. It returns the number of matching **sessions** removed — families of that kind that had a live generation (including one whose `expires_at` has passed but that the reaper has not yet swept, and a pre-rotation row with no `family_id` when `session_kind == SessionKind::FirstParty`). Retirement records and live-less families of the matching kind are removed but never counted. Pre-migration rows without `session_kind` and pre-rotation rows with an empty `family_id` match `SessionKind::FirstParty` and are never touched by `SessionKind::OauthClient`. Idempotent: a user with no matching live sessions returns `Ok(0)`.
+
+`update_session_scopes` is a compare-and-swap: it atomically replaces `scopes` with `new_scopes` on the live session identified by `(token_hash, family_id)` **only if its stored `scopes` still equal `expected_scopes`**, and returns `Ok(true)`. Callers supply both slices as validated, deduplicated, lexicographically sorted RFC 6749 §3.3 scope tokens, so equality is element-wise. When no live generation matches — because a concurrent rotation advanced the live hash or the family was revoked — or the stored `scopes` differ from `expected_scopes` because a concurrent narrowing already landed, it modifies nothing and returns `Ok(false)`. The port does not check that `new_scopes ⊆ expected_scopes`; that policy lives in core, and conditioning the write on the exact set core validated against is what keeps two concurrent narrowings from re-adding a scope the other removed. The `token_hash` parameter is `&Secret<String>` so adapter instrumentation cannot log it.
 
 `store_refresh_token` writes the generation-0 row of a new family. `get_session_by_refresh_token`
 remains for `/revoke`, which needs only liveness.
@@ -131,7 +147,17 @@ suite covers, at minimum:
   counts once; a family whose live generation was already revoked (retirement records only) counts zero; the pre-rotation row with no `family_id` (one session) is covered by adapter-local tests, since DynamoDB refuses to store a row without a family id;
 - `location` round-trips and survives rotation, and a row written without `location` lists with
   `None`;
-- on LMDB and Valkey, an index member whose session is missing or expired is skipped.
+- on LMDB and Valkey, an index member whose session is missing or expired is skipped;
+- `session_kind`, `audience`, `client_id`, `client_name`, and `scopes` round-trip on
+  `store_refresh_token`, `resolve_refresh_token`, and `list_live_sessions`, and survive
+  `rotate_refresh_token`;
+- a row persisted without the multi-audience fields reads back with `session_kind = FirstParty`,
+  `audience = ""`, `client_id = None`, `client_name = None`, and `scopes = []`;
+- `revoke_user_sessions_by_kind` removes only the named user's live generations and retained retirement records matching `session_kind` (counting rotated matching families once, counting live-less matching families as `0`, returning `0` on a repeated call, leaving families and retirement records of the other `SessionKind` and of other users intact, and matching legacy pre-migration default-`FirstParty` rows only under `FirstParty`); pre-rotation rows with no `family_id` matching `FirstParty` and surviving `OauthClient` are covered by adapter-local tests, since DynamoDB refuses to store a row without a family id via `store_refresh_token`;
+- `update_session_scopes` updates a live generation's scopes and returns `true`, returns `false` when the hash or `family_id` does not match a live generation or when the stored `scopes` differ from `expected_scopes`, and leaves the store unchanged on `false`; of two concurrent calls made with the same `expected_scopes` and different `new_scopes`, exactly one returns `true`;
+- `rotate_refresh_token` returns `false` and leaves the store byte-identical when
+  `update_session_scopes` narrowed the live generation's scopes after the caller read it (SR2
+  scope-preservation race).
 
 Adapters needing a live backend keep their existing `#[ignore]` gating and environment-variable
 URLs; the suite runs against them in the integration job, and against SQLite, LMDB and
