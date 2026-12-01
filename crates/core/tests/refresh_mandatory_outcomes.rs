@@ -54,6 +54,7 @@ fn service(repo: MockRepository, audit: MockAuditLog, config: Config) -> AppServ
         Box::new(MockUserSync::new()),
         Box::new(MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config,
     )
 }

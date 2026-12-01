@@ -289,6 +289,12 @@ impl IdentityProvider for FailingValidationProvider {
         Ok(())
     }
 
+    fn authorization_url(&self, _redirect_uri: &str, _state: &str, _nonce: &str) -> Result<String> {
+        Err(Error::ConfigError {
+            detail: "the corpus provider serves no browser redirects".to_string(),
+        })
+    }
+
     fn provider_id(&self) -> &str {
         "failing"
     }
@@ -311,6 +317,7 @@ fn build_app(providers: HashMap<String, Box<dyn IdentityProvider>>) -> Router {
         Box::new(MockUserSync::new()),
         Box::new(oidc_exchange_test_utils::MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
     let state = AppState {
@@ -601,6 +608,7 @@ async fn hostile_upstream_echo_yields_generic_body_and_redacted_log() {
         issuer: HttpsUrl::parse("https://issuer.example.com").expect("valid url"),
         client_id: "corpus-client".to_string(),
         client_secret: None,
+        authorization_endpoint: None,
         jwks_uri: Some(
             HttpsUrl::parse_for_test(format!("{}/jwks.json", server.uri())).expect("wiremock url"),
         ),

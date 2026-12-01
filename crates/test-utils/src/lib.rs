@@ -9,14 +9,16 @@ use tokio::sync::Mutex;
 use oidc_exchange_core::config::DEFAULT_REFRESH_REUSE_RETENTION;
 use oidc_exchange_core::cursor::KeysetCursor;
 use oidc_exchange_core::domain::{
-    is_valid_family_id, AuditEvent, IdentityClaims, NewUser, ProviderTokens, RateLimitDecision,
-    RateLimitKey, RefreshResolution, RetiredRefreshToken, Session, SessionKind, SingleUseRecord,
-    User, UserPage, UserPatch, UserStatus, INITIAL_USER_VERSION, MAX_ADMIN_PAGE_SIZE,
+    is_valid_family_id, AuditEvent, AuthCodeConsumeResult, AuthTransaction, AuthTransactionState,
+    AuthTxDecisionResult, AuthorizationCode, IdentityClaims, NewUser, ProviderTokens,
+    RateLimitDecision, RateLimitKey, RefreshResolution, ResolvedClient, RetiredRefreshToken,
+    Session, SessionKind, SingleUseRecord, User, UserPage, UserPatch, UserStatus,
+    INITIAL_USER_VERSION, MAX_ADMIN_PAGE_SIZE,
 };
 use oidc_exchange_core::error::{Error, Result};
 use oidc_exchange_core::ports::{
-    AuditLog, IdentityProvider, KeyManager, RateLimiter, SessionRepository, UserRepository,
-    UserSync,
+    AuditLog, ClientResolver, IdentityProvider, KeyManager, RateLimiter, SessionRepository,
+    UserRepository, UserSync,
 };
 use oidc_exchange_core::secret::Secret;
 
@@ -27,6 +29,8 @@ pub mod telemetry;
 pub mod session_contract;
 
 pub mod session_list_contract;
+
+pub mod oauth21_contract;
 
 // ---------------------------------------------------------------------------
 // MockRepository
@@ -44,6 +48,11 @@ struct MockRepositoryState {
     /// Retired generations retained for reuse detection, keyed by the retired
     /// hash. Written only by `rotate_refresh_token`'s atomic swap.
     retired: HashMap<String, RetiredRefreshToken>,
+    /// OAuth 2.1 transactions keyed by `tx_id`, in every state.
+    auth_transactions: HashMap<String, AuthTransaction>,
+    /// OAuth 2.1 authorization codes keyed by `code_hash` (the digest, never
+    /// a raw code), unconsumed and replay-retained alike.
+    auth_codes: HashMap<String, AuthorizationCode>,
 }
 
 #[derive(Clone)]
@@ -75,6 +84,8 @@ impl MockRepository {
                 sessions: HashMap::new(),
                 single_use: HashMap::new(),
                 retired: HashMap::new(),
+                auth_transactions: HashMap::new(),
+                auth_codes: HashMap::new(),
             })),
             session_fail_mode: Arc::new(Mutex::new(false)),
             session_lookup_fail_mode: Arc::new(Mutex::new(false)),
@@ -159,6 +170,39 @@ impl MockRepository {
             key: key.to_string(),
             expires_at: *expires_at,
         })
+    }
+
+    /// Every stored OAuth 2.1 transaction in any state, expired or not
+    /// (test introspection), sorted by `tx_id`.
+    pub async fn get_all_auth_transactions(&self) -> Vec<AuthTransaction> {
+        let state = self.state.lock().await;
+        let mut txs: Vec<AuthTransaction> = state.auth_transactions.values().cloned().collect();
+        txs.sort_by(|a, b| a.tx_id.cmp(&b.tx_id));
+        txs
+    }
+
+    /// The stored OAuth 2.1 transaction under `tx_id` regardless of state or
+    /// expiry (test introspection; the port's reads filter both).
+    pub async fn get_auth_transaction_raw(&self, tx_id: &str) -> Option<AuthTransaction> {
+        self.state
+            .lock()
+            .await
+            .auth_transactions
+            .get(tx_id)
+            .cloned()
+    }
+
+    /// Every stored OAuth 2.1 authorization code, consumed or not, expired
+    /// or not (test introspection), sorted by `created_at` then `family_id`.
+    pub async fn get_all_authorization_codes(&self) -> Vec<AuthorizationCode> {
+        let state = self.state.lock().await;
+        let mut codes: Vec<AuthorizationCode> = state.auth_codes.values().cloned().collect();
+        codes.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.family_id.cmp(&b.family_id))
+        });
+        codes
     }
 
     pub async fn set_session_fail_mode(&self, fail: bool) {
@@ -685,11 +729,22 @@ impl SessionRepository for MockRepository {
         state.single_use.retain(|_, expires_at| *expires_at > now);
         let single_use_removed = (single_use_before - state.single_use.len()) as u64;
 
+        // OAuth 2.1 rows: transactions past `expires_at`, codes past
+        // `retain_until` (a consumed code inside its retention window is
+        // replay evidence and survives).
+        let tx_before = state.auth_transactions.len();
+        state.auth_transactions.retain(|_, tx| tx.expires_at >= now);
+        let tx_removed = (tx_before - state.auth_transactions.len()) as u64;
+
+        let codes_before = state.auth_codes.len();
+        state.auth_codes.retain(|_, code| code.retain_until >= now);
+        let codes_removed = (codes_before - state.auth_codes.len()) as u64;
+
         debug_assert!(
             sessions_removed as usize <= sessions_before,
             "removed session count cannot exceed the pre-sweep size"
         );
-        Ok(sessions_removed + retired_removed + single_use_removed)
+        Ok(sessions_removed + retired_removed + single_use_removed + tx_removed + codes_removed)
     }
 
     async fn put_single_use(&self, key: &str, expires_at: DateTime<Utc>) -> Result<bool> {
@@ -717,6 +772,182 @@ impl SessionRepository for MockRepository {
             // Absent, already-burned, and expired are indistinguishable: all report false.
             _ => Ok(false),
         }
+    }
+
+    // OAuth 2.1 transactions and codes. Every method holds the one state
+    // mutex for its whole check-and-write, which is what makes each
+    // transition atomic (OA3/OA4) exactly as a conditional store write is.
+
+    async fn put_auth_transaction(&self, tx: &AuthTransaction) -> Result<()> {
+        assert!(!tx.tx_id.is_empty(), "transaction id must be non-empty");
+        let mut state = self.state.lock().await;
+        if state.auth_transactions.contains_key(&tx.tx_id) {
+            return Err(Error::StoreError {
+                detail: "auth transaction already exists".to_string(),
+            });
+        }
+        state.auth_transactions.insert(tx.tx_id.clone(), tx.clone());
+        Ok(())
+    }
+
+    async fn claim_auth_transaction_for_callback(
+        &self,
+        tx_id: &str,
+        upstream_state_hash: &Secret<String>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AuthTransaction>> {
+        let mut state = self.state.lock().await;
+        match state.auth_transactions.get_mut(tx_id) {
+            Some(tx)
+                if tx.state == AuthTransactionState::PendingUpstream
+                    && tx.expires_at > now
+                    && tx.upstream_state_hash == *upstream_state_hash =>
+            {
+                tx.state = AuthTransactionState::Exchanging;
+                Ok(Some(tx.clone()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn set_auth_transaction_awaiting_consent(
+        &self,
+        tx_id: &str,
+        user_id: &str,
+        email: Option<&str>,
+        display_name: Option<&str>,
+        nonce_hash: &Secret<String>,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let mut state = self.state.lock().await;
+        match state.auth_transactions.get_mut(tx_id) {
+            Some(tx) if tx.state == AuthTransactionState::Exchanging && tx.expires_at > now => {
+                tx.state = AuthTransactionState::AwaitingConsent;
+                tx.user_id = Some(user_id.to_string());
+                tx.email = email.map(str::to_string);
+                tx.display_name = display_name.map(str::to_string);
+                tx.nonce_hash = Some(nonce_hash.clone());
+                tx.expires_at = expires_at;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn get_auth_transaction(
+        &self,
+        tx_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AuthTransaction>> {
+        let state = self.state.lock().await;
+        Ok(state
+            .auth_transactions
+            .get(tx_id)
+            .filter(|tx| tx.state == AuthTransactionState::AwaitingConsent && tx.expires_at > now)
+            .cloned())
+    }
+
+    async fn approve_auth_transaction(
+        &self,
+        tx_id: &str,
+        nonce_hash: &Secret<String>,
+        code: &AuthorizationCode,
+        now: DateTime<Utc>,
+    ) -> Result<AuthTxDecisionResult> {
+        let mut state = self.state.lock().await;
+        if let Some(refusal) =
+            decide_auth_transaction(&state.auth_transactions, tx_id, nonce_hash, now)
+        {
+            return Ok(refusal);
+        }
+        if state.auth_codes.contains_key(code.code_hash.expose()) {
+            // Insert-only (OA6): neither effect applies.
+            return Err(Error::StoreError {
+                detail: "authorization code already exists".to_string(),
+            });
+        }
+        let tx = state
+            .auth_transactions
+            .remove(tx_id)
+            .expect("decision checked the transaction exists");
+        state
+            .auth_codes
+            .insert(code.code_hash.expose().clone(), code.clone());
+        Ok(AuthTxDecisionResult::Applied(tx))
+    }
+
+    async fn deny_auth_transaction(
+        &self,
+        tx_id: &str,
+        nonce_hash: &Secret<String>,
+        now: DateTime<Utc>,
+    ) -> Result<AuthTxDecisionResult> {
+        let mut state = self.state.lock().await;
+        if let Some(refusal) =
+            decide_auth_transaction(&state.auth_transactions, tx_id, nonce_hash, now)
+        {
+            return Ok(refusal);
+        }
+        let tx = state
+            .auth_transactions
+            .remove(tx_id)
+            .expect("decision checked the transaction exists");
+        Ok(AuthTxDecisionResult::Applied(tx))
+    }
+
+    async fn delete_auth_transaction(&self, tx_id: &str) -> Result<()> {
+        self.state.lock().await.auth_transactions.remove(tx_id);
+        Ok(())
+    }
+
+    async fn consume_authorization_code(
+        &self,
+        code_hash: &Secret<String>,
+        now: DateTime<Utc>,
+        retain_until: DateTime<Utc>,
+    ) -> Result<AuthCodeConsumeResult> {
+        let mut state = self.state.lock().await;
+        let Some(code) = state.auth_codes.get_mut(code_hash.expose()) else {
+            return Ok(AuthCodeConsumeResult::NotFoundOrExpired);
+        };
+        match code.consumed_at {
+            None if code.expires_at > now => {
+                code.consumed_at = Some(now);
+                code.retain_until = retain_until;
+                Ok(AuthCodeConsumeResult::Consumed(code.clone()))
+            }
+            Some(_) if code.retain_until > now => Ok(AuthCodeConsumeResult::AlreadyConsumed {
+                family_id: code.family_id.clone(),
+                user_id: code.user_id.clone(),
+                client_id: code.client_id.clone(),
+                resource: code.resource.clone(),
+                scopes: code.scopes.clone(),
+            }),
+            _ => Ok(AuthCodeConsumeResult::NotFoundOrExpired),
+        }
+    }
+}
+
+/// The shared pre-check of `approve_auth_transaction` and
+/// `deny_auth_transaction` (port steps 1–2): `None` to proceed, or the
+/// refusal to return without writing anything.
+fn decide_auth_transaction(
+    transactions: &HashMap<String, AuthTransaction>,
+    tx_id: &str,
+    nonce_hash: &Secret<String>,
+    now: DateTime<Utc>,
+) -> Option<AuthTxDecisionResult> {
+    let Some(tx) = transactions
+        .get(tx_id)
+        .filter(|tx| tx.state == AuthTransactionState::AwaitingConsent && tx.expires_at > now)
+    else {
+        return Some(AuthTxDecisionResult::NotFoundOrExpired);
+    };
+    // `Secret<String>`'s equality is constant-time.
+    match &tx.nonce_hash {
+        Some(stored) if stored == nonce_hash => None,
+        _ => Some(AuthTxDecisionResult::NonceMismatch),
     }
 }
 
@@ -1081,6 +1312,40 @@ pub struct MockIdentityProvider {
     exchange_code_calls: Arc<AtomicU32>,
     validate_id_token_calls: Arc<AtomicU32>,
     revoke_token_calls: Arc<AtomicU32>,
+    /// Every `authorization_url` call, in order (test introspection: an
+    /// OAuth 2.1 flow test reads the upstream `state` and `nonce` back from
+    /// here to drive `GET /callback`). `std::sync::Mutex` because the port
+    /// method is synchronous.
+    authorization_requests: Arc<std::sync::Mutex<Vec<MockAuthorizationRequest>>>,
+    /// When set, `authorization_url` fails with `Error::ConfigError`.
+    authorization_url_fails: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// One recorded [`MockIdentityProvider`] `authorization_url` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MockAuthorizationRequest {
+    pub redirect_uri: String,
+    pub state: String,
+    pub nonce: String,
+}
+
+/// The authorization endpoint [`MockIdentityProvider::authorization_url`]
+/// builds on: `https://<provider_id>.mock.example/authorize`.
+pub fn mock_authorization_endpoint(provider_id: &str) -> String {
+    format!("https://{provider_id}.mock.example/authorize")
+}
+
+/// Percent-encode everything outside RFC 3986 `unreserved`.
+fn mock_percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// Snapshot of [`MockIdentityProvider`] call counters at read time.
@@ -1121,7 +1386,28 @@ impl MockIdentityProvider {
             exchange_code_calls: Arc::new(AtomicU32::new(0)),
             validate_id_token_calls: Arc::new(AtomicU32::new(0)),
             revoke_token_calls: Arc::new(AtomicU32::new(0)),
+            authorization_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+            authorization_url_fails: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Every `authorization_url` call so far, oldest first.
+    pub fn authorization_requests(&self) -> Vec<MockAuthorizationRequest> {
+        self.authorization_requests
+            .lock()
+            .expect("authorization request log poisoned")
+            .clone()
+    }
+
+    /// The most recent `authorization_url` call, if any.
+    pub fn last_authorization_request(&self) -> Option<MockAuthorizationRequest> {
+        self.authorization_requests().pop()
+    }
+
+    /// Toggle whether `authorization_url` fails with `Error::ConfigError`
+    /// (as Apple, or an OIDC provider with no authorization endpoint, does).
+    pub fn set_authorization_url_fails(&self, fail: bool) {
+        self.authorization_url_fails.store(fail, Ordering::SeqCst);
     }
 
     /// Point-in-time copy of the per-method call counters. Counters are shared
@@ -1264,12 +1550,123 @@ impl IdentityProvider for MockIdentityProvider {
         Ok(())
     }
 
+    /// `https://<provider_id>.mock.example/authorize?response_type=code&
+    /// client_id=…&redirect_uri=…&scope=openid%20email%20profile&state=…&nonce=…`,
+    /// every value percent-encoded; the call is recorded for
+    /// [`Self::authorization_requests`].
+    fn authorization_url(&self, redirect_uri: &str, state: &str, nonce: &str) -> Result<String> {
+        if self.authorization_url_fails.load(Ordering::SeqCst) {
+            return Err(Error::ConfigError {
+                detail: format!(
+                    "provider {} does not support browser authorization redirects",
+                    self.provider_id
+                ),
+            });
+        }
+        self.authorization_requests
+            .lock()
+            .expect("authorization request log poisoned")
+            .push(MockAuthorizationRequest {
+                redirect_uri: redirect_uri.to_string(),
+                state: state.to_string(),
+                nonce: nonce.to_string(),
+            });
+        Ok(format!(
+            "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}",
+            mock_authorization_endpoint(&self.provider_id),
+            mock_percent_encode(&self.client_id),
+            mock_percent_encode(redirect_uri),
+            mock_percent_encode("openid email profile"),
+            mock_percent_encode(state),
+            mock_percent_encode(nonce),
+        ))
+    }
+
     fn provider_id(&self) -> &str {
         &self.provider_id
     }
 
     fn client_id(&self) -> &str {
         &self.client_id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MockClientResolver
+// ---------------------------------------------------------------------------
+
+/// A stand-in [`ClientResolver`] over an in-memory client map.
+///
+/// `Clone` shares one underlying state, so a test can keep a handle after
+/// moving a clone into the service, register clients later, flip the failure
+/// mode, and read the call counter.
+#[derive(Clone, Default)]
+pub struct MockClientResolver {
+    clients: Arc<std::sync::Mutex<HashMap<String, ResolvedClient>>>,
+    fail_mode: Arc<std::sync::atomic::AtomicBool>,
+    resolve_calls: Arc<AtomicU32>,
+}
+
+impl MockClientResolver {
+    /// A resolver that knows no clients (every lookup is `Ok(None)`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builder: register `client` under its `client_id`.
+    pub fn with_client(self, client: ResolvedClient) -> Self {
+        self.insert(client);
+        self
+    }
+
+    /// Register (or replace) `client` under its `client_id`.
+    pub fn insert(&self, client: ResolvedClient) {
+        self.clients
+            .lock()
+            .expect("mock client map poisoned")
+            .insert(client.client_id.clone(), client);
+    }
+
+    /// Toggle whether `resolve` fails with `Error::StoreError`, modelling a
+    /// dynamic resolver whose metadata source is unreachable.
+    pub fn set_fail_mode(&self, fail: bool) {
+        self.fail_mode.store(fail, Ordering::SeqCst);
+    }
+
+    /// How many times `resolve` has been called.
+    pub fn resolve_calls(&self) -> u32 {
+        self.resolve_calls.load(Ordering::SeqCst)
+    }
+}
+
+/// A public PKCE [`ResolvedClient`] fixture with the given `client_id` and
+/// `redirect_uris` (`client_name` derived from the id, no URIs).
+pub fn mock_resolved_client(client_id: &str, redirect_uris: &[&str]) -> ResolvedClient {
+    ResolvedClient {
+        client_id: client_id.to_string(),
+        client_name: format!("Mock client {client_id}"),
+        client_uri: None,
+        logo_uri: None,
+        redirect_uris: redirect_uris.iter().map(|uri| uri.to_string()).collect(),
+        token_endpoint_auth_method: Default::default(),
+    }
+}
+
+#[async_trait]
+impl ClientResolver for MockClientResolver {
+    async fn resolve(&self, client_id: &str) -> Result<Option<ResolvedClient>> {
+        self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_mode.load(Ordering::SeqCst) {
+            return Err(Error::StoreError {
+                detail: "mock client resolver unavailable".to_string(),
+            });
+        }
+        Ok(self
+            .clients
+            .lock()
+            .expect("mock client map poisoned")
+            .get(client_id)
+            .cloned())
     }
 }
 
@@ -1810,6 +2207,81 @@ mod tests {
 
     /// The whole suite through one orchestrator call — exactly what a
     /// persistent adapter invokes once its implementation is complete.
+    #[tokio::test]
+    async fn oauth21_conformance_full_suite() {
+        let repo = MockRepository::new();
+        crate::oauth21_contract::assert_full_oauth21_conformance(&repo, "mock-oauth21-conformance")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn oauth21_conformance_native_expiry_variant_also_holds_for_the_mock() {
+        let repo = MockRepository::new();
+        crate::oauth21_contract::assert_full_oauth21_conformance_native_expiry(
+            &repo,
+            "mock-oauth21-native",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn oauth21_cleanup_counts_exactly_the_expired_rows_on_an_isolated_store() {
+        let repo = MockRepository::new();
+        crate::oauth21_contract::assert_cleanup_reaps_expired_transactions_and_codes(
+            &repo,
+            "mock-oauth21-cleanup",
+        )
+        .await;
+        // The reclamation fixtures leave exactly: the reused code, the live
+        // code, the retained code; and no transactions.
+        assert_eq!(repo.get_all_authorization_codes().await.len(), 3);
+        assert!(repo.get_all_auth_transactions().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mock_client_resolver_resolves_registered_clients_and_counts_calls() {
+        use oidc_exchange_core::ports::ClientResolver;
+
+        let client = crate::mock_resolved_client("claude-desktop", &["http://127.0.0.1:8765/cb"]);
+        let resolver = crate::MockClientResolver::new().with_client(client.clone());
+        assert_eq!(
+            resolver.resolve("claude-desktop").await.expect("resolve"),
+            Some(client)
+        );
+        assert_eq!(resolver.resolve("unknown").await.expect("resolve"), None);
+        resolver.set_fail_mode(true);
+        assert!(resolver.resolve("claude-desktop").await.is_err());
+        assert_eq!(resolver.resolve_calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn mock_identity_provider_builds_and_records_authorization_urls() {
+        use oidc_exchange_core::ports::IdentityProvider;
+
+        let provider = MockIdentityProvider::new("corp");
+        let url = provider
+            .authorization_url(
+                "https://auth.example.com/callback",
+                "tx_abc.s3cr+t",
+                "n/once",
+            )
+            .expect("authorization url");
+        assert!(url.starts_with("https://corp.mock.example/authorize?response_type=code&"));
+        assert!(url.contains("redirect_uri=https%3A%2F%2Fauth.example.com%2Fcallback"));
+        assert!(url.contains("state=tx_abc.s3cr%2Bt"));
+        assert!(url.contains("nonce=n%2Fonce"));
+        let recorded = provider.last_authorization_request().expect("recorded");
+        assert_eq!(recorded.state, "tx_abc.s3cr+t");
+        assert_eq!(recorded.nonce, "n/once");
+
+        provider.set_authorization_url_fails(true);
+        assert!(matches!(
+            provider.authorization_url("https://a/cb", "s", "n"),
+            Err(oidc_exchange_core::error::Error::ConfigError { .. })
+        ));
+        assert_eq!(provider.authorization_requests().len(), 1);
+    }
+
     #[tokio::test]
     async fn conformance_full_suite() {
         let repo = MockRepository::new();

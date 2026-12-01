@@ -82,6 +82,7 @@ fn oauth_error_response(status: StatusCode, body: ErrorResponse, error_code: &st
             "invalid_request" => "invalid_request",
             "invalid_grant" => "invalid_grant",
             "invalid_token" => "invalid_token",
+            "invalid_client" => "invalid_client",
             "invalid_target" => "invalid_target",
             "invalid_scope" => "invalid_scope",
             "unsupported_grant_type" => "unsupported_grant_type",
@@ -151,6 +152,15 @@ fn map_domain_error_inner(err: &Error) -> (StatusCode, String, String) {
             StatusCode::BAD_REQUEST,
             "invalid_request".to_string(),
             reason.clone(),
+        ),
+        // RFC 6749 §5.2 `invalid_client`, but 400 rather than 401: every
+        // OAuth 2.1 client is public, so there is no authentication scheme to
+        // name in a `WWW-Authenticate` challenge. The fixed description never
+        // echoes the presented `client_id`.
+        Error::InvalidClient { .. } => (
+            StatusCode::BAD_REQUEST,
+            "invalid_client".to_string(),
+            description_for(err),
         ),
         Error::InvalidTarget { .. } => (
             StatusCode::BAD_REQUEST,
@@ -672,6 +682,36 @@ mod tests {
         );
         // Negative-space: NotFound must not be swallowed by the 5xx catch-all.
         assert_ne!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn invalid_client_renders_400_with_fixed_description() {
+        let err = ApiError::Domain(Error::InvalidClient {
+            reason: "unknown client_id evil-client-SENTINEL".to_string(),
+        });
+
+        let response = err.into_response();
+        assert_eq!(
+            response
+                .extensions()
+                .get::<RenderedOAuthErrorCode>()
+                .map(|code| code.0),
+            Some("invalid_client")
+        );
+        let (status, body) = response_to_json(response).await;
+
+        // 400, not RFC 6749's 401: there is no client authentication scheme
+        // to challenge.
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_client");
+        assert_eq!(
+            body["error_description"],
+            "client authentication or identification failed"
+        );
+        assert!(
+            !body.to_string().contains("SENTINEL"),
+            "invalid_client body must never echo the presented client_id"
+        );
     }
 
     #[test]

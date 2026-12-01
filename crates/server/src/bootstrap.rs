@@ -449,8 +449,24 @@ pub async fn build_service(config: &AppConfig) -> Result<AppService, Box<dyn std
         user_sync,
         rate_limiter,
         providers,
+        Box::new(NoClientsResolver),
         config.clone(),
     ))
+}
+
+/// Interim OAuth 2.1 client resolver that knows no clients (`Ok(None)` for
+/// every `client_id`). Placeholder until the static / noop resolvers are
+/// wired from `[oauth21]`; harmless while no OAuth 2.1 route consults it.
+struct NoClientsResolver;
+
+#[async_trait::async_trait]
+impl oidc_exchange_core::ports::ClientResolver for NoClientsResolver {
+    async fn resolve(
+        &self,
+        _client_id: &str,
+    ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::ResolvedClient>> {
+        Ok(None)
+    }
 }
 
 /// Routes each [`RateLimitKey`] family to the limiter that owns its budget:
@@ -1816,6 +1832,7 @@ fn provider_config_to_oidc(
         issuer,
         client_id,
         client_secret: get_str("client_secret").map(oidc_exchange_core::secret::Secret::new),
+        authorization_endpoint: config.authorization_endpoint.clone(),
         jwks_uri: config.jwks_uri.clone(),
         token_endpoint: config.token_endpoint.clone(),
         revocation_endpoint: config.revocation_endpoint.clone(),
@@ -1858,6 +1875,7 @@ mod provider_config_to_oidc_tests {
             provider_id: "google".to_string(),
             adapter: IdentityProviderAdapter::Oidc,
             issuer: Some(HttpsUrl::parse("https://accounts.google.com").expect("fixture issuer")),
+            authorization_endpoint: None,
             jwks_uri: None,
             token_endpoint: None,
             revocation_endpoint: None,
@@ -3395,6 +3413,7 @@ enabled = {internal_enabled}
             Box::new(MockUserSync::new()),
             Box::new(MockRateLimiter::new()),
             providers,
+            Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
             config.clone(),
         )
     }

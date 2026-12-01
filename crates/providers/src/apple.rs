@@ -404,6 +404,19 @@ impl IdentityProvider for AppleProvider {
         Ok(())
     }
 
+    /// Apple Sign-In requires `response_mode=form_post` whenever `email` or
+    /// `name` is requested, which the OAuth 2.1 server's browser
+    /// `GET /callback` redirect cannot receive — so Apple can never be an
+    /// `oauth21.upstream_provider`.
+    fn authorization_url(&self, _redirect_uri: &str, _state: &str, _nonce: &str) -> Result<String> {
+        Err(Error::ConfigError {
+            detail: "the apple provider cannot serve the OAuth 2.1 browser redirect flow: \
+                     Sign in with Apple requires response_mode=form_post for email/name \
+                     scopes, which GET /callback does not accept"
+                .into(),
+        })
+    }
+
     fn provider_id(&self) -> &str {
         "apple"
     }
@@ -583,6 +596,27 @@ mod tests {
         );
 
         assert_eq!(provider.provider_id(), "apple");
+    }
+
+    #[test]
+    fn authorization_url_is_a_config_error() {
+        let (pem, _jwks, _kid) = generate_es256_test_keys();
+        let provider = make_test_provider(
+            &pem,
+            "https://appleid.apple.com/auth/token",
+            "https://appleid.apple.com/auth/keys",
+            None,
+        );
+
+        let result = provider.authorization_url(
+            "https://auth.example.com/callback",
+            "tx_state.secret",
+            "nonce",
+        );
+        assert!(
+            matches!(result, Err(Error::ConfigError { .. })),
+            "apple must refuse the browser redirect flow"
+        );
     }
 
     // ---------------------------------------------------------------

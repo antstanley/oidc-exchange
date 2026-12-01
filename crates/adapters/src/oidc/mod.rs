@@ -275,6 +275,10 @@ impl IdentityProvider for OidcProvider {
         Ok(())
     }
 
+    fn authorization_url(&self, _redirect_uri: &str, _state: &str, _nonce: &str) -> Result<String> {
+        todo!("oauth21: authorization_url")
+    }
+
     fn provider_id(&self) -> &str {
         &self.provider_id
     }
@@ -420,6 +424,7 @@ mod tests {
             issuer: test_endpoint(server_uri),
             client_id: "test-client-id".into(),
             client_secret: Some(Secret::new("test-client-secret".to_string())),
+            authorization_endpoint: None,
             jwks_uri: jwks_uri.map(test_endpoint),
             token_endpoint: token_endpoint.map(test_endpoint),
             revocation_endpoint: revocation_endpoint.map(test_endpoint),

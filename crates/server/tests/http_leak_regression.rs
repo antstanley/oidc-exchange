@@ -80,6 +80,7 @@ async fn build_corpus_app() -> CorpusApp {
         Box::new(MockUserSync::new()),
         Box::new(oidc_exchange_test_utils::MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
 

@@ -1619,6 +1619,83 @@ impl SessionRepository for ValkeySessionRepository {
 
         Ok(removed.is_some())
     }
+
+    // ------------------------------------------------------------------
+    // OAuth 2.1 transactions and authorization codes (contract: the
+    // `SessionRepository` OA1–OA6 docs; conformance:
+    // `oidc_exchange_test_utils::oauth21_contract`). Not yet implemented.
+    // ------------------------------------------------------------------
+
+    async fn put_auth_transaction(
+        &self,
+        _tx: &oidc_exchange_core::domain::AuthTransaction,
+    ) -> oidc_exchange_core::error::Result<()> {
+        todo!("oauth21: put_auth_transaction")
+    }
+
+    async fn claim_auth_transaction_for_callback(
+        &self,
+        _tx_id: &str,
+        _upstream_state_hash: &Secret<String>,
+        _now: DateTime<Utc>,
+    ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
+    {
+        todo!("oauth21: claim_auth_transaction_for_callback")
+    }
+
+    async fn set_auth_transaction_awaiting_consent(
+        &self,
+        _tx_id: &str,
+        _user_id: &str,
+        _email: Option<&str>,
+        _display_name: Option<&str>,
+        _nonce_hash: &Secret<String>,
+        _expires_at: DateTime<Utc>,
+        _now: DateTime<Utc>,
+    ) -> oidc_exchange_core::error::Result<bool> {
+        todo!("oauth21: set_auth_transaction_awaiting_consent")
+    }
+
+    async fn get_auth_transaction(
+        &self,
+        _tx_id: &str,
+        _now: DateTime<Utc>,
+    ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
+    {
+        todo!("oauth21: get_auth_transaction")
+    }
+
+    async fn approve_auth_transaction(
+        &self,
+        _tx_id: &str,
+        _nonce_hash: &Secret<String>,
+        _code: &oidc_exchange_core::domain::AuthorizationCode,
+        _now: DateTime<Utc>,
+    ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult> {
+        todo!("oauth21: approve_auth_transaction")
+    }
+
+    async fn deny_auth_transaction(
+        &self,
+        _tx_id: &str,
+        _nonce_hash: &Secret<String>,
+        _now: DateTime<Utc>,
+    ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult> {
+        todo!("oauth21: deny_auth_transaction")
+    }
+
+    async fn delete_auth_transaction(&self, _tx_id: &str) -> oidc_exchange_core::error::Result<()> {
+        todo!("oauth21: delete_auth_transaction")
+    }
+
+    async fn consume_authorization_code(
+        &self,
+        _code_hash: &Secret<String>,
+        _now: DateTime<Utc>,
+        _retain_until: DateTime<Utc>,
+    ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthCodeConsumeResult> {
+        todo!("oauth21: consume_authorization_code")
+    }
 }
 
 // ---------------------------------------------------------------------------

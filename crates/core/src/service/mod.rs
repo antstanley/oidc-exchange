@@ -53,8 +53,8 @@ pub(crate) fn record_mandatory_audit_failure() {
 }
 use crate::error::{Error, Result};
 use crate::ports::{
-    AuditLog, IdentityProvider, KeyManager, RateLimiter, SessionRepository, UserRepository,
-    UserSync,
+    AuditLog, ClientResolver, IdentityProvider, KeyManager, RateLimiter, SessionRepository,
+    UserRepository, UserSync,
 };
 
 pub struct AppService {
@@ -68,6 +68,10 @@ pub struct AppService {
     /// through it.
     pub(crate) rate_limiter: Box<dyn RateLimiter>,
     pub(crate) providers: HashMap<String, Box<dyn IdentityProvider>>,
+    /// Resolves OAuth 2.1 `client_id`s at `GET /authorize`. A resolver that
+    /// knows no clients is wired when `oauth21.enabled = false` or on the
+    /// `admin` role.
+    pub(crate) client_resolver: Box<dyn ClientResolver>,
     pub(crate) config: Config,
 }
 
@@ -91,6 +95,7 @@ impl AppService {
         user_sync: Box<dyn UserSync>,
         rate_limiter: Box<dyn RateLimiter>,
         providers: HashMap<String, Box<dyn IdentityProvider>>,
+        client_resolver: Box<dyn ClientResolver>,
         config: Config,
     ) -> Self {
         Self {
@@ -101,6 +106,7 @@ impl AppService {
             user_sync,
             rate_limiter,
             providers,
+            client_resolver,
             config,
         }
     }
@@ -122,6 +128,12 @@ impl AppService {
     /// process-wide instance, never a per-consumer copy.
     pub fn rate_limiter(&self) -> &dyn RateLimiter {
         self.rate_limiter.as_ref()
+    }
+
+    /// The [`ClientResolver`] port instance `GET /authorize` resolves OAuth
+    /// 2.1 clients through.
+    pub fn client_resolver(&self) -> &dyn ClientResolver {
+        self.client_resolver.as_ref()
     }
 
     /// Build and sign an access token JWT for `user` and the session family
@@ -919,6 +931,73 @@ mod validate_access_token_tests {
         async fn cleanup_expired_sessions(&self) -> Result<u64> {
             unreachable!("validate_access_token must not reap sessions")
         }
+        async fn put_auth_transaction(&self, _: &crate::domain::AuthTransaction) -> Result<()> {
+            unreachable!("validate_access_token must not write OAuth transactions")
+        }
+        async fn claim_auth_transaction_for_callback(
+            &self,
+            _: &str,
+            _: &crate::secret::Secret<String>,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<Option<crate::domain::AuthTransaction>> {
+            unreachable!("validate_access_token must not claim OAuth transactions")
+        }
+        async fn set_auth_transaction_awaiting_consent(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: &crate::secret::Secret<String>,
+            _: chrono::DateTime<Utc>,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<bool> {
+            unreachable!("validate_access_token must not transition OAuth transactions")
+        }
+        async fn get_auth_transaction(
+            &self,
+            _: &str,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<Option<crate::domain::AuthTransaction>> {
+            unreachable!("validate_access_token must not read OAuth transactions")
+        }
+        async fn approve_auth_transaction(
+            &self,
+            _: &str,
+            _: &crate::secret::Secret<String>,
+            _: &crate::domain::AuthorizationCode,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<crate::domain::AuthTxDecisionResult> {
+            unreachable!("validate_access_token must not approve OAuth transactions")
+        }
+        async fn deny_auth_transaction(
+            &self,
+            _: &str,
+            _: &crate::secret::Secret<String>,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<crate::domain::AuthTxDecisionResult> {
+            unreachable!("validate_access_token must not deny OAuth transactions")
+        }
+        async fn delete_auth_transaction(&self, _: &str) -> Result<()> {
+            unreachable!("validate_access_token must not delete OAuth transactions")
+        }
+        async fn consume_authorization_code(
+            &self,
+            _: &crate::secret::Secret<String>,
+            _: chrono::DateTime<Utc>,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<crate::domain::AuthCodeConsumeResult> {
+            unreachable!("validate_access_token must not consume authorization codes")
+        }
+    }
+
+    struct NeverTouchedClientResolver;
+
+    #[async_trait]
+    impl crate::ports::ClientResolver for NeverTouchedClientResolver {
+        async fn resolve(&self, _: &str) -> Result<Option<crate::domain::ResolvedClient>> {
+            unreachable!("validate_access_token must not resolve OAuth clients")
+        }
     }
 
     /// Deterministic toy signer shared by the service under test and the
@@ -1011,6 +1090,9 @@ mod validate_access_token_tests {
         fn client_id(&self) -> &str {
             unreachable!("validate_access_token must not read provider client ids")
         }
+        fn authorization_url(&self, _: &str, _: &str, _: &str) -> Result<String> {
+            unreachable!("validate_access_token must not build upstream redirects")
+        }
         fn provider_id(&self) -> &str {
             "never"
         }
@@ -1033,6 +1115,7 @@ mod validate_access_token_tests {
             Box::new(NeverTouchedUserSync),
             Box::new(NeverTouchedRateLimiter),
             HashMap::from([("never".to_string(), Box::new(NeverTouchedProvider) as _)]),
+            Box::new(NeverTouchedClientResolver),
             test_config(),
         )
     }

@@ -48,6 +48,7 @@ fn build_admin_plane() -> Router {
         Box::new(MockUserSync::new()),
         Box::new(MockRateLimiter::new()),
         HashMap::new(),
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
 
@@ -172,6 +173,7 @@ async fn empty_configured_secret_fails_router_build() {
         Box::new(MockUserSync::new()),
         Box::new(MockRateLimiter::new()),
         HashMap::new(),
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
 
@@ -880,6 +882,7 @@ fn build_test_app_with_shared_session_store() -> (Router, MockRepository) {
         Box::new(MockUserSync::new()),
         Box::new(oidc_exchange_test_utils::MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
 
@@ -1111,6 +1114,7 @@ fn build_admin_plane_with_store() -> (Router, MockRepository) {
         Box::new(MockUserSync::new()),
         Box::new(MockRateLimiter::new()),
         HashMap::new(),
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
     let routers = build_routers(&config, service).expect("the admin test config builds routers");
@@ -1260,6 +1264,7 @@ fn build_admin_plane_with_store_and_audit() -> (Router, MockRepository, MockAudi
         Box::new(MockUserSync::new()),
         Box::new(MockRateLimiter::new()),
         HashMap::new(),
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
     let routers = build_routers(&config, service).expect("the admin test config builds routers");

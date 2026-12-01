@@ -86,7 +86,10 @@ fn raw_config(resource_scopes: Option<&[&str]>, rotation: bool) -> RawConfig {
             sample_rate: None,
             protocol: None,
         },
-        oauth21: RawOAuth21Config { resources },
+        oauth21: RawOAuth21Config {
+            resources,
+            ..Default::default()
+        },
         ..RawConfig::default()
     }
 }
@@ -109,6 +112,7 @@ fn service(repo: &MockRepository, audit: &MockAuditLog, config: Config) -> AppSe
         Box::new(MockUserSync::new()),
         Box::new(MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config,
     )
 }
@@ -972,6 +976,85 @@ impl SessionRepository for AlwaysLosingScopeCas {
     async fn take_single_use(&self, key: &str) -> Result<bool> {
         self.0.take_single_use(key).await
     }
+    async fn put_auth_transaction(
+        &self,
+        tx: &oidc_exchange_core::domain::AuthTransaction,
+    ) -> oidc_exchange_core::error::Result<()> {
+        self.0.put_auth_transaction(tx).await
+    }
+    async fn claim_auth_transaction_for_callback(
+        &self,
+        tx_id: &str,
+        upstream_state_hash: &oidc_exchange_core::secret::Secret<String>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
+    {
+        self.0
+            .claim_auth_transaction_for_callback(tx_id, upstream_state_hash, now)
+            .await
+    }
+    async fn set_auth_transaction_awaiting_consent(
+        &self,
+        tx_id: &str,
+        user_id: &str,
+        email: Option<&str>,
+        display_name: Option<&str>,
+        nonce_hash: &oidc_exchange_core::secret::Secret<String>,
+        expires_at: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> oidc_exchange_core::error::Result<bool> {
+        self.0
+            .set_auth_transaction_awaiting_consent(
+                tx_id,
+                user_id,
+                email,
+                display_name,
+                nonce_hash,
+                expires_at,
+                now,
+            )
+            .await
+    }
+    async fn get_auth_transaction(
+        &self,
+        tx_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
+    {
+        self.0.get_auth_transaction(tx_id, now).await
+    }
+    async fn approve_auth_transaction(
+        &self,
+        tx_id: &str,
+        nonce_hash: &oidc_exchange_core::secret::Secret<String>,
+        code: &oidc_exchange_core::domain::AuthorizationCode,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult> {
+        self.0
+            .approve_auth_transaction(tx_id, nonce_hash, code, now)
+            .await
+    }
+    async fn deny_auth_transaction(
+        &self,
+        tx_id: &str,
+        nonce_hash: &oidc_exchange_core::secret::Secret<String>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult> {
+        self.0.deny_auth_transaction(tx_id, nonce_hash, now).await
+    }
+    async fn delete_auth_transaction(&self, tx_id: &str) -> oidc_exchange_core::error::Result<()> {
+        self.0.delete_auth_transaction(tx_id).await
+    }
+    async fn consume_authorization_code(
+        &self,
+        code_hash: &oidc_exchange_core::secret::Secret<String>,
+        now: chrono::DateTime<chrono::Utc>,
+        retain_until: chrono::DateTime<chrono::Utc>,
+    ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthCodeConsumeResult> {
+        self.0
+            .consume_authorization_code(code_hash, now, retain_until)
+            .await
+    }
 }
 
 #[tokio::test]
@@ -992,6 +1075,7 @@ async fn admin_narrowing_reports_conflict_when_the_retry_budget_is_exhausted() {
         Box::new(MockUserSync::new()),
         Box::new(MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config(Some(ALL_SCOPES)),
     );
     let err = svc

@@ -84,6 +84,7 @@ fn make_service(config: Config, audit: MockAuditLog) -> AppService {
         Box::new(MockUserSync::new()),
         Box::new(oidc_exchange_test_utils::MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config,
     )
 }

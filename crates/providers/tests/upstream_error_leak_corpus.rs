@@ -54,6 +54,7 @@ async fn oidc_provider(
         client_secret: Some(oidc_exchange_core::Secret::new(
             "sentinel-configured-client-secret".to_string(),
         )),
+        authorization_endpoint: None,
         jwks_uri: Some(HttpsUrl::parse("https://issuer.example.com/jwks.json").expect("valid url")),
         token_endpoint: Some(
             HttpsUrl::parse("https://issuer.example.com/token").expect("valid url"),
@@ -177,6 +178,7 @@ async fn exchange_non_2xx_leaks_no_code_or_secret() {
         client_secret: Some(oidc_exchange_core::Secret::new(
             "sentinel-exchange-client-secret".to_string(),
         )),
+        authorization_endpoint: None,
         jwks_uri: Some(HttpsUrl::parse("https://issuer.example.com/jwks.json").expect("valid url")),
         token_endpoint: Some(
             HttpsUrl::parse_for_test(format!("{}/token", server.uri())).expect("wiremock url"),

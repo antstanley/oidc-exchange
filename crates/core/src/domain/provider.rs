@@ -32,6 +32,11 @@ pub struct OidcProviderConfig {
     /// cannot be formatted; serde transparency keeps config deserialization and any
     /// serialization of this struct unchanged.
     pub client_secret: Option<Secret<String>>,
+    /// Optional -- discovered from issuer if absent. The upstream OIDC
+    /// authorization endpoint `authorization_url` redirects browsers to in
+    /// the OAuth 2.1 Authorization Server flow; pinned against
+    /// `endpoint_origins` like every other discovered endpoint.
+    pub authorization_endpoint: Option<HttpsUrl>,
     /// Optional -- discovered from issuer if absent
     pub jwks_uri: Option<HttpsUrl>,
     /// Optional -- discovered from issuer if absent
@@ -70,6 +75,7 @@ impl std::fmt::Debug for OidcProviderConfig {
                 // mis-pinned deployment is diagnosable from debug output.
                 &self.client_secret.as_ref().map(|_| "<redacted>"),
             )
+            .field("authorization_endpoint", &self.authorization_endpoint)
             .field("jwks_uri", &self.jwks_uri)
             .field("token_endpoint", &self.token_endpoint)
             .field("revocation_endpoint", &self.revocation_endpoint)
@@ -97,6 +103,7 @@ mod tests {
                 .expect("valid https url"),
             client_id: "client-id".to_string(),
             client_secret: Some(Secret::new(SECRET_SENTINEL.to_string())),
+            authorization_endpoint: None,
             jwks_uri: None,
             token_endpoint: None,
             revocation_endpoint: None,

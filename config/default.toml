@@ -69,3 +69,12 @@ max_entries = 10000
 [telemetry]
 enabled = false
 exporter = "none"
+
+# Opt-in OAuth 2.1 Authorization Server (off by default). Enabling it requires
+# upstream_provider, upstream_redirect_uri, consent_url, and at least one
+# [oauth21.resources.<name>]; see 06-configuration.md → [oauth21].
+[oauth21]
+enabled = false
+tx_ttl = "10m"
+auth_code_ttl = "60s"
+consent_cookie_name = "oidc_exchange_oauth_tx"

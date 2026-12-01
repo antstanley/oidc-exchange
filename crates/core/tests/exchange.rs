@@ -109,6 +109,7 @@ fn make_service_with_config(
         Box::new(MockUserSync::new()),
         Box::new(MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config,
     )
 }
@@ -150,6 +151,7 @@ fn make_service_with_user_repo_and_audit(
         Box::new(MockUserSync::new()),
         Box::new(MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config,
     )
 }
@@ -175,6 +177,7 @@ fn make_service_with_user_sync(
         Box::new(user_sync),
         Box::new(MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config,
     )
 }
@@ -199,6 +202,7 @@ fn make_service_with_audit(
         Box::new(MockUserSync::new()),
         Box::new(MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config,
     )
 }
@@ -1137,6 +1141,7 @@ async fn exchange_conflict_on_create_re_lookups_and_returns_token() {
         Box::new(MockUserSync::new()),
         Box::new(oidc_exchange_test_utils::MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         make_config(),
     );
     let request_b = ExchangeRequest {

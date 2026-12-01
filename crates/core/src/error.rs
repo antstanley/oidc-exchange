@@ -22,6 +22,12 @@ pub enum Error {
     #[error("invalid scope: {reason}")]
     InvalidScope { reason: String },
 
+    /// RFC 6749 §5.2 `invalid_client`: the OAuth 2.1 `client_id` is missing,
+    /// unknown, or could not be verified. Mapped to HTTP 400 (not 401): every
+    /// client is public, so there is no authentication scheme to challenge.
+    #[error("invalid client: {reason}")]
+    InvalidClient { reason: String },
+
     #[error("unknown provider: {provider}")]
     UnknownProvider { provider: String },
 
@@ -100,6 +106,7 @@ impl Error {
             Error::InvalidScope { .. } => {
                 "the requested scope is invalid, unknown, or exceeds the granted scopes"
             }
+            Error::InvalidClient { .. } => "client authentication or identification failed",
             Error::UnknownProvider { .. } => "no identity provider matched the requested name",
             Error::AccessDenied { .. } => "access was denied for this account or request",
             Error::UserSuspended { .. } => "user account is suspended",
@@ -144,6 +151,9 @@ mod tests {
             },
             Error::InvalidRequest {
                 reason: "either 'code' or 'id_token' is required".into(),
+            },
+            Error::InvalidClient {
+                reason: "unknown client_id SENTINEL-CLIENT".into(),
             },
             Error::UnknownProvider {
                 provider: "SENTINEL-PROVIDER".into(),
@@ -214,6 +224,7 @@ mod tests {
             "SENTINEL-PROVIDER",
             "usr_SENTINEL",
             "SENTINEL-SUB",
+            "SENTINEL-CLIENT",
             "code",
         ] {
             assert!(

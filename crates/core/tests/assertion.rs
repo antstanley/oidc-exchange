@@ -93,6 +93,7 @@ fn make_auditing_service(
         Box::new(MockUserSync::new()),
         Box::new(oidc_exchange_test_utils::MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config,
     );
     (service, audit, repo)
@@ -927,6 +928,87 @@ impl SessionRepository for SingleUseFailRepo {
         }
         self.inner.take_single_use(key).await
     }
+    async fn put_auth_transaction(
+        &self,
+        tx: &oidc_exchange_core::domain::AuthTransaction,
+    ) -> oidc_exchange_core::error::Result<()> {
+        self.inner.put_auth_transaction(tx).await
+    }
+    async fn claim_auth_transaction_for_callback(
+        &self,
+        tx_id: &str,
+        upstream_state_hash: &oidc_exchange_core::secret::Secret<String>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
+    {
+        self.inner
+            .claim_auth_transaction_for_callback(tx_id, upstream_state_hash, now)
+            .await
+    }
+    async fn set_auth_transaction_awaiting_consent(
+        &self,
+        tx_id: &str,
+        user_id: &str,
+        email: Option<&str>,
+        display_name: Option<&str>,
+        nonce_hash: &oidc_exchange_core::secret::Secret<String>,
+        expires_at: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> oidc_exchange_core::error::Result<bool> {
+        self.inner
+            .set_auth_transaction_awaiting_consent(
+                tx_id,
+                user_id,
+                email,
+                display_name,
+                nonce_hash,
+                expires_at,
+                now,
+            )
+            .await
+    }
+    async fn get_auth_transaction(
+        &self,
+        tx_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
+    {
+        self.inner.get_auth_transaction(tx_id, now).await
+    }
+    async fn approve_auth_transaction(
+        &self,
+        tx_id: &str,
+        nonce_hash: &oidc_exchange_core::secret::Secret<String>,
+        code: &oidc_exchange_core::domain::AuthorizationCode,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult> {
+        self.inner
+            .approve_auth_transaction(tx_id, nonce_hash, code, now)
+            .await
+    }
+    async fn deny_auth_transaction(
+        &self,
+        tx_id: &str,
+        nonce_hash: &oidc_exchange_core::secret::Secret<String>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult> {
+        self.inner
+            .deny_auth_transaction(tx_id, nonce_hash, now)
+            .await
+    }
+    async fn delete_auth_transaction(&self, tx_id: &str) -> oidc_exchange_core::error::Result<()> {
+        self.inner.delete_auth_transaction(tx_id).await
+    }
+    async fn consume_authorization_code(
+        &self,
+        code_hash: &oidc_exchange_core::secret::Secret<String>,
+        now: chrono::DateTime<chrono::Utc>,
+        retain_until: chrono::DateTime<chrono::Utc>,
+    ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthCodeConsumeResult> {
+        self.inner
+            .consume_authorization_code(code_hash, now, retain_until)
+            .await
+    }
 }
 
 /// Build a service whose session repository is the failing decorator over
@@ -950,6 +1032,7 @@ fn service_with_failing_store(
         Box::new(MockUserSync::new()),
         Box::new(oidc_exchange_test_utils::MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         make_config(),
     );
     (svc, audit)

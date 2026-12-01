@@ -72,7 +72,7 @@ impl Config {
         let user_sync = UserSyncConfig::resolve(raw.user_sync)?;
         let telemetry = TelemetryConfig::resolve(raw.telemetry)?;
         let internal_api = InternalApiConfig::resolve(raw.internal_api)?;
-        let oauth21 = OAuth21Config::resolve(raw.oauth21)?;
+        let oauth21 = OAuth21Config::resolve(raw.oauth21, &server.issuer)?;
         let providers = raw
             .providers
             .into_iter()
@@ -125,6 +125,10 @@ impl Config {
         }
 
         self.validate_resource_audiences()?;
+
+        if self.oauth21.enabled {
+            self.validate_oauth21_server()?;
+        }
 
         // When the internal API will be served, the whole `[internal_api]`
         // contract applies: a non-empty mechanism list and per-mechanism
@@ -218,6 +222,85 @@ impl Config {
                     detail: format!(
                         "oauth21.resources.{name}.uri ({uri:?}) must differ from token.audience: \
                          first-party and OAuth client sessions must never share an audience"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// OAuth 2.1 server completeness, run only when `oauth21.enabled = true`:
+    /// the required fields are present; `upstream_provider` names a
+    /// configured `adapter = "oidc"` provider; the effective issuer carries no
+    /// query or fragment (RFC 8414 §2 — `oauth21.issuer` is checked at field
+    /// level, this covers the `server.issuer` fallback); at least one
+    /// resource is configured; and every static `client_id` is distinct.
+    /// (The `consent_url`-derived cookie path is validated during
+    /// [`OAuth21Config::resolve`], and per-client `redirect_uris` rules at
+    /// field level.)
+    fn validate_oauth21_server(&self) -> Result<(), Error> {
+        let oauth21 = &self.oauth21;
+        let missing = |field: &str| Error::ConfigError {
+            detail: format!("oauth21.{field} is required when oauth21.enabled = true"),
+        };
+        let upstream_provider = oauth21
+            .upstream_provider
+            .as_deref()
+            .ok_or_else(|| missing("upstream_provider"))?;
+        if oauth21.upstream_redirect_uri.is_none() {
+            return Err(missing("upstream_redirect_uri"));
+        }
+        if oauth21.consent_url.is_none() {
+            return Err(missing("consent_url"));
+        }
+        match self.providers.get(upstream_provider) {
+            Some(provider) if provider.adapter == IdentityProviderAdapter::Oidc => {}
+            Some(provider) => {
+                return Err(Error::ConfigError {
+                    detail: format!(
+                        "oauth21.upstream_provider {upstream_provider:?} must name a provider \
+                         with adapter = \"oidc\" (got {:?}): the browser redirect flow needs a \
+                         GET /callback-compatible authorization endpoint",
+                        provider.adapter.as_str()
+                    ),
+                });
+            }
+            None => {
+                return Err(Error::ConfigError {
+                    detail: format!(
+                        "oauth21.upstream_provider {upstream_provider:?} does not name a \
+                         configured [providers.<name>] block"
+                    ),
+                });
+            }
+        }
+        if oauth21.issuer.is_none() {
+            let server_issuer = self.server.issuer.as_str();
+            if server_issuer.contains('?') || server_issuer.contains('#') {
+                return Err(Error::ConfigError {
+                    detail: format!(
+                        "server.issuer ({server_issuer:?}) is the effective OAuth 2.1 issuer \
+                         and must carry no query or fragment (RFC 8414 §2); set oauth21.issuer \
+                         or fix server.issuer"
+                    ),
+                });
+            }
+        }
+        if oauth21.resources.is_empty() {
+            return Err(Error::ConfigError {
+                detail: "oauth21.resources must configure at least one \
+                         [oauth21.resources.<name>] when oauth21.enabled = true"
+                    .to_string(),
+            });
+        }
+        let mut seen: HashMap<&str, &str> = HashMap::new();
+        for (name, client) in &oauth21.clients {
+            if let Some(other) = seen.insert(client.client_id.as_str(), name.as_str()) {
+                return Err(Error::ConfigError {
+                    detail: format!(
+                        "oauth21.clients.{name}.client_id ({:?}) duplicates \
+                         oauth21.clients.{other}.client_id: every client_id must be unique",
+                        client.client_id
                     ),
                 });
             }
@@ -752,12 +835,69 @@ impl TokenConfig {
     }
 }
 
+/// Default for `[oauth21] tx_ttl`: lifetime of a `PendingUpstream` /
+/// `AwaitingConsent` transaction and `Max-Age` of the consent cookie.
+pub const DEFAULT_OAUTH21_TX_TTL: &str = "10m";
+/// Upper bound, in seconds, on `[oauth21] tx_ttl` (1h).
+pub const MAX_OAUTH21_TX_TTL_SECS: u64 = 60 * 60;
+/// Default for `[oauth21] auth_code_ttl`: redemption lifetime of an issued
+/// authorization code.
+pub const DEFAULT_OAUTH21_AUTH_CODE_TTL: &str = "60s";
+/// Upper bound, in seconds, on `[oauth21] auth_code_ttl` (10m).
+pub const MAX_OAUTH21_AUTH_CODE_TTL_SECS: u64 = 10 * 60;
+/// Default for `[oauth21] consent_cookie_name`.
+pub const DEFAULT_OAUTH21_CONSENT_COOKIE_NAME: &str = "oidc_exchange_oauth_tx";
+/// Longest accepted `[oauth21] consent_cookie_name`, in bytes.
+pub const MAX_COOKIE_NAME_LEN: usize = 64;
+/// Longest accepted `[oauth21] consent_cookie_path`, in bytes.
+pub const MAX_COOKIE_PATH_LEN: usize = 256;
+/// Longest accepted OAuth 2.1 `client_id` / `redirect_uri`, in bytes — the
+/// same bound `GET /authorize` applies to the presented values.
+pub const MAX_OAUTH21_CLIENT_PARAM_LEN: usize = 2048;
+
 /// Serde mirror of `[oauth21]`, resolved into [`OAuth21Config`].
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RawOAuth21Config {
+    /// Opt-in switch for the OAuth 2.1 Authorization Server. Off by default.
+    pub enabled: bool,
+    /// Public OAuth 2.1 issuer; falls back to `server.issuer`.
+    pub issuer: Option<String>,
+    /// Name of the `[providers.<name>]` block (adapter `oidc`) end-user login
+    /// is federated to. Required when `enabled`.
+    pub upstream_provider: Option<String>,
+    /// Static callback URL registered with the upstream provider; must route
+    /// to `GET /callback`. Required when `enabled`.
+    pub upstream_redirect_uri: Option<String>,
+    /// Host application consent page. Required when `enabled`.
+    pub consent_url: Option<String>,
+    pub tx_ttl: String,
+    pub auth_code_ttl: String,
+    pub consent_cookie_name: String,
+    /// Explicit consent-cookie `Path`; defaults to `consent_url`'s URL path.
+    pub consent_cookie_path: Option<String>,
     /// Named resource/audience profiles, `[oauth21.resources.<name>]`.
     pub resources: HashMap<String, RawResourceProfileConfig>,
+    /// Static pre-registered public PKCE clients, `[oauth21.clients.<name>]`.
+    pub clients: HashMap<String, RawOAuth21ClientConfig>,
+}
+
+impl Default for RawOAuth21Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            issuer: None,
+            upstream_provider: None,
+            upstream_redirect_uri: None,
+            consent_url: None,
+            tx_ttl: DEFAULT_OAUTH21_TX_TTL.to_string(),
+            auth_code_ttl: DEFAULT_OAUTH21_AUTH_CODE_TTL.to_string(),
+            consent_cookie_name: DEFAULT_OAUTH21_CONSENT_COOKIE_NAME.to_string(),
+            consent_cookie_path: None,
+            resources: HashMap::new(),
+            clients: HashMap::new(),
+        }
+    }
 }
 
 /// Serde mirror of one `[oauth21.resources.<name>]` profile.
@@ -770,25 +910,194 @@ pub struct RawResourceProfileConfig {
     pub scopes: Vec<String>,
 }
 
-/// Resolved `[oauth21]`: named OAuth 2.1 resource/audience profiles living
-/// alongside the `[token]` first-party profile. Empty by default.
-#[derive(Debug, Clone, Default)]
+/// Serde mirror of one `[oauth21.clients.<name>]` static client.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawOAuth21ClientConfig {
+    pub client_id: String,
+    pub client_name: String,
+    pub client_uri: Option<String>,
+    pub logo_uri: Option<String>,
+    pub redirect_uris: Vec<String>,
+    /// Defaults to `"none"`, the only accepted value.
+    pub token_endpoint_auth_method: Option<String>,
+}
+
+/// Resolved `[oauth21]`: the opt-in OAuth 2.1 Authorization Server settings,
+/// its named resource/audience profiles (which live alongside the `[token]`
+/// first-party profile and are honoured by refresh even while the server is
+/// disabled), and its static clients.
+///
+/// Every field is validated against its closed domain at load whether or not
+/// `enabled` is set; the cross-field completeness rules (required fields,
+/// upstream provider adapter, at least one resource, distinct client ids,
+/// the derived consent-cookie path) run only when `enabled = true`, so the
+/// three `Option` fields below are guaranteed `Some` whenever `enabled`.
+#[derive(Debug, Clone)]
 pub struct OAuth21Config {
+    pub enabled: bool,
+    /// The configured `oauth21.issuer`, if any (https, no query/fragment).
+    pub issuer: Option<HttpsUrl>,
+    /// `oauth21.issuer` when configured, else `server.issuer`, with trailing
+    /// `/` characters removed. Computed once at resolve and used
+    /// byte-identically as the RFC 8414 `issuer`, the endpoint prefix in the
+    /// metadata document, the RFC 9207 `iss` redirect parameter, and the
+    /// `iss` claim of `oauth_client` access JWTs.
+    pub effective_issuer: String,
+    /// `Some` whenever `enabled`.
+    pub upstream_provider: Option<String>,
+    /// `Some` whenever `enabled` (https, no fragment).
+    pub upstream_redirect_uri: Option<HttpsUrl>,
+    /// `Some` whenever `enabled` (https, no query or fragment).
+    pub consent_url: Option<HttpsUrl>,
+    /// Strictly positive, at most [`MAX_OAUTH21_TX_TTL_SECS`].
+    pub tx_ttl: std::time::Duration,
+    /// Strictly positive, at most [`MAX_OAUTH21_AUTH_CODE_TTL_SECS`].
+    pub auth_code_ttl: std::time::Duration,
+    pub consent_cookie_name: CookieName,
+    /// The explicitly configured cookie `Path`; see
+    /// [`Self::effective_consent_cookie_path`] for the value to emit.
+    pub consent_cookie_path: Option<CookiePath>,
     /// Profiles keyed by their validated [`ResourceName`]; ordered so
     /// iteration (and the offender a validation error names) is
     /// deterministic.
     pub resources: std::collections::BTreeMap<String, ResourceProfileConfig>,
+    /// Static clients keyed by their `[oauth21.clients.<name>]` key.
+    pub clients: std::collections::BTreeMap<String, OAuth21ClientConfig>,
+    /// The resolved cookie path: the explicit `consent_cookie_path`, else the
+    /// URL path component of `consent_url` (validated as a [`CookiePath`]
+    /// when `enabled`), else `"/"`.
+    resolved_consent_cookie_path: String,
+}
+
+impl Default for OAuth21Config {
+    /// The disabled, empty configuration (`server.issuer` unknown, so the
+    /// effective issuer is empty). Real configurations come from
+    /// [`Config::resolve`].
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            issuer: None,
+            effective_issuer: String::new(),
+            upstream_provider: None,
+            upstream_redirect_uri: None,
+            consent_url: None,
+            tx_ttl: std::time::Duration::from_secs(600),
+            auth_code_ttl: std::time::Duration::from_secs(60),
+            consent_cookie_name: CookieName(DEFAULT_OAUTH21_CONSENT_COOKIE_NAME.to_string()),
+            consent_cookie_path: None,
+            resources: std::collections::BTreeMap::new(),
+            clients: std::collections::BTreeMap::new(),
+            resolved_consent_cookie_path: "/".to_string(),
+        }
+    }
 }
 
 impl OAuth21Config {
-    fn resolve(raw: RawOAuth21Config) -> Result<Self, Error> {
+    fn resolve(raw: RawOAuth21Config, server_issuer: &HttpsUrl) -> Result<Self, Error> {
         let mut resources = std::collections::BTreeMap::new();
         for (name, raw_resource) in raw.resources {
             let name = ResourceName::parse(&name)?;
             let resource = ResourceProfileConfig::resolve(name.as_str(), raw_resource)?;
             resources.insert(name.into_inner(), resource);
         }
-        Ok(Self { resources })
+
+        let mut clients = std::collections::BTreeMap::new();
+        for (name, raw_client) in raw.clients {
+            let client = OAuth21ClientConfig::resolve(&name, raw_client)?;
+            clients.insert(name, client);
+        }
+
+        let issuer = raw
+            .issuer
+            .map(|value| parse_oauth21_https_url("oauth21.issuer", value, false))
+            .transpose()?;
+        let effective_issuer = issuer
+            .as_ref()
+            .unwrap_or(server_issuer)
+            .as_str()
+            .trim_end_matches('/')
+            .to_string();
+        let upstream_provider = raw
+            .upstream_provider
+            .map(|value| NonEmptyString::parse_field("oauth21.upstream_provider", value))
+            .transpose()?
+            .map(NonEmptyString::into_inner);
+        let upstream_redirect_uri = raw
+            .upstream_redirect_uri
+            .map(|value| parse_oauth21_https_url("oauth21.upstream_redirect_uri", value, true))
+            .transpose()?;
+        let consent_url = raw
+            .consent_url
+            .map(|value| parse_oauth21_https_url("oauth21.consent_url", value, false))
+            .transpose()?;
+        let tx_ttl = parse_positive_duration_field_capped(
+            "oauth21.tx_ttl",
+            &raw.tx_ttl,
+            MAX_OAUTH21_TX_TTL_SECS,
+        )?;
+        let auth_code_ttl = parse_positive_duration_field_capped(
+            "oauth21.auth_code_ttl",
+            &raw.auth_code_ttl,
+            MAX_OAUTH21_AUTH_CODE_TTL_SECS,
+        )?;
+        let consent_cookie_name =
+            CookieName::parse_field("oauth21.consent_cookie_name", &raw.consent_cookie_name)?;
+        let consent_cookie_path = raw
+            .consent_cookie_path
+            .map(|value| CookiePath::parse_field("oauth21.consent_cookie_path", &value))
+            .transpose()?;
+
+        // The fallback path is validated (and a violation rejected) only when
+        // the server is enabled; a disabled configuration never emits the
+        // cookie, so an unusable derived path degrades to "/" there.
+        let resolved_consent_cookie_path = match (&consent_cookie_path, &consent_url) {
+            (Some(path), _) => path.as_str().to_string(),
+            (None, Some(url)) => {
+                let derived = url_path_component(url.as_str());
+                match CookiePath::parse_field("oauth21.consent_url (URL path component)", derived) {
+                    Ok(path) => path.into_inner(),
+                    Err(err) if raw.enabled => {
+                        return Err(Error::ConfigError {
+                            detail: format!(
+                                "{} — set oauth21.consent_cookie_path explicitly or fix \
+                                 oauth21.consent_url",
+                                match err {
+                                    Error::ConfigError { detail } => detail,
+                                    other => other.to_string(),
+                                }
+                            ),
+                        })
+                    }
+                    Err(_) => "/".to_string(),
+                }
+            }
+            (None, None) => "/".to_string(),
+        };
+
+        Ok(Self {
+            enabled: raw.enabled,
+            issuer,
+            effective_issuer,
+            upstream_provider,
+            upstream_redirect_uri,
+            consent_url,
+            tx_ttl,
+            auth_code_ttl,
+            consent_cookie_name,
+            consent_cookie_path,
+            resources,
+            clients,
+            resolved_consent_cookie_path,
+        })
+    }
+
+    /// The `Path` attribute for the browser-binding consent cookie set by
+    /// `GET /callback`: the configured `consent_cookie_path`, or (when
+    /// omitted) the URL path component of `consent_url`, validated as a
+    /// [`CookiePath`] at load whenever `enabled`. Emitted verbatim.
+    pub fn effective_consent_cookie_path(&self) -> &str {
+        &self.resolved_consent_cookie_path
     }
 
     /// The configured profile whose `uri` equals `uri` byte-for-byte, with its
@@ -798,6 +1107,361 @@ impl OAuth21Config {
             .iter()
             .find(|(_, resource)| resource.uri.as_str() == uri)
             .map(|(name, resource)| (name.as_str(), resource))
+    }
+
+    /// The static client whose `client_id` equals `client_id` byte-for-byte.
+    pub fn find_client_by_id(&self, client_id: &str) -> Option<&OAuth21ClientConfig> {
+        self.clients
+            .values()
+            .find(|client| client.client_id == client_id)
+    }
+
+    /// The sorted, deduplicated union of every configured resource's
+    /// `scopes` — RFC 8414 `scopes_supported`.
+    pub fn scopes_supported(&self) -> Vec<String> {
+        let set: std::collections::BTreeSet<&String> = self
+            .resources
+            .values()
+            .flat_map(|resource| resource.scopes.iter())
+            .collect();
+        set.into_iter().cloned().collect()
+    }
+}
+
+/// One resolved `[oauth21.clients.<name>]` static public PKCE client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuth21ClientConfig {
+    /// Non-empty, at most [`MAX_OAUTH21_CLIENT_PARAM_LEN`] bytes; unique
+    /// across all clients when `oauth21.enabled`.
+    pub client_id: String,
+    /// Non-empty display name.
+    pub client_name: String,
+    pub client_uri: Option<HttpsUrl>,
+    pub logo_uri: Option<HttpsUrl>,
+    /// Non-empty, duplicate-free, each admitted by [`validate_redirect_uri`];
+    /// stored and compared verbatim.
+    pub redirect_uris: Vec<String>,
+    pub token_endpoint_auth_method: crate::domain::TokenEndpointAuthMethod,
+}
+
+impl OAuth21ClientConfig {
+    fn resolve(name: &str, raw: RawOAuth21ClientConfig) -> Result<Self, Error> {
+        let field = |suffix: &str| format!("oauth21.clients.{name}.{suffix}");
+        let client_id = NonEmptyString::parse_field(&field("client_id"), raw.client_id)?;
+        if client_id.as_str().len() > MAX_OAUTH21_CLIENT_PARAM_LEN {
+            return Err(Error::ConfigError {
+                detail: format!(
+                    "{}: longer than {MAX_OAUTH21_CLIENT_PARAM_LEN} bytes",
+                    field("client_id")
+                ),
+            });
+        }
+        let client_name = NonEmptyString::parse_field(&field("client_name"), raw.client_name)?;
+        let client_uri = raw
+            .client_uri
+            .map(|value| HttpsUrl::parse_field(&field("client_uri"), value))
+            .transpose()?;
+        let logo_uri = raw
+            .logo_uri
+            .map(|value| HttpsUrl::parse_field(&field("logo_uri"), value))
+            .transpose()?;
+        let token_endpoint_auth_method = match raw.token_endpoint_auth_method.as_deref() {
+            None => crate::domain::TokenEndpointAuthMethod::None,
+            Some(value) => {
+                crate::domain::TokenEndpointAuthMethod::parse(value).ok_or_else(|| {
+                    Error::ConfigError {
+                        detail: format!(
+                            "{}: {value:?} is not supported; every client is a public PKCE \
+                             client (\"none\")",
+                            field("token_endpoint_auth_method")
+                        ),
+                    }
+                })?
+            }
+        };
+        if raw.redirect_uris.is_empty() {
+            return Err(Error::ConfigError {
+                detail: format!("{}: must be non-empty", field("redirect_uris")),
+            });
+        }
+        let mut redirect_uris: Vec<String> = Vec::with_capacity(raw.redirect_uris.len());
+        for uri in raw.redirect_uris {
+            validate_redirect_uri(&field("redirect_uris"), &uri)?;
+            if redirect_uris.contains(&uri) {
+                return Err(Error::ConfigError {
+                    detail: format!("{}: duplicate entry {uri:?}", field("redirect_uris")),
+                });
+            }
+            redirect_uris.push(uri);
+        }
+        Ok(Self {
+            client_id: client_id.into_inner(),
+            client_name: client_name.into_inner(),
+            client_uri,
+            logo_uri,
+            redirect_uris,
+            token_endpoint_auth_method,
+        })
+    }
+
+    /// The normalized [`crate::domain::ResolvedClient`] a static
+    /// `ClientResolver` returns for this entry.
+    pub fn to_resolved_client(&self) -> crate::domain::ResolvedClient {
+        crate::domain::ResolvedClient {
+            client_id: self.client_id.clone(),
+            client_name: self.client_name.clone(),
+            client_uri: self.client_uri.as_ref().map(|u| u.as_str().to_string()),
+            logo_uri: self.logo_uri.as_ref().map(|u| u.as_str().to_string()),
+            redirect_uris: self.redirect_uris.clone(),
+            token_endpoint_auth_method: self.token_endpoint_auth_method,
+        }
+    }
+}
+
+/// URI schemes never admitted as an OAuth 2.1 `redirect_uri`, compared ASCII
+/// case-insensitively.
+const DENIED_REDIRECT_URI_SCHEMES: &[&str] = &["javascript", "data", "vbscript", "blob", "file"];
+
+/// Validate one OAuth 2.1 client `redirect_uri` against the admitted set
+/// (shared by static `[oauth21.clients.*]` entries and, in change #83, CIMD
+/// documents): a valid absolute URI of at most
+/// [`MAX_OAUTH21_CLIENT_PARAM_LEN`] bytes with no fragment, no userinfo, and
+/// no whitespace or control characters, in one of three forms —
+///
+/// - `https://` with a non-empty host;
+/// - loopback `http://localhost`, `http://127.0.0.1`, or `http://[::1]` with
+///   any port and path (RFC 8252 §7.3);
+/// - a private-use URI scheme (RFC 8252 §7.1, e.g. `com.example.app:/cb`).
+///
+/// Non-loopback `http://` and the `javascript:`, `data:`, `vbscript:`,
+/// `blob:`, and `file:` schemes are rejected (scheme compared ASCII
+/// case-insensitively). No wildcard syntax exists; admitted values are
+/// stored and compared verbatim.
+pub fn validate_redirect_uri(field: &str, value: &str) -> Result<(), Error> {
+    let reject = |why: &str| Error::ConfigError {
+        detail: format!("{field}: {value:?} is not an admissible redirect URI ({why})"),
+    };
+    if value.is_empty() {
+        return Err(reject("empty"));
+    }
+    if value.len() > MAX_OAUTH21_CLIENT_PARAM_LEN {
+        return Err(reject("longer than 2048 bytes"));
+    }
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(reject("contains whitespace or control characters"));
+    }
+    if value.contains('#') {
+        return Err(reject("fragments are not allowed"));
+    }
+    let Some((scheme, rest)) = value.split_once(':') else {
+        return Err(reject("not an absolute URI"));
+    };
+    let scheme_ok = scheme
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic())
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    if !scheme_ok {
+        return Err(reject("not an absolute URI"));
+    }
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if DENIED_REDIRECT_URI_SCHEMES.contains(&scheme_lower.as_str()) {
+        return Err(reject("scheme is never admitted"));
+    }
+    let parsed = url::Url::parse(value).map_err(|_| reject("unparseable"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(reject("userinfo is not allowed"));
+    }
+    // The authority as written (`//authority` after the scheme), so the
+    // host checks below see the operator's spelling rather than the
+    // parser's normalization.
+    let authority = rest.strip_prefix("//").map(|after| {
+        let end = after.find(['/', '?']).unwrap_or(after.len());
+        &after[..end]
+    });
+    if authority.is_some_and(|authority| authority.contains('@')) {
+        return Err(reject("userinfo is not allowed"));
+    }
+    match scheme_lower.as_str() {
+        "https" => {
+            let host = authority.map(authority_host).unwrap_or("");
+            if host.is_empty() {
+                return Err(reject("https redirect URIs require a host"));
+            }
+        }
+        "http" => {
+            let host = authority.map(authority_host).unwrap_or("");
+            let loopback =
+                host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]";
+            if !loopback {
+                return Err(reject(
+                    "http is admitted only for loopback hosts (localhost, 127.0.0.1, [::1])",
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The host part of a written URI authority: everything before an optional
+/// `:port`, keeping a bracketed IPv6 literal (with its brackets) intact.
+fn authority_host(authority: &str) -> &str {
+    if authority.starts_with('[') {
+        match authority.find(']') {
+            Some(end) => &authority[..=end],
+            None => authority,
+        }
+    } else {
+        authority.split(':').next().unwrap_or("")
+    }
+}
+
+/// The URL path component of an absolute `https` URL as written (no
+/// normalization): everything from the first `/` after the authority up to
+/// any `?` or `#`, or `"/"` when the URL has no path (an empty path is the
+/// root, as for RFC 6265 §5.1.4's default-path).
+fn url_path_component(url: &str) -> &str {
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let without_suffix = after_scheme
+        .find(['?', '#'])
+        .map_or(after_scheme, |end| &after_scheme[..end]);
+    without_suffix
+        .find('/')
+        .map_or("/", |start| &without_suffix[start..])
+}
+
+/// An [`HttpsUrl`] for an `[oauth21]` field: `https` only, parseable with a
+/// non-empty host, no fragment, and (unless `allow_query`) no query.
+fn parse_oauth21_https_url(
+    field: &str,
+    value: String,
+    allow_query: bool,
+) -> Result<HttpsUrl, Error> {
+    let url = HttpsUrl::parse_field(field, value)?;
+    let reject = |why: &str| Error::ConfigError {
+        detail: format!("{field}: {:?} {why}", url.as_str()),
+    };
+    if url.as_str().contains('#') {
+        return Err(reject("must not carry a fragment"));
+    }
+    if !allow_query && url.as_str().contains('?') {
+        return Err(reject("must not carry a query"));
+    }
+    let host_written = url
+        .as_str()
+        .strip_prefix("https://")
+        .map(|rest| {
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            authority_host(&rest[..end])
+        })
+        .unwrap_or("");
+    if host_written.is_empty() || url::Url::parse(url.as_str()).is_err() {
+        return Err(reject("is not a valid https URL with a host"));
+    }
+    Ok(url)
+}
+
+/// An RFC 6265 §4.1.1 cookie name: an RFC 7230 `token` of 1 to
+/// [`MAX_COOKIE_NAME_LEN`] ASCII bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookieName(String);
+
+impl CookieName {
+    /// Validate a cookie name outside config deserialization.
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        Self::parse_field("cookie name", value)
+    }
+
+    fn parse_field(field: &str, value: &str) -> Result<Self, Error> {
+        let is_token = !value.is_empty()
+            && value.len() <= MAX_COOKIE_NAME_LEN
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+        if is_token {
+            Ok(Self(value.to_string()))
+        } else {
+            Err(Error::ConfigError {
+                detail: format!(
+                    "{field}: {value:?} must be an RFC 6265 cookie-name token of \
+                     1-{MAX_COOKIE_NAME_LEN} ASCII bytes"
+                ),
+            })
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for CookieName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A cookie `Path` attribute value emitted verbatim (RFC 6265 §5.1.4): starts
+/// with `/`, 1 to [`MAX_COOKIE_PATH_LEN`] printable ASCII bytes
+/// (`0x21..=0x7E`) excluding `;`, `?`, `#`, and `\`, with no `.` or `..` path
+/// segments (literal or percent-encoded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookiePath(String);
+
+impl CookiePath {
+    /// Validate a cookie path outside config deserialization.
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        Self::parse_field("cookie path", value)
+    }
+
+    fn parse_field(field: &str, value: &str) -> Result<Self, Error> {
+        let reject = |why: &str| Error::ConfigError {
+            detail: format!("{field}: {value:?} is not a valid cookie path ({why})"),
+        };
+        if value.is_empty() {
+            return Err(reject("empty"));
+        }
+        if !value.starts_with('/') {
+            return Err(reject("must start with '/'"));
+        }
+        if value.len() > MAX_COOKIE_PATH_LEN {
+            return Err(reject("longer than 256 bytes"));
+        }
+        if !value
+            .bytes()
+            .all(|b| (0x21..=0x7E).contains(&b) && !matches!(b, b';' | b'?' | b'#' | b'\\'))
+        {
+            return Err(reject(
+                "only printable ASCII excluding ';', '?', '#', and '\\' is allowed",
+            ));
+        }
+        for segment in value.split('/') {
+            let lowered = segment.to_ascii_lowercase();
+            if matches!(
+                lowered.as_str(),
+                "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
+            ) {
+                return Err(reject("dot segments are not allowed"));
+            }
+        }
+        Ok(Self(value.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for CookiePath {
+    fn as_ref(&self) -> &str {
+        &self.0
     }
 }
 
@@ -2190,6 +2854,10 @@ pub struct ProviderConfig {
     pub adapter: IdentityProviderAdapter,
     pub extra: HashMap<String, toml::Value>,
     pub issuer: Option<HttpsUrl>,
+    /// Upstream OIDC authorization endpoint; discovered from the issuer when
+    /// absent. Required (configured or discovered) for
+    /// `oauth21.upstream_provider` on exchange-serving roles.
+    pub authorization_endpoint: Option<HttpsUrl>,
     pub jwks_uri: Option<HttpsUrl>,
     pub token_endpoint: Option<HttpsUrl>,
     pub revocation_endpoint: Option<HttpsUrl>,
@@ -2211,6 +2879,7 @@ impl ProviderConfig {
         };
 
         let issuer = endpoint("issuer")?;
+        let authorization_endpoint = endpoint("authorization_endpoint")?;
         let jwks_uri = endpoint("jwks_uri")?;
         let token_endpoint = endpoint("token_endpoint")?;
         let revocation_endpoint = endpoint("revocation_endpoint")?;
@@ -2230,6 +2899,7 @@ impl ProviderConfig {
             provider_id,
             adapter,
             issuer,
+            authorization_endpoint,
             jwks_uri,
             token_endpoint,
             revocation_endpoint,
@@ -3583,5 +4253,610 @@ mod base_path_normal_form_tests {
             config.server.max_request_body_bytes,
             DEFAULT_MAX_REQUEST_BODY_BYTES
         );
+    }
+}
+
+#[cfg(test)]
+mod oauth21_server_config_tests {
+    use super::*;
+
+    fn default_raw_config() -> RawConfig {
+        toml::from_str(include_str!("../../../config/default.toml"))
+            .expect("default config should deserialize")
+    }
+
+    fn assert_rejected(raw: RawConfig, fragment: &str) {
+        let Error::ConfigError { detail } =
+            Config::resolve(raw).expect_err("config should be rejected")
+        else {
+            unreachable!("expected ConfigError");
+        };
+        assert!(
+            detail.contains(fragment),
+            "error {detail:?} should mention {fragment:?}"
+        );
+    }
+
+    fn oidc_provider(issuer: &str) -> RawProviderConfig {
+        RawProviderConfig {
+            adapter: "oidc".to_string(),
+            extra: HashMap::from([
+                (
+                    "issuer".to_string(),
+                    toml::Value::String(issuer.to_string()),
+                ),
+                (
+                    "client_id".to_string(),
+                    toml::Value::String("upstream-client".to_string()),
+                ),
+            ]),
+        }
+    }
+
+    /// The spec's `[oauth21]` example, parsed through serde exactly as an
+    /// operator would write it.
+    const SPEC_EXAMPLE: &str = r#"
+enabled = true
+issuer = "https://auth.example.com"
+upstream_provider = "microsoft"
+upstream_redirect_uri = "https://auth.example.com/callback"
+consent_url = "https://auth.example.com/oauth/consent"
+tx_ttl = "10m"
+auth_code_ttl = "60s"
+consent_cookie_name = "oidc_exchange_oauth_tx"
+consent_cookie_path = "/oauth/consent"
+
+[clients.claude_desktop]
+client_id = "claude-desktop"
+client_name = "Claude Desktop"
+client_uri = "https://claude.ai"
+logo_uri = "https://claude.ai/icon.png"
+redirect_uris = ["http://127.0.0.1:8765/callback"]
+token_endpoint_auth_method = "none"
+
+[resources.mcp]
+uri = "https://mcp.example.com"
+scopes = ["mcp:read", "mcp:write"]
+
+[resources.files]
+uri = "https://files.example.com"
+scopes = ["files:read", "mcp:read"]
+"#;
+
+    /// A complete, enabled configuration: the spec example plus the
+    /// `microsoft` upstream it names.
+    fn enabled_raw() -> RawConfig {
+        let mut raw = default_raw_config();
+        raw.oauth21 = toml::from_str(SPEC_EXAMPLE).expect("spec example deserializes");
+        raw.providers.insert(
+            "microsoft".to_string(),
+            oidc_provider("https://login.microsoftonline.com/tenant/v2.0"),
+        );
+        raw
+    }
+
+    fn client(client_id: &str, redirect_uris: &[&str]) -> RawOAuth21ClientConfig {
+        RawOAuth21ClientConfig {
+            client_id: client_id.to_string(),
+            client_name: format!("{client_id} app"),
+            client_uri: None,
+            logo_uri: None,
+            redirect_uris: redirect_uris.iter().map(|uri| uri.to_string()).collect(),
+            token_endpoint_auth_method: None,
+        }
+    }
+
+    // ── defaults ────────────────────────────────────────────────────────
+
+    #[test]
+    fn committed_defaults_resolve_disabled_with_documented_values() {
+        let config = Config::resolve(default_raw_config()).expect("default resolves");
+        let oauth21 = &config.oauth21;
+        assert!(!oauth21.enabled);
+        assert_eq!(oauth21.tx_ttl.as_secs(), 600);
+        assert_eq!(oauth21.auth_code_ttl.as_secs(), 60);
+        assert_eq!(
+            oauth21.consent_cookie_name.as_str(),
+            "oidc_exchange_oauth_tx"
+        );
+        assert!(oauth21.consent_cookie_path.is_none());
+        assert!(oauth21.clients.is_empty());
+        assert_eq!(
+            oauth21.effective_issuer,
+            config.server.issuer.as_str().trim_end_matches('/')
+        );
+        assert_eq!(oauth21.effective_consent_cookie_path(), "/");
+    }
+
+    #[test]
+    fn compiled_raw_defaults_match_the_committed_defaults() {
+        let compiled = RawOAuth21Config::default();
+        let committed = default_raw_config().oauth21;
+        assert_eq!(compiled.enabled, committed.enabled);
+        assert_eq!(compiled.tx_ttl, committed.tx_ttl);
+        assert_eq!(compiled.auth_code_ttl, committed.auth_code_ttl);
+        assert_eq!(compiled.consent_cookie_name, committed.consent_cookie_name);
+    }
+
+    // ── a complete enabled configuration ────────────────────────────────
+
+    #[test]
+    fn spec_example_resolves_with_every_field_lifted() {
+        let config = Config::resolve(enabled_raw()).expect("spec example resolves");
+        let oauth21 = &config.oauth21;
+        assert!(oauth21.enabled);
+        assert_eq!(oauth21.effective_issuer, "https://auth.example.com");
+        assert_eq!(oauth21.upstream_provider.as_deref(), Some("microsoft"));
+        assert_eq!(
+            oauth21.upstream_redirect_uri.as_ref().map(HttpsUrl::as_str),
+            Some("https://auth.example.com/callback")
+        );
+        assert_eq!(
+            oauth21.consent_url.as_ref().map(HttpsUrl::as_str),
+            Some("https://auth.example.com/oauth/consent")
+        );
+        assert_eq!(oauth21.effective_consent_cookie_path(), "/oauth/consent");
+        assert_eq!(
+            oauth21.scopes_supported(),
+            vec!["files:read", "mcp:read", "mcp:write"]
+        );
+
+        let client = oauth21
+            .find_client_by_id("claude-desktop")
+            .expect("static client");
+        let resolved = client.to_resolved_client();
+        assert_eq!(resolved.client_name, "Claude Desktop");
+        assert_eq!(resolved.client_uri.as_deref(), Some("https://claude.ai"));
+        assert_eq!(
+            resolved.redirect_uris,
+            vec!["http://127.0.0.1:8765/callback"]
+        );
+        assert_eq!(
+            resolved.token_endpoint_auth_method,
+            crate::domain::TokenEndpointAuthMethod::None
+        );
+        assert!(oauth21.find_client_by_id("Claude-Desktop").is_none());
+    }
+
+    #[test]
+    fn effective_issuer_falls_back_to_server_issuer_and_trims_trailing_slashes() {
+        let mut raw = enabled_raw();
+        raw.oauth21.issuer = Some("https://auth.example.com/tenant//".to_string());
+        let config = Config::resolve(raw).expect("resolves");
+        assert_eq!(
+            config.oauth21.effective_issuer,
+            "https://auth.example.com/tenant"
+        );
+
+        let mut raw = enabled_raw();
+        raw.oauth21.issuer = None;
+        raw.server.issuer = "https://server.example.com/".to_string();
+        let config = Config::resolve(raw).expect("resolves");
+        assert_eq!(
+            config.oauth21.effective_issuer,
+            "https://server.example.com"
+        );
+        assert_eq!(
+            config.server.issuer.as_str(),
+            "https://server.example.com/",
+            "server.issuer itself stays verbatim for first-party tokens"
+        );
+    }
+
+    #[test]
+    fn consent_cookie_path_defaults_to_the_consent_url_path() {
+        let mut raw = enabled_raw();
+        raw.oauth21.consent_cookie_path = None;
+        raw.oauth21.consent_url = Some("https://auth.example.com/oauth/consent/".to_string());
+        let config = Config::resolve(raw).expect("resolves");
+        assert_eq!(
+            config.oauth21.effective_consent_cookie_path(),
+            "/oauth/consent/",
+            "emitted verbatim, trailing slash kept"
+        );
+
+        let mut raw = enabled_raw();
+        raw.oauth21.consent_cookie_path = None;
+        raw.oauth21.consent_url = Some("https://auth.example.com".to_string());
+        let config = Config::resolve(raw).expect("resolves");
+        assert_eq!(config.oauth21.effective_consent_cookie_path(), "/");
+
+        let mut raw = enabled_raw();
+        raw.oauth21.consent_cookie_path = Some("/api/oauth/consent".to_string());
+        let config = Config::resolve(raw).expect("resolves");
+        assert_eq!(
+            config.oauth21.effective_consent_cookie_path(),
+            "/api/oauth/consent",
+            "an explicit path need not be a prefix of consent_url's path"
+        );
+    }
+
+    // ── cross-field completeness (enabled only) ─────────────────────────
+
+    #[test]
+    fn enabled_requires_upstream_provider_redirect_uri_and_consent_url() {
+        let mut raw = enabled_raw();
+        raw.oauth21.upstream_provider = None;
+        assert_rejected(raw, "oauth21.upstream_provider is required");
+
+        let mut raw = enabled_raw();
+        raw.oauth21.upstream_redirect_uri = None;
+        assert_rejected(raw, "oauth21.upstream_redirect_uri is required");
+
+        let mut raw = enabled_raw();
+        raw.oauth21.consent_url = None;
+        assert_rejected(raw, "oauth21.consent_url is required");
+    }
+
+    #[test]
+    fn disabled_skips_every_cross_field_requirement() {
+        let mut raw = enabled_raw();
+        raw.oauth21.enabled = false;
+        raw.oauth21.upstream_provider = Some("missing".to_string());
+        raw.oauth21.upstream_redirect_uri = None;
+        raw.oauth21.consent_url = Some("https://auth.example.com/a;b".to_string());
+        raw.oauth21.consent_cookie_path = None;
+        raw.oauth21.resources.clear();
+        raw.oauth21.clients.insert(
+            "dup".to_string(),
+            client("claude-desktop", &["https://a.example/cb"]),
+        );
+        let config = Config::resolve(raw).expect("a disabled server is not cross-checked");
+        assert!(!config.oauth21.enabled);
+        assert_eq!(config.oauth21.effective_consent_cookie_path(), "/");
+    }
+
+    #[test]
+    fn upstream_provider_must_name_a_configured_oidc_provider() {
+        let mut raw = enabled_raw();
+        raw.oauth21.upstream_provider = Some("nope".to_string());
+        assert_rejected(raw, "does not name a configured");
+
+        let mut raw = enabled_raw();
+        raw.providers.insert(
+            "apple".to_string(),
+            RawProviderConfig {
+                adapter: "apple".to_string(),
+                extra: HashMap::new(),
+            },
+        );
+        raw.oauth21.upstream_provider = Some("apple".to_string());
+        assert_rejected(raw, "adapter = \"oidc\"");
+    }
+
+    #[test]
+    fn enabled_requires_at_least_one_resource() {
+        let mut raw = enabled_raw();
+        raw.oauth21.resources.clear();
+        assert_rejected(raw, "at least one");
+    }
+
+    #[test]
+    fn static_client_ids_must_be_distinct_when_enabled() {
+        let mut raw = enabled_raw();
+        raw.oauth21.clients.insert(
+            "dup".to_string(),
+            client("claude-desktop", &["https://a.example/cb"]),
+        );
+        assert_rejected(raw, "every client_id must be unique");
+    }
+
+    #[test]
+    fn effective_issuer_must_carry_no_query_or_fragment() {
+        for issuer in ["https://auth.example.com?x=1", "https://auth.example.com#f"] {
+            let mut raw = enabled_raw();
+            raw.oauth21.issuer = Some(issuer.to_string());
+            assert_rejected(raw, "oauth21.issuer");
+        }
+        // The server.issuer fallback is checked only when it is the OAuth
+        // 2.1 issuer.
+        let mut raw = enabled_raw();
+        raw.oauth21.issuer = None;
+        raw.server.issuer = "https://auth.example.com/?tenant=1".to_string();
+        assert_rejected(raw, "server.issuer");
+
+        let mut raw = default_raw_config();
+        raw.server.issuer = "https://auth.example.com/?tenant=1".to_string();
+        Config::resolve(raw).expect("irrelevant while oauth21 is disabled");
+    }
+
+    // ── closed field domains (always) ───────────────────────────────────
+
+    #[test]
+    fn oauth21_urls_are_https_and_shaped_per_field() {
+        let mut raw = enabled_raw();
+        raw.oauth21.consent_url = Some("http://auth.example.com/consent".to_string());
+        assert_rejected(raw, "oauth21.consent_url");
+
+        for consent_url in [
+            "https://auth.example.com/consent?x=1",
+            "https://auth.example.com/consent#f",
+            "https:///consent",
+        ] {
+            let mut raw = enabled_raw();
+            raw.oauth21.consent_url = Some(consent_url.to_string());
+            assert_rejected(raw, "oauth21.consent_url");
+        }
+
+        let mut raw = enabled_raw();
+        raw.oauth21.upstream_redirect_uri = Some("https://auth.example.com/callback#f".to_string());
+        assert_rejected(raw, "oauth21.upstream_redirect_uri");
+        let mut raw = enabled_raw();
+        raw.oauth21.upstream_redirect_uri =
+            Some("https://auth.example.com/callback?tenant=a".to_string());
+        Config::resolve(raw).expect("upstream_redirect_uri may carry a query");
+
+        let mut raw = default_raw_config();
+        raw.oauth21.issuer = Some("http://auth.example.com".to_string());
+        assert_rejected(raw, "oauth21.issuer");
+    }
+
+    #[test]
+    fn ttls_are_strictly_positive_and_capped() {
+        for (tx_ttl, ok) in [("0s", false), ("1s", true), ("1h", true), ("61m", false)] {
+            let mut raw = default_raw_config();
+            raw.oauth21.tx_ttl = tx_ttl.to_string();
+            assert_eq!(Config::resolve(raw).is_ok(), ok, "tx_ttl = {tx_ttl}");
+        }
+        for (ttl, ok) in [("0s", false), ("1s", true), ("10m", true), ("601s", false)] {
+            let mut raw = default_raw_config();
+            raw.oauth21.auth_code_ttl = ttl.to_string();
+            assert_eq!(Config::resolve(raw).is_ok(), ok, "auth_code_ttl = {ttl}");
+        }
+        let mut raw = default_raw_config();
+        raw.oauth21.tx_ttl = "61m".to_string();
+        assert_rejected(raw, "oauth21.tx_ttl");
+    }
+
+    #[test]
+    fn consent_cookie_name_is_an_rfc6265_token() {
+        for name in [
+            "",
+            "has space",
+            "semi;colon",
+            "eq=",
+            "quote\"",
+            "é",
+            &"a".repeat(65),
+        ] {
+            let mut raw = default_raw_config();
+            raw.oauth21.consent_cookie_name = name.to_string();
+            assert_rejected(raw, "oauth21.consent_cookie_name");
+        }
+        for name in ["oidc_exchange_oauth_tx", "__Host-tx", "a", &"a".repeat(64)] {
+            assert!(CookieName::parse(name).is_ok(), "{name:?} is a valid token");
+        }
+    }
+
+    #[test]
+    fn invalid_explicit_consent_cookie_paths_are_rejected_at_load() {
+        let long = format!("/{}", "a".repeat(256));
+        for path in [
+            "",
+            "oauth",
+            "/a b",
+            "/a\tb",
+            "/a\u{7}b",
+            "/a\r\nSet-Cookie: x",
+            "/a;b",
+            "/a?b",
+            "/a#b",
+            "/a\\b",
+            "/a/./b",
+            "/a/../b",
+            "/..",
+            "/.",
+            "/a/%2e%2e/b",
+            "/é",
+            long.as_str(),
+        ] {
+            let mut raw = enabled_raw();
+            raw.oauth21.consent_cookie_path = Some(path.to_string());
+            assert_rejected(raw, "oauth21.consent_cookie_path");
+
+            // Closed domain: rejected even while the server is disabled.
+            let mut raw = default_raw_config();
+            raw.oauth21.consent_cookie_path = Some(path.to_string());
+            assert_rejected(raw, "oauth21.consent_cookie_path");
+        }
+        for path in [
+            "/",
+            "/oauth",
+            "/oauth/consent/",
+            "/a.b/c..d",
+            &format!("/{}", "a".repeat(255)),
+        ] {
+            assert!(CookiePath::parse(path).is_ok(), "{path:?} is a valid path");
+        }
+    }
+
+    #[test]
+    fn derived_consent_cookie_path_is_validated_when_enabled() {
+        let long = format!("https://auth.example.com/{}", "a".repeat(256));
+        for consent_url in [
+            "https://auth.example.com/a;b",
+            "https://auth.example.com/a/../consent",
+            long.as_str(),
+        ] {
+            let mut raw = enabled_raw();
+            raw.oauth21.consent_cookie_path = None;
+            raw.oauth21.consent_url = Some(consent_url.to_string());
+            assert_rejected(raw, "oauth21.consent_url (URL path component)");
+
+            // An explicit, valid path sidesteps the derived one.
+            let mut raw = enabled_raw();
+            raw.oauth21.consent_cookie_path = Some("/oauth".to_string());
+            raw.oauth21.consent_url = Some(consent_url.to_string());
+            let config = Config::resolve(raw).expect("explicit path wins");
+            assert_eq!(config.oauth21.effective_consent_cookie_path(), "/oauth");
+        }
+    }
+
+    // ── [oauth21.clients.<name>] ────────────────────────────────────────
+
+    #[test]
+    fn admitted_redirect_uri_forms() {
+        for uri in [
+            "https://app.example.com/callback",
+            "https://app.example.com:8443/cb?x=1",
+            "http://127.0.0.1:8765/callback",
+            "http://localhost/callback",
+            "http://LOCALHOST:9/cb",
+            "HTTP://127.0.0.1/cb",
+            "http://[::1]:9000/cb",
+            "http://127.0.0.1",
+            "com.example.app:/callback",
+            "com.example.app:callback",
+        ] {
+            validate_redirect_uri("f", uri)
+                .unwrap_or_else(|e| panic!("{uri:?} should be admitted: {e}"));
+        }
+    }
+
+    #[test]
+    fn refused_redirect_uri_forms() {
+        let long = format!("https://app.example.com/{}", "a".repeat(2048));
+        for uri in [
+            "",
+            "http://example.com/cb",
+            "http://127.0.0.1.evil.example/cb",
+            "http://localhost.evil.example/cb",
+            "http://[::2]/cb",
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "data:text/html,hi",
+            "vbscript:msgbox",
+            "blob:https://app.example.com/uuid",
+            "file:///etc/passwd",
+            "https://app.example.com/cb#frag",
+            "https://user@app.example.com/cb",
+            "https://user:pw@app.example.com/cb",
+            "http://user@127.0.0.1/cb",
+            "https:///cb",
+            "https:app.example.com/cb",
+            "relative/path",
+            "/cb",
+            "https://app.example.com/a b",
+            "https://app.example.com/cb\n",
+            " https://app.example.com/cb",
+            long.as_str(),
+        ] {
+            assert!(
+                validate_redirect_uri("oauth21.clients.x.redirect_uris", uri).is_err(),
+                "{uri:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn client_entries_are_validated_at_load() {
+        let with = |mutate: &dyn Fn(&mut RawOAuth21ClientConfig)| {
+            let mut raw = default_raw_config();
+            let mut entry = client("c", &["https://app.example.com/cb"]);
+            mutate(&mut entry);
+            raw.oauth21.clients.insert("c".to_string(), entry);
+            raw
+        };
+        Config::resolve(with(&|_| {})).expect("a valid client resolves");
+
+        assert_rejected(
+            with(&|c| c.client_id = " ".to_string()),
+            "oauth21.clients.c.client_id",
+        );
+        assert_rejected(
+            with(&|c| c.client_id = "x".repeat(2049)),
+            "oauth21.clients.c.client_id",
+        );
+        assert_rejected(
+            with(&|c| c.client_name = String::new()),
+            "oauth21.clients.c.client_name",
+        );
+        assert_rejected(
+            with(&|c| c.redirect_uris.clear()),
+            "oauth21.clients.c.redirect_uris: must be non-empty",
+        );
+        assert_rejected(
+            with(&|c| {
+                c.redirect_uris
+                    .push("https://app.example.com/cb".to_string())
+            }),
+            "duplicate entry",
+        );
+        assert_rejected(
+            with(&|c| {
+                c.redirect_uris
+                    .push("http://app.example.com/cb".to_string())
+            }),
+            "oauth21.clients.c.redirect_uris",
+        );
+        assert_rejected(
+            with(&|c| c.token_endpoint_auth_method = Some("client_secret_basic".to_string())),
+            "oauth21.clients.c.token_endpoint_auth_method",
+        );
+        Config::resolve(with(&|c| {
+            c.token_endpoint_auth_method = Some("none".to_string())
+        }))
+        .expect("explicit none resolves");
+        assert_rejected(
+            with(&|c| c.client_uri = Some("http://app.example.com".to_string())),
+            "oauth21.clients.c.client_uri",
+        );
+        assert_rejected(
+            with(&|c| c.logo_uri = Some("ftp://app.example.com/logo".to_string())),
+            "oauth21.clients.c.logo_uri",
+        );
+    }
+
+    #[test]
+    fn unknown_client_keys_are_refused_by_serde() {
+        let result: Result<RawOAuth21Config, _> = toml::from_str(
+            r#"
+[clients.c]
+client_id = "c"
+client_name = "C"
+redirect_uris = ["https://app.example.com/cb"]
+client_secret = "nope"
+"#,
+        );
+        assert!(result.is_err(), "client_secret is not a static-client key");
+    }
+
+    // ── [providers.<name>].authorization_endpoint ───────────────────────
+
+    #[test]
+    fn provider_authorization_endpoint_is_an_optional_https_url() {
+        let mut raw = enabled_raw();
+        raw.providers
+            .get_mut("microsoft")
+            .expect("provider")
+            .extra
+            .insert(
+                "authorization_endpoint".to_string(),
+                toml::Value::String("https://login.example.com/authorize".to_string()),
+            );
+        let config = Config::resolve(raw).expect("resolves");
+        assert_eq!(
+            config.providers["microsoft"]
+                .authorization_endpoint
+                .as_ref()
+                .map(HttpsUrl::as_str),
+            Some("https://login.example.com/authorize")
+        );
+
+        let config = Config::resolve(enabled_raw()).expect("resolves");
+        assert!(config.providers["microsoft"]
+            .authorization_endpoint
+            .is_none());
+
+        let mut raw = enabled_raw();
+        raw.providers
+            .get_mut("microsoft")
+            .expect("provider")
+            .extra
+            .insert(
+                "authorization_endpoint".to_string(),
+                toml::Value::String("http://login.example.com/authorize".to_string()),
+            );
+        assert_rejected(raw, "providers.microsoft.authorization_endpoint");
     }
 }
