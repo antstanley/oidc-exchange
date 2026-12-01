@@ -11,5 +11,5 @@ jobs:
           persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
         with:
-          version: 12.16.1
+          version: 12.25.1
       - run: pnpm install --frozen-lockfile

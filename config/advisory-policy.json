@@ -9,14 +9,14 @@
       "severity_threshold": "high",
       "unmaintained": "warn",
       "yanked": "warn",
-      "scanner": { "name": "cargo-deny", "version": "0.20.2" }
+      "scanner": { "name": "cargo-deny", "version": "0.22.2" }
     },
     "pnpm": {
       "lockfile": "pnpm-lock.yaml",
       "severity_threshold": "high",
       "unmaintained": "warn",
       "yanked": "warn",
-      "scanner": { "name": "pnpm", "version": "12.16.1" }
+      "scanner": { "name": "pnpm", "version": "12.25.1" }
     },
     "python": {
       "lockfile": "bindings/python/uv.lock",
