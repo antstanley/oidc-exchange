@@ -1,0 +1,785 @@
+# Change: Multi-audience resource profiles and strict per-audience session isolation
+
+**Status:** Proposed · **Date:** 2026-12-01 · **Owner:** Ant Stanley · **Target:** service (crates/core, crates/adapters, crates/server, crates/test-utils)
+
+Add named OAuth 2.1 resource/audience profiles under `[oauth21.resources.<name>]` alongside the existing `[token]` first-party profile, and bind every refresh-token family to its `session_kind` (`first_party` or `oauth_client`), single `audience`, optional `client_id`, optional `client_name`, and granted `scopes`. Every issued access JWT carries exactly one `aud` string; `oauth_client` access JWTs additionally carry the opaque `ses_` session identifier as `sid`, `client_id`, and space-delimited `scope` when non-empty. Refreshing a session enforces strict audience, client, and scope-subset isolation before rotating, existing first-party exchange paths can never target an `[oauth21.resources.*]` URI, `GET /internal/users/{id}/sessions` surfaces the new family metadata, and `PATCH /internal/users/{id}/sessions/{sessionId}/scopes` lets an operator permanently narrow an `oauth_client` session's granted scopes with mandatory operator-attributed auditing. Pre-existing session rows remain backward compatible across all five storage adapters (SQLite, PostgreSQL, DynamoDB, LMDB, and Valkey). Resolves GitHub issue #81 and establishes the multi-audience session foundation consumed by sibling change specs `2026-12-01-oauth21_authorization_server.md` (#82) and `2026-12-01-oauth21_cimd_resolver.md` (#83).
+
+---
+
+## Motivation
+
+Today `oidc-exchange` configures a single static `[token].audience` and mints every access token for that audience. Supporting downstream OAuth 2.1 resource servers — specifically a remote MCP (`2026-07-28`) endpoint alongside an existing first-party web API — requires distinct audience profiles with independent token lifetimes and allowed scope sets. Without strict per-audience session binding, a refresh token minted for a third-party MCP client could be refreshed for a first-party admin API audience, or an operator could not inspect or narrow the scopes of an active OAuth client session independently of the user's first-party sessions.
+
+This change introduces the resource-profile configuration, session-family isolation invariants, JWT claim layout, storage migrations across all five session adapters, and operator session-management controls. Downstream OAuth 2.1 authorization endpoints (`/authorize`, `/callback`, PKCE, consent transactions) and Client ID Metadata Document resolution are specified separately in #82 and #83 and build directly on the `oauth_client` session model and `[oauth21.resources.*]` profiles defined here.
+
+---
+
+## Affected spec pages
+
+| Canonical page | Nature of change |
+|---|---|
+| [`.specs/service/specs/00-overview.md`](../service/specs/00-overview.md) | Update the single-`aud` decision to note named per-resource profiles alongside `[token].audience` |
+| [`.specs/service/specs/01-domain-model.md`](../service/specs/01-domain-model.md) | Add `SessionKind`, `NarrowSessionScopesRequest`, and `ResourceProfileConfig`; extend `Session`, `SessionSummary`, `AccessTokenClaims`, `TokenResponse`, `AuditEventType`, `AdminMutationKind`, session lifecycle, and required query patterns |
+| [`.specs/service/specs/02-ports-and-adapters.md`](../service/specs/02-ports-and-adapters.md) | Add `SessionRepository::update_session_scopes`; extend SR2 compare-and-swap condition to guard against concurrent scope narrowing; extend the session-store conformance suite |
+| [`.specs/service/specs/03-service-flows.md`](../service/specs/03-service-flows.md) | Pin first-party exchange to `first_party` and `[token].audience`; enforce audience, `client_id`, resource-existence, and scope-subset binding on refresh; support `oauth_client` JWT building, validation, and `/revoke`; add `admin_narrow_user_session_scopes` |
+| [`.specs/service/specs/04-http-api.md`](../service/specs/04-http-api.md) | Extend `GET /internal/users/{id}/sessions` response; add `PATCH /internal/users/{id}/sessions/{sessionId}/scopes`; extend `POST /token` parameter table and error mapping with `invalid_target` and `invalid_scope` |
+| [`.specs/service/specs/06-configuration.md`](../service/specs/06-configuration.md) | Clarify `[token].audience` as the first-party profile; add `[oauth21]` and `[oauth21.resources.<name>]` section, validation rules, audience-collision checks, and defaults summary row |
+| [`.specs/service/specs/07-telemetry-and-audit.md`](../service/specs/07-telemetry-and-audit.md) | Record mandatory operator-attributed `SessionScopesNarrowed` audit emission and `detail` keys |
+| [`.specs/service/specs/08-persistence.md`](../service/specs/08-persistence.md) | Document the five new session fields, backward-compatible defaults, scope-conditioned rotation CAS, and `update_session_scopes` across DynamoDB, PostgreSQL, SQLite, LMDB, and Valkey |
+| [`.specs/service/specs/canonical-types.schema.json`](../service/specs/canonical-types.schema.json) | Covered in `Type changes`: add `SessionKind`, `NarrowSessionScopesRequest`, `ResourceProfileConfig`; extend `Session`, `SessionSummary`, `TokenResponse`, `AccessTokenClaims`, and `AuditEventType` |
+| [`.specs/canonical-types.schema.json`](../canonical-types.schema.json) | Covered in `Type changes`: add `invalid_target` and `invalid_scope` to `OAuthErrorEnvelope` |
+
+---
+
+## Proposed changes
+
+### `.specs/service/specs/00-overview.md` → Assumptions and open questions (Modify)
+
+Replace the `*Single \`aud\` string.*` decision under `### Decisions` with:
+
+> - *Single `aud` string per token, multi-audience by profile.* **Every issued access JWT carries exactly one `aud` string, never an array.** First-party sessions bind to `[token].audience`; OAuth 2.1 client sessions bind to one named `[oauth21.resources.<name>].uri` profile. Each session family is isolated to its bound audience for its entire lifetime.
+
+### `.specs/service/specs/01-domain-model.md` → Entities → Session (`domain/session.rs`) (Modify)
+
+Replace the `struct Session` code block and update the `sid` clause in the first paragraph (keeping the `refresh_token_hash`, request-context, and `location` prose intact), then append the multi-audience binding and pre-allocation paragraphs:
+
+> ```rust
+> #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+> #[serde(rename_all = "snake_case")]
+> enum SessionKind {
+>     #[default]
+>     FirstParty,
+>     OauthClient,
+> }
+>
+> struct Session {
+>     user_id: String,
+>     refresh_token_hash: Secret<String>,   // SHA-256 hex; never the raw token
+>     family_id: String,                    // "fam_…"; stable across every rotation
+>     generation: u32,                      // 0 at exchange, +1 per rotation
+>     provider: String,
+>     expires_at: DateTime<Utc>,            // absolute; set at exchange, never moved
+>     rotated_at: Option<DateTime<Utc>>,    // when this generation was issued; None at generation 0
+>     device_id: Option<String>,
+>     user_agent: Option<String>,
+>     ip_address: Option<String>,
+>     location: Option<SessionLocation>,    // #[serde(default)]; None for older rows or when none supplied
+>     session_kind: SessionKind,            // #[serde(default)]; FirstParty for older rows
+>     audience: String,                     // #[serde(default)]; "" sentinel on older rows → [token].audience
+>     client_id: Option<String>,            // #[serde(default)]; None for first_party and older rows
+>     client_name: Option<String>,          // #[serde(default)]; optional display name for oauth_client
+>     scopes: Vec<String>,                  // #[serde(default)]; deduplicated sorted RFC 6749 §3.3 tokens
+>     created_at: DateTime<Utc>,            // when the family was created
+> }
+> ```
+>
+> A `Session` is one **generation** of a token family. The raw refresh token exists only in memory during issuance and in the response to the client; only the hash is stored. `family_id` and `created_at` identify the sign-in and survive rotation; `expires_at` is the family's absolute deadline and is copied unchanged into every replacement. `device_id`, `user_agent`, and `ip_address` are populated from the request context: the audit-context middleware captures them at the HTTP edge and the exchange flow threads them into the stored session. `refresh_token_hash` is the *generation's* lookup key — every `SessionRepository` lookup takes it — while `family_id` is the *stable* internal family identity: `first_party` access tokens carry `family_id` (`fam_…`) as their `sid` claim, and `oauth_client` access tokens carry `session_id_for_family(&family_id)` (`ses_…`) as their `sid` claim, so every presented access token names the one token family it belongs to across every rotation.
+>
+> `location` is `Option<SessionLocation>` (`#[serde(default)]`; `None` for rows written before this field existed and whenever the caller supplied none). It is set at exchange from `ExchangeRequest.location` and copied unchanged into every replacement generation at rotation, exactly as `device_id`, `user_agent`, and `ip_address` are.
+>
+> Every session family is bound at creation to a `session_kind` (`first_party` or `oauth_client`), a single `audience`, optional `client_id` and `client_name`, and a granted `scopes` list. Rows persisted before these fields existed read as `session_kind = FirstParty`, `audience = ""` (resolved in core via `Session::effective_audience` to `[token].audience`), `client_id = None`, `client_name = None`, and `scopes = []`. Every newly created or rotated generation writes the concrete non-empty `audience`. `session_kind`, `audience`, `client_id`, and `client_name` are immutable for the life of the family and copied unchanged into every replacement generation. `scopes` is stored in deduplicated lexicographical order (each entry a valid RFC 6749 §3.3 `scope-token`, 1–128 ASCII characters, at most 64 entries) and is copied into every replacement generation; only `PATCH /internal/users/{id}/sessions/{sessionId}/scopes` narrows the family's stored `scopes`.
+>
+> Every session family — both `first_party` and `oauth_client` — uses a `fam_` + lowercase ULID `family_id` as its internal key in storage. External surfaces derive its opaque `ses_` identifier deterministically through `session_id_for_family(&family_id)`. Callers that pre-allocate a session identity before persisting generation 0 mint `family_id = new_family_id()`, derive the opaque `ses_` identifier through `session_id_for_family(&family_id)`, and pass that `family_id` when constructing the generation-0 `Session`.
+
+### `.specs/service/specs/01-domain-model.md` → Entities → SessionLocation and SessionSummary (`domain/session.rs`) (Modify)
+
+Replace `struct SessionSummary` (keeping `SessionLocation`, its `SessionLocation::new` paragraph, and the existing `SessionSummary` opaque-id derivation paragraph unchanged), add `NarrowSessionScopesRequest`, and append the constructor/request paragraph:
+
+> ```rust
+> struct SessionSummary {
+>     id: String,                         // "ses_…", opaque and stable per family
+>     provider: String,
+>     session_kind: SessionKind,          // "first_party" | "oauth_client"
+>     audience: String,                   // bound audience; legacy "" resolved to [token].audience
+>     client_id: Option<String>,          // OAuth client identifier; null for first_party
+>     client_name: Option<String>,        // optional OAuth client display name; null for first_party
+>     scopes: Vec<String>,                // granted scopes; [] for first_party
+>     user_agent: Option<String>,
+>     ip_address: Option<String>,
+>     location: Option<SessionLocation>,
+>     created_at: DateTime<Utc>,
+>     expires_at: DateTime<Utc>,
+> }
+>
+> struct NarrowSessionScopesRequest {
+>     scopes: Vec<String>,
+> }
+> ```
+>
+> `SessionSummary::from_session(session, default_audience)` builds the read model from a live `Session`, resolving a legacy empty `audience` sentinel to `default_audience` (`[token].audience`) so `SessionSummary.audience` is always non-empty. `NarrowSessionScopesRequest` is the JSON body accepted by `PATCH /internal/users/{id}/sessions/{sessionId}/scopes`; `scopes` must be a list of valid RFC 6749 §3.3 `scope-token` strings that is a subset of the session family's currently granted `scopes` (the empty list is valid and removes all scopes).
+
+### `.specs/service/specs/01-domain-model.md` → Entities → Token types (`domain/token.rs`) (Modify)
+
+Replace the `TokenResponse` and `AccessTokenClaims` bullets (keeping `ProviderTokens` and `IdentityClaims` unchanged):
+
+> - **`TokenResponse`** — the `/token` body: `access_token`, optional `refresh_token` (present on exchange and on refresh; absent on refresh only when `token.refresh_rotation = false`), `token_type` (always `"Bearer"`), `expires_in` seconds, and optional `scope` (space-delimited granted scopes; omitted on `first_party` responses and whenever an `oauth_client` token carries no scopes).
+> - **`AccessTokenClaims`** — JWT payload: `sub` (internal user id), `iss`, `aud` (always a single string, never an array: `[token].audience` for `first_party` sessions or `[oauth21.resources.<name>].uri` for `oauth_client` sessions), `sid` (`family_id` `fam_…` for `first_party` sessions; opaque `ses_…` from `session_id_for_family` for `oauth_client` sessions), `iat`, `exp`, optional `client_id` (present on `oauth_client` tokens, omitted on `first_party` tokens), optional `scope` (space-delimited granted scopes on `oauth_client` tokens when non-empty; omitted on `first_party` tokens and when an `oauth_client` session has no granted scopes), plus a flattened `custom: HashMap<String, Value>` of resolved claims. All six core registered fields (`sub`, `iss`, `aud`, `sid`, `iat`, `exp`) remain required on serialization and deserialization.
+
+### `.specs/service/specs/01-domain-model.md` → Entities → Exchange request types (`service/exchange.rs`) (Modify)
+
+Append after the existing paragraph:
+
+> `RefreshRequest` carries `refresh_token`, optional `resource: Option<String>` (RFC 8707 resource indicator), optional `client_id: Option<String>`, optional `scope: Option<String>` (space-delimited requested scopes), and the client context fields (`client_addr`, `user_agent`, `device_id`). `ExchangeRequest` carries no `resource`, `client_id`, or `scope`: first-party exchange always creates a `first_party` session bound to `[token].audience`.
+
+### `.specs/service/specs/01-domain-model.md` → Entities → AuditEvent (`domain/audit.rs`) (Modify)
+
+Replace the `AuditEventType` variant sentence (adding `SessionScopesNarrowed` directly after `AllSessionsRevoked`):
+
+> `AuditEventType` variants: `TokenExchange`, `TokenRefresh`, `TokenRevocation`, `SessionRevoked`, `AllSessionsRevoked`, `SessionScopesNarrowed`, `UserCreated`, `UserUpdated`, `UserSuspended`, `UserDeleted`, `ValidationFailed`, `RegistrationDenied`, `ProviderError`, `Unauthorized`, `ThrottleExceeded`, `RefreshTokenReuse`, `MissingCredential`, `InvalidCredential`, `NotConfigured`, `StoreError`.
+
+### `.specs/service/specs/01-domain-model.md` → Entities → SecurityEvent and ClientAddr (`domain/audit.rs`) (Modify)
+
+Append to the `AdminMutationKind` paragraph:
+
+> `AdminMutationKind` also includes `SessionScopesNarrowed`, which renders as `AuditEventType::SessionScopesNarrowed` at `Notice` severity on the mandatory operator-attributed channel.
+
+### `.specs/service/specs/01-domain-model.md` → Entities (Add)
+
+> ### ResourceProfileConfig (`config.rs`)
+>
+> ```rust
+> struct ResourceProfileConfig {
+>     uri: CanonicalResourceUri,            // canonical RFC 8707 https URI; becomes JWT aud
+>     access_token_ttl: Option<Duration>,   // falls back to token.access_token_ttl
+>     refresh_token_ttl: Option<Duration>,  // falls back to token.refresh_token_ttl
+>     scopes: Vec<String>,                  // allowed RFC 6749 §3.3 scope tokens, unique
+> }
+> ```
+>
+> A named OAuth 2.1 resource/audience profile declared under `[oauth21.resources.<name>]`. `effective_access_token_ttl(&token_config)` and `effective_refresh_token_ttl(&token_config)` resolve optional overrides against `[token]`. Every configured resource `uri` is unique across `[oauth21.resources.*]`, distinct from `[token].audience`, and — when `operator_token` internal auth is enabled — distinct from `[internal_api].token_audience`.
+
+### `.specs/service/specs/01-domain-model.md` → Lifecycles → Session (Modify)
+
+Append to the rotation paragraph:
+
+> A rotated generation also inherits the family's `session_kind`, `audience`, `client_id`, `client_name`, and stored `scopes` unchanged (with a legacy empty `audience` materialized to `[token].audience`). Down-scoping a `refresh_token` request narrows only the minted access token; narrowing the family's stored `scopes` happens solely through `PATCH /internal/users/{id}/sessions/{sessionId}/scopes` and takes effect on the next refresh immediately.
+
+### `.specs/service/specs/01-domain-model.md` → Required query patterns (Modify)
+
+Add row to the query-patterns table:
+
+> | Narrow a live session family's scopes | `SessionRepository::update_session_scopes(token_hash, family_id, scopes)` |
+
+### `.specs/service/specs/02-ports-and-adapters.md` → Port traits → SessionRepository (`ports/repository.rs`) (Modify)
+
+Add method to the `SessionRepository` trait signature block:
+
+> ```rust
+> async fn update_session_scopes(
+>     &self,
+>     token_hash: &Secret<String>,
+>     family_id: &str,
+>     scopes: &[String],
+> ) -> Result<bool>;
+> ```
+
+Update **SR2** in the five-obligations table:
+
+> | **SR2** | **Atomicity.** `rotate_refresh_token` applies its three effects — delete the live session, write the retirement record, install the replacement — as one atomic unit conditioned on `live_hash` still being live **and** its stored `scopes` still matching `replacement.scopes`, or applies none of them. A partial application either strands the old generation as still-valid or locks the holder out of a session they legitimately hold; conditioning on `scopes` prevents a concurrent refresh from overwriting a scope narrowing applied by `update_session_scopes`. |
+
+Append method description after `list_live_sessions`:
+
+> `update_session_scopes` atomically replaces `scopes` on the live session identified by `(token_hash, family_id)` and returns `Ok(true)`. Callers supply `scopes` as a validated, deduplicated, lexicographically sorted slice of RFC 6749 §3.3 scope tokens. When no live generation matches — because a concurrent rotation advanced the live hash or the family was revoked — it modifies nothing and returns `Ok(false)`. The `token_hash` parameter is `&Secret<String>` so adapter instrumentation cannot log it.
+
+### `.specs/service/specs/02-ports-and-adapters.md` → Session-store conformance suite (Modify)
+
+Append to the conformance-suite bullet list:
+
+> - `session_kind`, `audience`, `client_id`, `client_name`, and `scopes` round-trip on `store_refresh_token`, `resolve_refresh_token`, and `list_live_sessions`, and survive `rotate_refresh_token`;
+> - a row persisted without the multi-audience fields reads back with `session_kind = FirstParty`, `audience = ""`, `client_id = None`, `client_name = None`, and `scopes = []`;
+> - `update_session_scopes` updates a live generation's scopes and returns `true`, returns `false` when the hash or `family_id` does not match a live generation, and leaves the store unchanged on `false`;
+> - `rotate_refresh_token` returns `false` and leaves the store byte-identical when `update_session_scopes` narrowed the live generation's scopes after the caller read it (SR2 scope-preservation race).
+
+### `.specs/service/specs/03-service-flows.md` → Token exchange (`exchange.rs`) (Modify)
+
+Replace steps 6–8 with:
+
+> 6. **Store session** — mint the family id (`fam_` + lowercase ULID), set `generation = 0`, `rotated_at = None`, `expires_at = now + refresh_token_ttl`, `session_kind = SessionKind::FirstParty`, `audience = config.token.audience`, `client_id = None`, `client_name = None`, `scopes = []`; `store_refresh_token`. First-party exchange never accepts a resource indicator and can never target an `[oauth21.resources.*]` URI.
+> 7. **Sign access token** — `build_access_token(&user, &session, &[])` (below): the token is minted for `[token].audience` with `sid = session.family_id`.
+> 8. **Respond** — `TokenResponse { access_token, refresh_token: Some(opaque), token_type: "Bearer", expires_in, scope: None }` (`scope` omitted on serialization).
+
+### `.specs/service/specs/03-service-flows.md` → Token refresh (`refresh.rs`) (Modify)
+
+Replace steps 4–10 and update the **Rotation disabled** paragraph:
+
+> 4. `session.expires_at < now` → `InvalidToken`. The family's absolute expiry is fixed at exchange; rotation never moves it.
+> 5. **Audience, client, resource, and scope binding** (evaluated before any user lookup or store write; failure never rotates the family and emits mandatory `SecurityEvent::AuthenticationFailed` — rendered as `ValidationFailed` at `Warning` with `AuditOutcome::Failure(AuditFailure::AuthenticationFailed)`):
+>    - Resolve `family_audience = session.effective_audience(config.token.audience.as_str())`.
+>    - If `request.resource` is present and differs from `family_audience` → emit `ValidationFailed` (`Warning`) and return `Error::InvalidTarget` (`400 invalid_target`).
+>    - For `SessionKind::FirstParty`: if `request.client_id` is present → emit `ValidationFailed` (`Warning`) and return `Error::InvalidGrant` (`400 invalid_grant`).
+>    - For `SessionKind::OauthClient`:
+>      - `request.client_id` must be present and equal to `session.client_id`; absence or mismatch → emit `ValidationFailed` (`Warning`) and return `Error::InvalidGrant` (`400 invalid_grant`).
+>      - Look up the configured `[oauth21.resources.<name>]` profile whose `uri == family_audience`. If the profile was removed from configuration, fail closed: emit `ValidationFailed` (`Warning`) and return `Error::InvalidTarget` (`400 invalid_target`).
+>    - Scope check: if `request.scope` is present, parse space-delimited RFC 6749 §3.3 scope tokens (malformed or empty → emit `ValidationFailed` (`Warning`) and return `Error::InvalidScope`) and verify every requested token is present in `session.scopes` (`requested_scopes ⊆ session.scopes`; any scope not in `session.scopes`, including any scope requested on a `first_party` session → emit `ValidationFailed` (`Warning`) and return `Error::InvalidScope`). Set `effective_scopes` to the deduplicated sorted requested scopes, or to `session.scopes` when `request.scope` is absent.
+> 6. `get_user_by_id(session.user_id)`; missing → `InvalidToken`; suspended → `UserSuspended`. Both are decided before anything is written.
+> 7. Mint the replacement — 32 random bytes, base64url-no-pad for the opaque token, SHA-256 hex of the bytes for the new hash. The replacement `Session` inherits `family_id`, `user_id`, `provider`, `created_at`, `expires_at`, `location`, device fields, `session_kind`, `audience` (materialized to `family_audience`), `client_id`, `client_name`, and `scopes` (`live.scopes` unchanged) from the live generation, and sets `generation = live.generation + 1` and `rotated_at = now`.
+> 8. `rotate_refresh_token(live_hash, replacement)` — one atomic compare-and-swap conditioned on `live_hash` still being the family's live generation and its stored `scopes` still equalling `replacement.scopes`. It deletes the live session, writes a `RetiredRefreshToken` for `live_hash` naming the replacement as its successor, and installs the replacement, or it writes nothing. A `false` return means a concurrent redemption or scope narrowing won the race; the caller returns `InvalidToken` without revoking the family (on a concurrent redemption, the loser's retry lands on the grace path; on a concurrent scope narrowing, the retry reads the narrowed scopes).
+> 9. `build_access_token(&user, &replacement, &effective_scopes)` — signs the access token with the family's bound audience, TTL, `sid`, optional `client_id`, and optional `scope` (see *Build access token*).
+> 10. Audit `TokenRefresh` at `Info` with `detail { family_id, generation, grace, session_kind, audience }` (plus `client_id` when present). No token hash appears in an audit event.
+> 11. Respond `TokenResponse { access_token, refresh_token: Some(replacement), token_type: "Bearer", expires_in, scope }` (`scope` populated only for `oauth_client` responses with non-empty `effective_scopes`).
+>
+> **Rotation disabled.** With `token.refresh_rotation = false` the flow runs steps 1–2, 4, 5, 6, 9 (passing `&session` instead of `&replacement`), and 10 and responds with `refresh_token: None` (and optional `scope` for `oauth_client`). Audience, `client_id`, resource-profile existence, and scope-subset checks remain enforced identically. Nothing is minted and nothing is retired. Retirement records left over from a rotation-enabled period still resolve until they expire; while rotation is off, `Superseded` and `Retired` are treated as `Unknown` — refused as `InvalidToken`, no alarm, no family revocation — because the switch disables the response along with the rotation.
+
+### `.specs/service/specs/03-service-flows.md` → Revocation (`revoke.rs`) (Modify)
+
+Replace the `hint access_token` bullet with:
+
+> - hint `access_token` → `validate_access_token(token)` (below).
+>   - When `claims.aud == config.token.audience` (a `first_party` token), `claims.sid` must be a well-formed family identifier (`fam_` + lowercase ULID) — a validated token whose `sid` is not (including one minted before rotation shipped, carrying a 64-hex refresh-token hash) fails closed with the same fixed-reason rejection and revokes nothing. `revoke_family(claims.sid)` removes the live generation and every retained retirement record of that family and audits `TokenRevocation` with `family_id` and `sessions_revoked` in `detail`.
+>   - When `claims.aud` matches a configured `[oauth21.resources.<name>].uri` (an `oauth_client` token), `claims.sid` must be a well-formed opaque session identifier (`ses_` + 22 base64url characters). The flow resolves `claims.sid` against `list_live_sessions(&claims.sub, now, 50)` requiring `!s.family_id.is_empty()`, `s.session_kind == SessionKind::OauthClient`, `session_id_for_family(&s.family_id) == claims.sid`, and `s.audience == claims.aud`, then calls `revoke_family(&family_id)` and audits `TokenRevocation` with `family_id` and `sessions_revoked` in `detail`. If no matching live family exists, it emits the same `ValidationFailed` rejection and returns 200.
+>   - In both arms, the subject's other families — across all audiences — are untouched, and `revoke_all_user_sessions` is not reachable from `/revoke`.
+
+### `.specs/service/specs/03-service-flows.md` → Build access token (`service/mod.rs::build_access_token`) (Modify)
+
+Replace steps 1–2 with:
+
+> 1. Select the TTL, audience, and OAuth claims from the session:
+>    - `SessionKind::FirstParty` → `aud = config.token.audience`, `ttl = config.token.access_token_ttl`, `sid = session.family_id`, `client_id = None`, `scope = None` (`effective_scopes` must be empty).
+>    - `SessionKind::OauthClient` → require a well-formed `session.family_id` (`fam_` + lowercase ULID), a present non-empty `session.client_id`, and a configured `[oauth21.resources.<name>]` profile matching `session.audience` (any violation fails closed); `aud = resource.uri`, `ttl = resource.effective_access_token_ttl(&config.token)`, `sid = session_id_for_family(&session.family_id)`, `client_id = session.client_id`, `scope = (!effective_scopes.is_empty()).then(|| effective_scopes.join(" "))`.
+> 2. Assemble `AccessTokenClaims { sub: user.id, iss: server.issuer, aud, sid, iat, exp, client_id, scope, custom }`, where `custom` comes from `resolve_custom_claims(&config.token.custom_claims, user)`. Every issued access JWT carries exactly one `aud` string — never an array.
+
+### `.specs/service/specs/03-service-flows.md` → Validate access token (`service/mod.rs::validate_access_token`) (Modify)
+
+Replace step 5 with:
+
+> 5. `iss == server.issuer`; `aud` equals `token.audience` or a configured `[oauth21.resources.<name>].uri`.
+
+### `.specs/service/specs/03-service-flows.md` → Custom claims (`claims.rs`) (Modify)
+
+Replace the reserved-names paragraph with:
+
+> The closed 24-name `RESERVED_CLAIMS` set — covering the RFC 7519 §4.1 registered claims (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`), OpenID Connect / RFC 9068 / RFC 7800 claims (`acr`, `amr`, `at_hash`, `auth_time`, `azp`, `c_hash`, `cnf`, `nonce`, `sid`, `typ`, `client_id`), and de-facto authorization claims (`scope`, `scp`, `roles`, `groups`, `entitlements`, `permissions`) — is rejected at config validation and admin claim-write boundaries and defensively dropped from both sources at token build. `[token.custom_claims]` and `user.claims` render for both `first_party` and `oauth_client` access tokens; because `client_id`, `scope`, `sid`, and `aud` are in `RESERVED_CLAIMS`, neither config templates nor per-user claims can shadow or forge OAuth 2.1 access-token claims.
+
+### `.specs/service/specs/03-service-flows.md` → Admin operations (`user_admin.rs`) (Modify)
+
+Replace the `admin_list_user_sessions` row, insert `admin_narrow_user_session_scopes`, and append the `session_kind`-independence sentences to the existing `admin_revoke_user_session` and `admin_revoke_user_sessions` rows:
+
+> | `admin_list_user_sessions` | `get_user_by_id`; `None` when the user is absent or soft-deleted, otherwise `list_live_sessions(user_id, now, 50)` mapped via `SessionSummary::from_session(s, config.token.audience)` (one per family, newest first, including `session_kind`, `audience`, `client_id`, `client_name`, and `scopes`); a pre-rotation row with no `family_id` has no stable id and is omitted |
+> | `admin_narrow_user_session_scopes` | `load_live_user(user_id)` (`NotFound` if absent or soft-deleted). Validate every requested scope token per RFC 6749 §3.3 (malformed or exceeding 64 scopes → `InvalidRequest`), deduplicate, and sort. Retry up to 5 times on concurrent rotation: resolve `session_id` among `list_live_sessions(user_id, now, 50)` (skipping rows with an empty `family_id`; `NotFound` when absent, malformed, or owned by another user); require `session_kind == OauthClient` (`InvalidRequest` on `first_party`); require `new_scopes ⊆ current_scopes` (`InvalidRequest` if adding any scope not already granted); call `update_session_scopes(&live.refresh_token_hash, &live.family_id, &new_scopes)`. On `true`, emit the operator-attributed `SessionScopesNarrowed` event and return the updated `SessionSummary`; on `false`, retry (returning `NotFound` if the family was revoked or `Conflict` if the retry budget exhausts). |
+
+Append to the existing `admin_revoke_user_session` row:
+
+> Revokes only the named session family regardless of `session_kind`, leaving all other families of the user (across all audiences) intact.
+
+Append to the existing `admin_revoke_user_sessions` row:
+
+> Revokes every live session family of the user regardless of `session_kind` (`first_party` and `oauth_client` alike). `admin_delete_user` and `admin_update_user` (on transition to `Suspended` or `Deleted`) likewise revoke every family regardless of `session_kind`.
+
+Update the session-events portion of the audit paragraph (replacing the sentences from "`admin_revoke_user_session` → `SessionRevoked`" through "emits nothing."):
+
+> `admin_revoke_user_session` → `SessionRevoked` with `detail.session_id`; `admin_revoke_user_sessions` → `AllSessionsRevoked` with `detail.sessions_revoked`; `admin_narrow_user_session_scopes` → `SessionScopesNarrowed` (`Notice`) with `detail { session_id, audience, client_id?, previous_scopes, new_scopes, removed_scopes }`. All three session events are operator-attributed, mandatory-channel, and carry the user id as the subject. None of those `detail` maps ever holds a token, hash, or family id. A single revocation that finds no matching session and a rejected scope-narrowing call (`404`, `400`, `409`) mutate nothing and emit no session audit event. Scope narrowing takes effect on the next refresh immediately and does not invalidate already-issued access JWTs before their `exp`.
+
+### `.specs/service/specs/04-http-api.md` → Routes → Internal (mounted for roles `admin` and `all` only when `internal_api.enabled = true`, behind Bearer auth) (Modify)
+
+Add row to the internal routes table:
+
+> | PATCH | `/internal/users/{id}/sessions/{sessionId}/scopes` | narrow the granted `scopes` of a live `oauth_client` session (`{ "scopes": string[] }`); `200` updated `SessionSummary`; `404` for an unknown or soft-deleted user or an id not among that user's live sessions; `400` for a `first_party` session, malformed scope syntax, or adding any scope not already granted; `409` if concurrent rotations exhaust the update retry budget |
+
+Replace the `GET /internal/users/{id}/sessions` response paragraph with:
+
+> `GET /internal/users/{id}/sessions` responds `200` with `{ "sessions": [SessionSummary…] }`. Each item carries `id`, `provider`, `session_kind`, `audience`, `client_id` (`null` for `first_party`), `client_name` (`null` for `first_party`), `scopes` (`[]` for `first_party`), `user_agent`, `ip_address`, optional `location` (omitted when none was recorded), `created_at`, and `expires_at`. `PATCH /internal/users/{id}/sessions/{sessionId}/scopes` returns the same `SessionSummary` object (`200`) reflecting the narrowed `scopes`, which take effect on the next refresh immediately. `DELETE /internal/users/{id}/sessions/{sessionId}` revokes only that family; `DELETE /internal/users/{id}/sessions` and `DELETE /internal/users/{id}` revoke every family of the user regardless of `session_kind`.
+
+### `.specs/service/specs/04-http-api.md` → Routes → POST /token request (Modify)
+
+Replace the form examples and per-grant parameter table with:
+
+> ```
+> # code exchange:  grant_type=authorization_code & code=… & redirect_uri=… & provider=google
+> # direct token:   grant_type=id_token & id_token=… & provider=google
+> #                 [& provider_access_token=…]
+> # refresh:        grant_type=refresh_token & refresh_token=…
+> #                 [& resource=…] [& client_id=…] [& scope=…]
+> ```
+>
+> | `grant_type` | Required parameters | Optional parameters | Rejected if present |
+> |---|---|---|---|
+> | `authorization_code` | `provider`, `code`, `redirect_uri` | — | `id_token`, `refresh_token`, `provider_access_token`, `resource` (`invalid_target`), `client_id`, `scope` |
+> | `id_token` | `provider`, `id_token` | `provider_access_token` | `code`, `redirect_uri`, `refresh_token`, `resource` (`invalid_target`), `client_id`, `scope` |
+> | `refresh_token` | `refresh_token` | `resource`, `client_id`, `scope` | `provider`, `code`, `redirect_uri`, `id_token`, `provider_access_token` |
+
+Append rows to the token-endpoint errors table:
+
+> | Condition | HTTP | `error` | `error_description` |
+> |---|---|---|---|
+> | `resource` present on an exchange grant (`authorization_code` or `id_token`) | 400 | `invalid_target` | `the requested resource target is invalid or not permitted for this grant` |
+> | `resource` on `refresh_token` does not match the family's bound `audience`, or the family's resource profile was removed from config | 400 | `invalid_target` | `the requested resource target is invalid or not permitted for this grant` |
+> | `client_id` on `refresh_token` is present for a `first_party` family, or absent/mismatched for an `oauth_client` family | 400 | `invalid_grant` | `the provided grant could not be validated` |
+> | `scope` on `refresh_token` is malformed or names any scope not in the family's granted `scopes` | 400 | `invalid_scope` | `the requested scope is invalid, unknown, or exceeds the granted scopes` |
+
+### `.specs/service/specs/04-http-api.md` → Error mapping (`error.rs`) (Modify)
+
+Add two rows to the domain-error mapping table:
+
+> | Domain error | HTTP | `error` |
+> |---|---|---|
+> | `InvalidTarget` | 400 | `invalid_target` |
+> | `InvalidScope` | 400 | `invalid_scope` |
+
+### `.specs/service/specs/06-configuration.md` → Sections → `[token]` (Modify)
+
+Replace the `audience` parenthetical in the opening sentence with:
+
+> `audience` (**required**, non-empty — the default first-party `aud` claim stamped on every `first_party` access token; named OAuth 2.1 resource profiles define separate audiences under `[oauth21.resources.<name>]`)
+
+### `.specs/service/specs/06-configuration.md` → Sections (Add)
+
+> ### `[oauth21]` and `[oauth21.resources.<name>]`
+>
+> Optional named resource/audience profiles for OAuth 2.1 downstream resource servers (such as a remote MCP server). `[oauth21].resources` defaults to an empty map; when empty, only the `[token]` first-party profile exists.
+>
+> ```toml
+> [oauth21.resources.mcp]
+> uri = "https://mcp.example.com"
+> access_token_ttl = "15m"   # optional; falls back to [token].access_token_ttl
+> refresh_token_ttl = "30d"  # optional; falls back to [token].refresh_token_ttl
+> scopes = ["mcp:read", "mcp:write"]
+> ```
+>
+> Each `[oauth21.resources.<name>]` entry defines:
+>
+> - `<name>` — non-empty ASCII profile identifier (`[A-Za-z0-9_-]`, at most 64 characters).
+> - `uri` (**required**) — canonical RFC 8707 §2 resource URI: absolute `https` URL with a host, no userinfo, no query component (`?`), and no fragment (`#`). It is matched verbatim against incoming `resource` parameters (no implicit trailing-slash or path normalization) and stamped verbatim as the single `aud` claim in access tokens minted for this resource.
+> - `access_token_ttl` (optional duration string) — overrides `[token].access_token_ttl` for this resource when set; must be strictly positive.
+> - `refresh_token_ttl` (optional duration string) — overrides `[token].refresh_token_ttl` for this resource when set; must be strictly positive.
+> - `scopes` (list of strings, default `[]`, at most 64 entries) — allowed RFC 6749 §3.3 `scope-token` values (printable ASCII excluding space, `"`, and `\`, 1–128 characters each). Duplicate scope names within a single resource profile are rejected at load.
+>
+> Audience isolation is enforced at config load: duplicate `uri` values across two `[oauth21.resources.*]` profiles, any resource `uri` equal to `[token].audience`, and (when `internal_api` serves `operator_token`) any resource `uri` equal to `[internal_api].token_audience` fail resolution with a `ConfigError`.
+
+### `.specs/service/specs/06-configuration.md` → Validation at load (Modify)
+
+Add rows to the closed-domains table:
+
+> | Field | Type | Domain |
+> |---|---|---|
+> | `oauth21.resources.<name>` key | `ResourceName` | non-empty ASCII `[A-Za-z0-9_-]`, at most 64 characters |
+> | `oauth21.resources.<name>.uri` | `CanonicalResourceUri` | required, absolute `https` URI with host, no userinfo, no query, no fragment |
+> | `oauth21.resources.<name>.{access_token_ttl,refresh_token_ttl}` | `Option<Duration>` | strictly positive when set; inherits `[token]` value when omitted |
+> | `oauth21.resources.<name>.scopes[]` | `String` | RFC 6749 §3.3 `scope-token` (1–128 chars), unique per resource, at most 64 entries |
+
+Update `"Three cross-field checks run in the same pass:"` to `"Four cross-field checks run in the same pass:"` and append a fourth bullet:
+
+> Four cross-field checks run in the same pass:
+>
+> - **Resource audience uniqueness.** Every `[oauth21.resources.<name>].uri` must be distinct from every other resource's `uri`, distinct from `token.audience`, and — whenever `internal_api` serves `operator_token` — distinct from `internal_api.token_audience`.
+
+### `.specs/service/specs/06-configuration.md` → Defaults summary (Modify)
+
+Add row to the defaults table:
+
+> | `oauth21.resources` | `{}` (empty; per-resource TTLs inherit `token.access_token_ttl` / `token.refresh_token_ttl`) |
+
+### `.specs/service/specs/07-telemetry-and-audit.md` → Audit (Modify)
+
+Replace the final three sentences of the first paragraph (covering the internal session routes) with:
+
+> The internal session-management routes emit on the mandatory channel with the operator principal stamped. `DELETE /internal/users/{id}/sessions/{sessionId}` emits `SessionRevoked` for the subject user id with `detail.session_id`; `DELETE /internal/users/{id}/sessions` emits `AllSessionsRevoked` with `detail.sessions_revoked`; `PATCH /internal/users/{id}/sessions/{sessionId}/scopes` emits `SessionScopesNarrowed` (`Notice`) for the subject user id with `detail.session_id`, `detail.audience`, optional `detail.client_id`, `detail.previous_scopes`, `detail.new_scopes`, and `detail.removed_scopes`. None of those `detail` maps ever holds a token, hash, or family id.
+
+### `.specs/service/specs/08-persistence.md` → DynamoDB (`adapters/dynamo`) (Modify)
+
+Update the `rotate_refresh_token` row and add `update_session_scopes` in the `Access patterns` table:
+
+> | Operation | DynamoDB call |
+> |---|---|
+> | `rotate_refresh_token` | one `TransactWriteItems`: conditioned delete of the live session (`attribute_exists(pk)` and `scopes` matching `replacement.scopes`), put of the retirement item, conditioned put of the replacement |
+> | `update_session_scopes` | one `UpdateItem` on `SESSION#<hash>` / `SESSION` setting `scopes`, conditioned on `attribute_exists(pk) AND family_id = :family_id` |
+
+Append to the session-attributes paragraph:
+
+> Session items also carry `session_kind` (`S`: `"first_party"` or `"oauth_client"`), `audience` (`S`), optional `client_id` (`S`), optional `client_name` (`S`), and `scopes` (`L` of `S`). Items written before these attributes existed omit them and read back as `session_kind = FirstParty`, `audience = ""` (resolved in core to `[token].audience`), `client_id = None`, `client_name = None`, and `scopes = []`; a present attribute with a wrong DynamoDB type or unknown `session_kind` surfaces as `Error::StoreError`.
+
+Append to the `rotate_refresh_token` paragraph:
+
+> The `Delete` of the live session item in `TransactWriteItems` additionally conditions on the stored `scopes` list matching `replacement.scopes` (treating an absent `scopes` attribute as empty when `replacement.scopes` is empty), so a concurrent `update_session_scopes` cancels the rotation with `ConditionalCheckFailed` (`Ok(false)`) instead of resurrecting narrowed scopes. `update_session_scopes` issues one `UpdateItem` on `pk = SESSION#<hash>, sk = SESSION` setting `scopes = :scopes` conditioned on `attribute_exists(pk) AND family_id = :family_id`, mapping `ConditionalCheckFailedException` to `Ok(false)` (the per-user roster item is untouched because neither the live hash nor family membership changes).
+
+### `.specs/service/specs/08-persistence.md` → PostgreSQL (`adapters/postgres`) (Modify)
+
+Append to the `sessions` columns paragraph:
+
+> `sessions` also carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, `audience TEXT NOT NULL DEFAULT ''`, `client_id TEXT`, `client_name TEXT`, and `scopes JSONB NOT NULL DEFAULT '[]'::jsonb`, added by idempotent `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS` statements in `MIGRATIONS` and verified by the `42501` `migration_invariants_hold` probe. Existing rows read back with `session_kind = FirstParty`, `audience = ""` (resolved in core to `[token].audience`), `client_id = None`, `client_name = None`, and `scopes = []`. `rotate_refresh_token` conditions its `DELETE FROM sessions` on `refresh_token_hash = $1 AND scopes = $2` inside the same `BEGIN … COMMIT`; `update_session_scopes` runs `UPDATE sessions SET scopes = $1 WHERE refresh_token_hash = $2 AND family_id = $3` and reports `rows_affected == 1`.
+
+### `.specs/service/specs/08-persistence.md` → SQLite (`adapters/sqlite`) (Modify)
+
+Append to the `sessions` paragraph:
+
+> As in Postgres, `sessions` carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, `audience TEXT NOT NULL DEFAULT ''`, `client_id TEXT`, `client_name TEXT`, and `scopes TEXT NOT NULL DEFAULT '[]'` (compact canonical JSON array text produced by `serde_json::to_string`, `"[]"` when empty), added by the same `pragma_table_info`-guarded idempotent `ALTER TABLE` upgrade step (`SESSION_FAMILY_COLUMNS`). `rotate_refresh_token` conditions its `DELETE FROM sessions` on `refresh_token_hash = ?1 AND scopes = ?2` inside `BEGIN … COMMIT`; `update_session_scopes` runs `UPDATE sessions SET scopes = ?1 WHERE refresh_token_hash = ?2 AND family_id = ?3` and reports `rows_affected == 1`.
+
+### `.specs/service/specs/08-persistence.md` → Session-only stores (Modify)
+
+Append to the shared LMDB/Valkey paragraph:
+
+> Both stores persist `session_kind`, `audience`, `client_id`, `client_name`, and `scopes` on every session record: LMDB via JSON serialization of `Session` (older records deserialize via `#[serde(default)]` as `FirstParty`, `""`, `None`, `None`, `[]`) and Valkey as hash fields on `{prefix}session:{hash}` (with `scopes` stored as a compact canonical JSON array string produced by `serde_json::to_string`; absent fields on older hashes read back with the same defaults). LMDB's `rotate_refresh_token` checks `live.scopes == replacement.scopes` inside its single write transaction before rotating, and `update_session_scopes` mutates `session.scopes` inside one write transaction conditioned on `(token_hash, family_id)`. Valkey's `ROTATION_SCRIPT` checks that the live hash's `scopes` field (defaulting absent/empty to `"[]"`) equals `replacement.scopes` before swapping, and `update_session_scopes` runs a single `EVAL`'d Lua script conditioned on `EXISTS KEYS[1]` and `HGET KEYS[1] 'family_id' == ARGV[1]`.
+
+---
+
+## Type changes
+
+### Service schema fragment (`.specs/service/specs/canonical-types.schema.json`)
+
+```json
+{
+  "$comment": "Fragment for 2026-12-01-multi_audience_session_isolation. Folds into .specs/service/specs/canonical-types.schema.json on merge.",
+  "$defs": {
+    "SessionKind": {
+      "type": "string",
+      "enum": ["first_party", "oauth_client"],
+      "description": "Whether a session family was created by the first-party exchange path or an OAuth 2.1 client flow."
+    },
+    "Session": {
+      "$comment": "Modified: adds session_kind, audience, client_id, client_name, and scopes alongside all existing canonical fields.",
+      "type": "object",
+      "description": "One generation of a refresh-token family.",
+      "required": [
+        "user_id",
+        "refresh_token_hash",
+        "family_id",
+        "generation",
+        "provider",
+        "expires_at",
+        "session_kind",
+        "audience",
+        "scopes",
+        "created_at"
+      ],
+      "properties": {
+        "user_id": { "$ref": "../../canonical-types.schema.json#/$defs/Id" },
+        "refresh_token_hash": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString", "description": "SHA-256 hex of the opaque refresh token." },
+        "family_id": { "$ref": "../../canonical-types.schema.json#/$defs/Id", "description": "fam_<lowercase ulid>; stable across every rotation of one sign-in." },
+        "generation": { "type": "integer", "minimum": 0, "description": "0 at exchange, incremented once per rotation." },
+        "provider": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
+        "expires_at": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp", "description": "Absolute family deadline; set at exchange and never moved by rotation." },
+        "rotated_at": { "type": ["string", "null"], "format": "date-time", "description": "When this generation was issued; null at generation 0." },
+        "device_id": { "type": ["string", "null"] },
+        "user_agent": { "type": ["string", "null"] },
+        "ip_address": { "type": ["string", "null"] },
+        "location": {
+          "oneOf": [{ "$ref": "#/$defs/SessionLocation" }, { "type": "null" }],
+          "description": "Caller-supplied location; null for rows written before the field existed. Copied unchanged into every replacement generation."
+        },
+        "session_kind": {
+          "$ref": "#/$defs/SessionKind",
+          "default": "first_party",
+          "description": "Immutable family kind; older rows without this field read as first_party."
+        },
+        "audience": {
+          "type": "string",
+          "default": "",
+          "description": "Bound single audience string; empty string sentinel on pre-migration rows resolves in core to token.audience."
+        },
+        "client_id": {
+          "type": ["string", "null"],
+          "description": "Bound OAuth 2.1 client identifier; null for first_party and pre-migration rows."
+        },
+        "client_name": {
+          "type": ["string", "null"],
+          "description": "Optional OAuth 2.1 client display name; null for first_party and pre-migration rows."
+        },
+        "scopes": {
+          "type": "array",
+          "default": [],
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[\\x21\\x23-\\x5B\\x5D-\\x7E]+$"
+          },
+          "description": "Deduplicated, lexicographically sorted RFC 6749 §3.3 scope tokens granted to this family; empty for first_party and pre-migration rows."
+        },
+        "created_at": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp", "description": "When the family was created." }
+      }
+    },
+    "SessionSummary": {
+      "$comment": "Modified: adds session_kind, audience, client_id, client_name, and scopes alongside all existing canonical fields.",
+      "type": "object",
+      "description": "Read model of one live session family, returned by GET /internal/users/{id}/sessions and PATCH /internal/users/{id}/sessions/{sessionId}/scopes. Carries no refresh-token hash, device_id, or family_id.",
+      "additionalProperties": false,
+      "required": ["id", "provider", "session_kind", "audience", "scopes", "created_at", "expires_at"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^ses_[A-Za-z0-9_-]{22}$",
+          "description": "ses_ + unpadded base64url of the first 16 bytes of SHA-256('oidc-exchange/session-id/v1:' || family_id); opaque and stable per family."
+        },
+        "provider": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
+        "session_kind": { "$ref": "#/$defs/SessionKind" },
+        "audience": {
+          "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString",
+          "description": "Bound single audience string; legacy rows with empty stored audience resolve to token.audience."
+        },
+        "client_id": { "type": ["string", "null"] },
+        "client_name": { "type": ["string", "null"] },
+        "scopes": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[\\x21\\x23-\\x5B\\x5D-\\x7E]+$"
+          }
+        },
+        "user_agent": { "type": ["string", "null"] },
+        "ip_address": { "type": ["string", "null"] },
+        "location": { "$ref": "#/$defs/SessionLocation" },
+        "created_at": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp" },
+        "expires_at": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp" }
+      }
+    },
+    "NarrowSessionScopesRequest": {
+      "type": "object",
+      "description": "Request body for PATCH /internal/users/{id}/sessions/{sessionId}/scopes.",
+      "additionalProperties": false,
+      "required": ["scopes"],
+      "properties": {
+        "scopes": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[\\x21\\x23-\\x5B\\x5D-\\x7E]+$"
+          },
+          "description": "Replacement granted scope set; must be a subset of the session family's current scopes."
+        }
+      }
+    },
+    "ResourceProfileConfig": {
+      "type": "object",
+      "description": "Resolved configuration for one named [oauth21.resources.<name>] profile.",
+      "additionalProperties": false,
+      "required": ["uri", "scopes"],
+      "properties": {
+        "uri": {
+          "$ref": "../../canonical-types.schema.json#/$defs/Url",
+          "description": "Canonical RFC 8707 https resource URI stamped as the single JWT aud claim; no userinfo, query, or fragment."
+        },
+        "access_token_ttl": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Optional access-token TTL override in seconds; falls back to token.access_token_ttl when null."
+        },
+        "refresh_token_ttl": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Optional refresh-token TTL override in seconds; falls back to token.refresh_token_ttl when null."
+        },
+        "scopes": {
+          "type": "array",
+          "default": [],
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[\\x21\\x23-\\x5B\\x5D-\\x7E]+$"
+          },
+          "description": "Allowed RFC 6749 §3.3 scope tokens for this resource."
+        }
+      }
+    },
+    "TokenResponse": {
+      "$comment": "Modified: adds optional scope for oauth_client token responses alongside all existing canonical fields.",
+      "type": "object",
+      "required": ["access_token", "token_type", "expires_in"],
+      "properties": {
+        "access_token": { "type": "string" },
+        "refresh_token": {
+          "type": ["string", "null"],
+          "description": "Present on exchange and on refresh; null on refresh only when token.refresh_rotation is false."
+        },
+        "token_type": { "type": "string", "const": "Bearer" },
+        "expires_in": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Seconds until the access token expires."
+        },
+        "scope": {
+          "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString",
+          "description": "Space-delimited granted scopes; present on oauth_client responses when non-empty and omitted on first_party responses."
+        }
+      }
+    },
+    "AccessTokenClaims": {
+      "$comment": "Modified: aud admits token.audience or a configured resource URI (always one string); sid admits fam_ (first_party) or ses_ (oauth_client); adds optional client_id and scope.",
+      "type": "object",
+      "description": "JWT payload. Custom claims are flattened alongside the registered claims.",
+      "required": ["sub", "iss", "aud", "iat", "exp", "sid"],
+      "properties": {
+        "sub": { "$ref": "../../canonical-types.schema.json#/$defs/Id" },
+        "iss": {
+          "type": "string",
+          "minLength": 1,
+          "description": "server.issuer; required non-empty at config load, so an empty iss is unrepresentable."
+        },
+        "aud": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Single audience string (never an array): token.audience for first_party sessions, or [oauth21.resources.<name>].uri for oauth_client sessions."
+        },
+        "sid": {
+          "type": "string",
+          "pattern": "^(fam_[0-9a-z]{26}|ses_[A-Za-z0-9_-]{22})$",
+          "description": "Session identifier: family_id (fam_) for first_party tokens, or opaque session_id_for_family (ses_) for oauth_client tokens. Stable across refresh-token rotation."
+        },
+        "client_id": {
+          "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString",
+          "description": "OAuth 2.1 client identifier; present on oauth_client tokens and omitted on first_party tokens."
+        },
+        "scope": {
+          "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString",
+          "description": "Space-delimited granted scopes; present on oauth_client tokens when non-empty and omitted on first_party tokens or empty scope sets."
+        },
+        "iat": { "type": "integer" },
+        "exp": { "type": "integer" }
+      },
+      "additionalProperties": true
+    },
+    "AuditEventType": {
+      "$comment": "Modified: adds session_scopes_narrowed directly after all_sessions_revoked.",
+      "type": "string",
+      "enum": [
+        "token_exchange",
+        "token_refresh",
+        "token_revocation",
+        "session_revoked",
+        "all_sessions_revoked",
+        "session_scopes_narrowed",
+        "user_created",
+        "user_updated",
+        "user_suspended",
+        "user_deleted",
+        "validation_failed",
+        "registration_denied",
+        "provider_error",
+        "unauthorized",
+        "throttle_exceeded",
+        "refresh_token_reuse",
+        "missing_credential",
+        "invalid_credential",
+        "not_configured",
+        "store_error"
+      ]
+    }
+  }
+}
+```
+
+### Repo-wide schema fragment (`.specs/canonical-types.schema.json`)
+
+```json
+{
+  "$comment": "Fragment for 2026-12-01-multi_audience_session_isolation. Folds into .specs/canonical-types.schema.json on merge.",
+  "$defs": {
+    "OAuthErrorEnvelope": {
+      "$comment": "Modified: adds invalid_target (RFC 8707) and invalid_scope (RFC 6749 §5.2) to the closed error enum.",
+      "type": "object",
+      "description": "RFC 6749 §5.2 error body returned by the public HTTP API.",
+      "required": ["error"],
+      "properties": {
+        "error": {
+          "type": "string",
+          "enum": [
+            "invalid_grant",
+            "invalid_token",
+            "invalid_request",
+            "invalid_target",
+            "invalid_scope",
+            "access_denied",
+            "unauthorized",
+            "unsupported_grant_type",
+            "conflict",
+            "server_error"
+          ]
+        },
+        "error_description": { "type": "string" }
+      }
+    }
+  }
+}
+```
+
+---
+
+## Implementation notes
+
+1. **Config (`crates/core/src/config.rs`)**:
+   - Add `RawOauth21Config` / `Oauth21Config`, `RawResourceProfileConfig` / `ResourceProfileConfig`, `CanonicalResourceUri`, and `ResourceName` alongside `TokenConfig` (around lines 12–99 and 595–701).
+   - Add `oauth21: RawOauth21Config` to `RawConfig` (line 12) and `oauth21: Oauth21Config` to `Config` (line 32), with lookup helper `Oauth21Config::find_resource_by_uri(&self, uri: &str) -> Option<(&str, &ResourceProfileConfig)>`.
+   - In `Config::validate` (lines 101–297), enforce unique resource URIs, no collision with `token.audience`, and (inside `validate_internal_api` when `uses_operator_token()`, next to line 262) no collision with `internal_api.token_audience`.
+   - Add a commented `[oauth21.resources.<name>]` example to `config/default.toml`.
+2. **Domain & error types (`crates/core/src/domain/`, `crates/core/src/error.rs`)**:
+   - `crates/core/src/domain/session.rs`: add `SessionKind`, `is_valid_session_id`, `parse_scope_list` / `validate_scope_token`, `NarrowSessionScopesRequest`, the five new fields on `Session` (lines 158–197) with `#[serde(default)]`, `Session::effective_audience(&self, default_audience: &str) -> &str`, and the five new fields on `SessionSummary` (lines 108–118) with `SessionSummary::from_session`. Update `Session::fmt` (`Debug`, lines 504–518).
+   - `crates/core/src/domain/token.rs`: add optional `scope` to `TokenResponse` (lines 10–21) and optional `client_id` and `scope` to `AccessTokenClaims` (lines 39–59), all annotated with `#[serde(default, skip_serializing_if = "Option::is_none")]` so absent values are omitted rather than serialized as `null`.
+   - `crates/core/src/domain/audit.rs`: add `AuditEventType::SessionScopesNarrowed` (line 61) and `AdminMutationKind::SessionScopesNarrowed` (line 227) with `Notice` severity and `event_type` arm.
+   - `crates/core/src/domain/mod.rs`: re-export `SessionKind`, `NarrowSessionScopesRequest`, `is_valid_session_id`.
+   - `crates/core/src/error.rs`: add `Error::InvalidTarget { reason: String }` and `Error::InvalidScope { reason: String }` with static `client_description()` arms (lines 79–109).
+   - Update `crates/core/tests/datamodel_schema_mirror.rs` (`all_event_types` at line 26) to include `SessionScopesNarrowed`.
+3. **Port & conformance suite (`crates/core/src/ports/repository.rs`, `crates/test-utils/`)**:
+   - Add `update_session_scopes(&self, token_hash: &Secret<String>, family_id: &str, scopes: &[String]) -> Result<bool>` to `SessionRepository` (line 68).
+   - Update all 12 `impl SessionRepository` blocks: the five adapters (`sqlite/mod.rs:779`, `postgres/mod.rs:773`, `dynamo/mod.rs:1461`, `lmdb/mod.rs:275`, `valkey/mod.rs:258`), `MockRepository` (`crates/test-utils/src/lib.rs:361`), and the six test stubs (`crates/core/src/service/mod.rs:787`, `crates/server/src/reaper.rs:433`, `crates/core/tests/assertion.rs:837`, `crates/core/tests/user_admin.rs:1807`, `crates/core/tests/refresh.rs:960`, `crates/core/tests/refresh.rs:1338`).
+   - Extend `crates/test-utils/src/session_contract.rs` with round-trip, legacy-row default, `update_session_scopes`, and concurrent scope-narrowing vs rotation CAS tests.
+4. **Storage adapters (`crates/adapters/src/`)**:
+   - `sqlite/mod.rs`: add the five columns to `MIGRATIONS` (line 44) and `SESSION_FAMILY_COLUMNS` (line 174), update row encode/decode (lines 370, 456–482), condition `rotate_refresh_token` `DELETE` on `scopes` (line 861), implement `update_session_scopes`.
+   - `postgres/mod.rs`: add the five columns to `MIGRATIONS` (lines 48–72) and `migration_invariants_hold` (line 201), update row encode/decode (lines 386, 471–505), condition `rotate_refresh_token` `DELETE` on `scopes` (line 854), implement `update_session_scopes`.
+   - `dynamo/schema.rs` & `dynamo/mod.rs`: encode/decode `session_kind`, `audience`, `client_id`, `client_name`, `scopes` (`AttributeValue::L` of `S`) in `session_to_item`/`item_to_session` (lines 137–285), add `scopes` condition to `rotate_refresh_token` (`dynamo/mod.rs:1591`), implement `update_session_scopes` with conditioned `UpdateItem`.
+   - `lmdb/mod.rs`: serde handles legacy records via `#[serde(default)]`; add `live.scopes == replacement.scopes` check in `rotate_refresh_token` (line 464), implement `update_session_scopes` in one `RwTxn`.
+   - `valkey/mod.rs`: add the five hash fields in `store_refresh_token` (line 313), decode with defaults (line 497), check `scopes` in `ROTATION_SCRIPT` (line 58) and `rotate_refresh_token` (line 558), add `UPDATE_SCOPES_SCRIPT` for `update_session_scopes`.
+5. **Core service flows (`crates/core/src/service/`)**:
+   - `service/mod.rs`: update `build_access_token` (line 131) to accept `(&User, &Session, &[String])` and mint `first_party` vs `oauth_client` claims/TTLs; update `check_claims` (line 476) to admit `[token].audience` and configured `[oauth21.resources.*].uri`.
+   - `service/exchange.rs`: populate `session_kind: SessionKind::FirstParty`, `audience: self.config.token.audience.as_str().to_string()`, `client_id: None`, `client_name: None`, `scopes: Vec::new()` at line 511.
+   - `service/refresh.rs`: add `resource`, `client_id`, `scope` to `RefreshRequest` (line 42); enforce audience, client, resource-existence, and scope-subset checks in both `rotate_and_respond` (line 311) and `refresh_without_rotation` (line 410); copy the five fields into `mint_replacement` (line 276); enrich `audit_successful_refresh` `detail` (line 513).
+   - `service/revoke.rs`: handle `ses_` `sid` resolution for `oauth_client` access tokens in `revoke_access_token` (line 68).
+   - `service/user_admin.rs`: update `admin_list_user_sessions` (line 116) to call `SessionSummary::from_session`; add `admin_narrow_user_session_scopes` beside `admin_revoke_user_session` (line 158) with bounded retry, curated static `Error::InvalidRequest` reasons (never echoing caller-supplied scope text, matching `crates/server/src/error.rs:148`), and mandatory operator-attributed `SessionScopesNarrowed` audit emission.
+6. **HTTP server (`crates/server/src/`)**:
+   - `error.rs`: map `Error::InvalidTarget` → `400 invalid_target` and `Error::InvalidScope` → `400 invalid_scope` (lines 81–92, 130–214); update `oauth_error_envelope_enum_includes_conflict_and_stays_closed` (line 666) for the 10-member closed enum.
+   - `routes/token.rs`: add optional `resource`, `client_id`, `scope` to `RawTokenForm`/`TokenForm` (lines 21–47); in `TokenGrant::try_from` check `resource` before generic cross-grant checks so `resource` on `AuthorizationCode` or `IdTokenAssertion` always returns `Error::InvalidTarget` (with `client_id`/`scope` returning `Error::InvalidRequest`; sibling #82 later splits `AuthorizationCode` by `provider` presence); forward optional `resource`, `client_id`, `scope` on `RefreshToken` (lines 98–284).
+   - `routes/internal.rs`: mount `PATCH /users/{id}/sessions/{session_id}/scopes` next to line 46 calling `admin_narrow_user_session_scopes` and returning `200 Json(summary)`.
+7. **Code-side schemas, docs, and changeset**:
+   - Update `schemas/datamodel.schema.json` (`Session` properties and `AuditEvent.event_type` enum), `schemas/internal-api.schema.json` (`SessionKind`, extended `SessionSummary`, `NarrowSessionScopesRequest`, `narrowUserSessionScopes` operation), and `schemas/dynamodb/table-design.json` (`Session` attributes and `update_session_scopes` access pattern).
+   - Update `README.md`, `apps/website/src/content/docs/guides/api-reference.md`, and `apps/website/src/content/docs/guides/configuration.md`; add a `.changeset/` entry.
+8. **Implementation order**: config + domain + errors → port + mock + conformance suite → five storage adapters → service flows → HTTP routes + error mapping → code-side schemas, tests, and docs.
+9. **References**: RFC 6749 §3.3 & §5.2 & §6, RFC 7009, RFC 8707 §2 (Resource Indicators), RFC 9068 (JWT Profile for OAuth 2.0 Access Tokens), OAuth 2.1 draft §4.3.1, MCP `2026-07-28`, GitHub issues #81, #82, #83.
+
+---
+
+## Merge plan
+
+1. Apply each `Proposed changes` block to its canonical page in `.specs/service/specs/`; bump each modified page's `**Date:**` to the merge date.
+2. Fold the service `Type changes` `$defs` into `.specs/service/specs/canonical-types.schema.json` and the repo-wide `OAuthErrorEnvelope` `$def` into `.specs/canonical-types.schema.json`.
+3. Confirm code-side schemas (`schemas/datamodel.schema.json`, `schemas/internal-api.schema.json`, `schemas/dynamodb/table-design.json`) and docs shipped with the code change.
+4. Flip this file's `**Status:**` to `Merged`, add `**Merged:** YYYY-MM-DD`, and move it to `.specs/changes/merged/`.
+5. Update `.specs/README.md` to move this entry from pending change specs to merged history.
+
+---
+
+## Assumptions and open questions
+
+### Assumptions
+
+- Downstream resource servers (including remote MCP servers) verify issued access JWTs via `GET /keys` and enforce exact single-string `aud`, `iss`, `exp`, and `scope` checks independently.
+- All five storage adapters (DynamoDB, PostgreSQL, SQLite, LMDB, Valkey) remain at full parity under `crates/test-utils/src/session_contract.rs`.
+- Pre-existing deployments upgrade without running a blocking offline session-table backfill; legacy rows deserialize safely on read and materialize `audience` on rotation.
+- The `operator_token` internal auth mechanism and `[internal_api].token_audience` are already shipped in `crates/core/src/config.rs` (from `.specs/changes/merged/2026-08-05-harden_admin_plane.md`) even though `.specs/service/specs/06-configuration.md`'s `[internal_api]` section still describes pre-hardening `shared_secret` only; this change extends that shipped collision guard without absorbing the unrelated `[internal_api]` documentation catch-up.
+
+### Decisions
+
+- *`scope` claim omitted when empty.* **Omit the `scope` claim from `AccessTokenClaims` (and `TokenResponse`) whenever an `oauth_client` session has an empty scope list or the session is `first_party`.** RFC 6749 §3.3 defines `scope` grammar as `1*scope-token` (at least one token), so emitting `"scope": ""` violates the grammar and confuses resource-server parsers that split on ASCII space; omission is unambiguous and keeps `first_party` tokens and responses byte-identical.
+- *Internal `fam_` key with deterministic `ses_` derivation for both session kinds.* **`Session.family_id` stays `fam_<ulid>` for every session, `first_party` access JWTs keep `sid = fam_…`, and `oauth_client` access JWTs carry `sid = session_id_for_family(&family_id)` (`ses_…`).** Preserves every storage adapter's `is_valid_family_id` invariant and existing first-party `/revoke` behavior while exposing only the opaque `ses_` identifier to OAuth clients and matching `SessionSummary.id` and #82's pre-allocated `ses_` session ID by construction.
+- *Client binding on refresh is mandatory for `oauth_client` and forbidden for `first_party`.* **Refreshing an `oauth_client` family requires `client_id` to be present and equal to the family's stored `client_id`; refreshing a `first_party` family rejects any supplied `client_id`; both fail with `400 invalid_grant` without rotating.** Aligns with OAuth 2.1 §4.3.1 for public clients and closes the bypass where omitting `client_id` would skip binding verification, while preserving 100% compatibility with existing first-party refresh callers.
+- *`resource` on refresh is optional and exact-match when supplied.* **Omitting `resource` on `grant_type=refresh_token` reuses the family's bound `audience`; supplying a non-matching `resource` fails with `400 invalid_target` without rotating.** Follows RFC 8707 §2 so compliant OAuth 2.1 clients may either omit or repeat the resource indicator, while cross-audience refresh is always blocked.
+- *Decommissioned resource profiles fail closed on refresh.* **If an operator removes a resource from `[oauth21.resources.*]`, refreshing a live `oauth_client` session bound to that URI fails with `400 invalid_target` instead of falling back to `[token]` TTLs.** Removing a resource from configuration is an explicit operator act to stop minting tokens for that audience.
+- *Refresh down-scoping narrows only the issued access token; operator `PATCH .../scopes` narrows the family permanently.* **A `scope` parameter on `grant_type=refresh_token` narrows `effective_scopes` for the returned access token without mutating `replacement.scopes`, whereas `PATCH /internal/users/{id}/sessions/{sessionId}/scopes` updates the stored family `scopes`.** Matches RFC 6749 §6 / OAuth 2.1 §4.3.1 so clients can mint least-privilege access tokens per call while operators retain permanent scope-revocation authority.
+- *Scope-conditioned rotation CAS prevents lost scope narrowing.* **`rotate_refresh_token` conditions its compare-and-swap on the live row's stored `scopes` matching `replacement.scopes`, and `admin_narrow_user_session_scopes` retries up to 5 times on concurrent rotation.** Eliminates the race where an in-flight refresh that read pre-narrowing scopes could overwrite a concurrent `PATCH .../scopes` and resurrect a revoked scope.
+- *Operator-token audience collision check extends to all OAuth 2.1 resources.* **`Config::validate` rejects any `[oauth21.resources.<name>].uri` equal to `internal_api.token_audience` when `operator_token` auth is served.** Extends the existing `token.audience != internal_api.token_audience` replay defense so an OAuth 2.1 access token minted by the shared key manager can never authenticate against `/internal/*`.
+- *Dedicated `SessionScopesNarrowed` audit event type.* **Add `AuditEventType::SessionScopesNarrowed` and `AdminMutationKind::SessionScopesNarrowed` (`Notice`, mandatory channel) rather than overloading `UserUpdated`.** Keeps session-plane scope mutations directly alertable in SIEMs with structured `previous_scopes`, `new_scopes`, and `removed_scopes` detail.
+- *DynamoDB `scopes` stored as List (`L` of `S`), not String Set (`SS`).* **Use DynamoDB `AttributeValue::L` for `Session.scopes`.** DynamoDB forbids empty `SS` attributes, whereas `L` represents both empty and non-empty scope sets uniformly and preserves canonical sorted order for `ConditionExpression` equality.
+
+### Open questions
+
+- Should `[oauth21.resources.<name>]` support per-resource `custom_claims` overrides (or a flag to suppress `[token.custom_claims]` / `user.claims` on third-party OAuth 2.1 access tokens) so sensitive first-party user claims are not leaked to external MCP resource servers?
+- Should `PATCH /internal/users/{id}/sessions/{sessionId}/scopes` resolve beyond the 50-session `list_live_sessions` window if users accumulate more than 50 concurrent live sessions (the same question open on `DELETE /internal/users/{id}/sessions/{sessionId}`)?
+- Should `CanonicalResourceUri` allow `http://localhost` / `http://127.0.0.1` for local MCP development without a test-only seam, or remain strictly `https` in production config like `server.issuer`?
