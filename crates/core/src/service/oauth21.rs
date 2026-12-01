@@ -25,14 +25,14 @@ use sha2::{Digest, Sha256};
 
 use crate::config::ResourceProfileConfig;
 use crate::domain::{
-    is_valid_family_id, is_valid_s256_code_challenge, is_valid_tx_id, new_family_id, new_tx_id,
-    normalize_scope_tokens, oauth21_digest, parse_scope_list, session_id_for_family,
-    AdminMutationKind, AuditFailure, AuditOutcome, AuthCodeConsumeResult, AuthTransaction,
-    AuthTransactionState, AuthTxDecisionResult, AuthorizationCode, ClientAddr, OAuthApproveRequest,
-    OAuthApproveResponse, OAuthDenyRequest, OAuthDenyResponse, OAuthTransactionDetailsResponse,
-    OperatorPrincipal, RateLimitDecision, RateLimitKey, RetiredRefreshToken, SecurityEvent,
-    Session, SessionKind, SessionLocation, TokenResponse, UserStatus,
-    MAX_DENY_ERROR_DESCRIPTION_LEN,
+    cimd_audit_detail, is_valid_family_id, is_valid_s256_code_challenge, is_valid_tx_id,
+    match_cimd_redirect_uri, new_family_id, new_tx_id, normalize_scope_tokens, oauth21_digest,
+    parse_scope_list, session_id_for_family, AdminMutationKind, AuditFailure, AuditOutcome,
+    AuthCodeConsumeResult, AuthTransaction, AuthTransactionState, AuthTxDecisionResult,
+    AuthorizationCode, CimdRejectionReason, ClientAddr, OAuthApproveRequest, OAuthApproveResponse,
+    OAuthDenyRequest, OAuthDenyResponse, OAuthTransactionDetailsResponse, OperatorPrincipal,
+    RateLimitDecision, RateLimitKey, RetiredRefreshToken, SecurityEvent, Session, SessionKind,
+    SessionLocation, TokenResponse, UserStatus, MAX_DENY_ERROR_DESCRIPTION_LEN,
 };
 use crate::error::{Error, Result};
 use crate::ports::IdentityProvider;
@@ -381,7 +381,10 @@ impl AppService {
     /// Phase 1 (client and redirect verification) fails with a direct error
     /// — `InvalidClient` or `InvalidRequest`, never a redirect — and phase 2
     /// (protocol parameters) with [`AuthorizeOutcome::Client`]; neither
-    /// persists anything or audits. A valid request persists one
+    /// persists anything, and only a CIMD refusal (resolver
+    /// `CimdRejected` or a CIMD `redirect_uri` mismatch) audits, as
+    /// `CimdFetchRejected` before answering `InvalidClient`. A valid request
+    /// persists one
     /// `PendingUpstream` transaction, emits `OauthAuthorizeStarted`, and
     /// answers [`AuthorizeOutcome::Upstream`].
     pub async fn oauth_authorize(&self, request: AuthorizeRequest) -> Result<AuthorizeOutcome> {
@@ -409,19 +412,42 @@ impl AppService {
         let Some(redirect_uri) = redirect_uri.filter(|v| !v.is_empty()) else {
             return Err(invalid_request("missing required parameter: redirect_uri"));
         };
-        let client = self
-            .client_resolver
-            .resolve(client_id)
-            .await?
-            .ok_or_else(|| Error::InvalidClient {
-                reason: "unknown client_id".to_string(),
-            })?;
-        // Exact, case-sensitive, byte-for-byte: no normalization either side.
-        if !client
+        let client = match self.client_resolver.resolve(client_id).await {
+            Ok(Some(client)) => client,
+            Ok(None) => {
+                return Err(Error::InvalidClient {
+                    reason: "unknown client_id".to_string(),
+                })
+            }
+            Err(Error::CimdRejected { reason, detail }) => {
+                return Err(self
+                    .refuse_cimd_client(reason, detail, client_id, &request)
+                    .await);
+            }
+            Err(error) => return Err(error),
+        };
+        if self.is_cimd_client_id(client_id) {
+            // RFC 8252 §7.3 loopback-port flexibility, otherwise exact; a
+            // mismatch is the one CIMD refusal (`invalid_client`), so a caller
+            // cannot probe a third party's document for its redirect URIs.
+            if !match_cimd_redirect_uri(&client.redirect_uris, redirect_uri) {
+                return Err(self
+                    .refuse_cimd_client(
+                        CimdRejectionReason::RedirectUriMismatch,
+                        "redirect_uri is not registered in the client metadata document"
+                            .to_string(),
+                        client_id,
+                        &request,
+                    )
+                    .await);
+            }
+        } else if !client
             .redirect_uris
             .iter()
             .any(|registered| registered.as_bytes() == redirect_uri.as_bytes())
         {
+            // Static client: exact, case-sensitive, byte-for-byte; no
+            // normalization either side.
             return Err(invalid_request(
                 "redirect_uri is not registered for this client",
             ));
@@ -541,6 +567,56 @@ impl AppService {
             return Err(error);
         }
         Ok(AuthorizeOutcome::Upstream { location })
+    }
+
+    /// Whether `client_id` was resolved through CIMD (`03-service-flows.md`
+    /// → CIMD client resolution, step 2): CIMD enabled, not the `client_id`
+    /// of a configured `[oauth21.clients.*]` entry, and URL-shaped.
+    /// `ResolvedClient` carries no provenance, so this mirrors the
+    /// `CompositeClientResolver` dispatch predicate.
+    fn is_cimd_client_id(&self, client_id: &str) -> bool {
+        let oauth21 = &self.config.oauth21;
+        oauth21.cimd.enabled
+            && client_id.contains("://")
+            && !oauth21
+                .clients
+                .values()
+                .any(|client| client.client_id == client_id)
+    }
+
+    /// Audit a CIMD refusal and answer the fixed direct `invalid_client`.
+    ///
+    /// Emits the mandatory `CimdFetchRejected` event (`detail.reason`,
+    /// bounded `detail.client_id`). An enforce-mode audit-sink failure is
+    /// recorded through the durability contract (fallback log + metric) and
+    /// discarded here: it must neither replace the terminal `invalid_client`
+    /// nor admit the refused client.
+    async fn refuse_cimd_client(
+        &self,
+        reason: CimdRejectionReason,
+        detail: String,
+        client_id: &str,
+        request: &AuthorizeRequest,
+    ) -> Error {
+        let emitted = self
+            .emit_security_event_with_detail(
+                SecurityEvent::CimdFetchRejected { reason },
+                AuditOutcome::Failure(AuditFailure::CimdFetchRejected),
+                None,
+                None,
+                request.client_addr.clone(),
+                request.user_agent.clone(),
+                cimd_audit_detail(reason, client_id),
+            )
+            .await;
+        if let Err(error) = emitted {
+            tracing::error!(
+                error = %error,
+                cimd_reason = reason.as_str(),
+                "oauth authorize: CIMD refusal audit failed; still refusing with invalid_client"
+            );
+        }
+        Error::InvalidClient { reason: detail }
     }
 
     /// Best-effort delete of an aborted transaction: a failure is logged and
