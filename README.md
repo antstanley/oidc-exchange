@@ -289,8 +289,8 @@ cargo nextest run -p oidc-exchange-adapters
 # Run server/E2E tests
 cargo nextest run -p oidc-exchange
 
-# Run DynamoDB integration tests (requires DynamoDB Local)
-docker run -p 8000:8000 amazon/dynamodb-local
+# Run AWS integration tests (DynamoDB, KMS) against the floci emulator
+docker run -p 4566:4566 floci/floci
 cargo nextest run -p oidc-exchange-adapters -- --ignored
 ```
 

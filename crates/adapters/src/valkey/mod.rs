@@ -1642,7 +1642,7 @@ mod tests {
     const TEST_REUSE_RETENTION_SECS: u64 = 3600;
 
     /// Env var carrying the Valkey/Redis URL used by the `#[ignore]`d tests below; defaults to
-    /// a local server, matching how the DynamoDB Local tests hardcode their endpoint.
+    /// a local server, matching how the DynamoDB tests default theirs.
     fn valkey_test_url() -> String {
         std::env::var("VALKEY_TEST_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string())
     }

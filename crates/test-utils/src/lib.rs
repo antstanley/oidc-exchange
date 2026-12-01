@@ -1454,10 +1454,17 @@ pub mod single_use_conformance {
         );
     }
 
+    /// Owner of both sessions [`cleanup_sweeps_expired_single_use_records`] writes.
+    /// Adapters with a user foreign key (Postgres) must seed this user first.
+    pub const CLEANUP_USER: &str = "usr_su_cleanup";
+
     /// On stores without native expiry, `cleanup_expired_sessions` reclaims expired
     /// single-use records, counts sessions and records together, and leaves every live
     /// record and session untouched. Called only by suites whose store needs the sweep
     /// (Postgres, SQLite, LMDB, Mock); native-expiry stores skip it by contract.
+    ///
+    /// The count assertions assume the store holds no other sessions or records, so
+    /// run it against a fresh store; both sessions belong to [`CLEANUP_USER`].
     pub async fn cleanup_sweeps_expired_single_use_records(repo: &dyn SessionRepository) {
         use oidc_exchange_core::domain::Session;
 
@@ -1476,7 +1483,7 @@ pub mod single_use_conformance {
 
         // One expired and one live session alongside them.
         let make_session = |hash: &str, expires_at: chrono::DateTime<Utc>| Session {
-            user_id: format!("usr_su_cleanup_{}", ulid::Ulid::generate()),
+            user_id: CLEANUP_USER.to_string(),
             family_id: oidc_exchange_core::domain::new_family_id(),
             generation: 0,
             rotated_at: None,

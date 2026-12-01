@@ -3095,7 +3095,11 @@ mod tests {
     #[tokio::test]
     #[ignore] // Requires a live Postgres: see `test_database_url`.
     async fn single_use_cleanup_sweeps_expired_records_and_counts_both_kinds() {
-        let repo = create_test_repo().await;
+        // The sweep's counts cover the whole table, so this needs its own schema rather
+        // than the shared one other tests write to; and `sessions.user_id` references
+        // `users(id)`, so the sessions' owner must exist first.
+        let repo = create_isolated_schema_repo("oidc_pg_single_use_cleanup").await;
+        seed_fixture_users(&repo, &[conformance::CLEANUP_USER]).await;
         conformance::cleanup_sweeps_expired_single_use_records(&repo).await;
     }
 }

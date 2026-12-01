@@ -1132,31 +1132,77 @@ mod tests {
         );
     }
 
+    /// Endpoint of the AWS emulator the integration test runs against:
+    /// `AWS_TEST_ENDPOINT`, defaulting to a local floci
+    /// (`docker run -p 4566:4566 floci/floci`).
+    fn aws_test_endpoint() -> String {
+        std::env::var("AWS_TEST_ENDPOINT").unwrap_or_else(|_| "http://localhost:4566".to_string())
+    }
+
     #[tokio::test]
-    #[ignore] // Requires LocalStack or real KMS
+    #[ignore] // Requires an AWS emulator: see `aws_test_endpoint`.
     async fn test_kms_sign_integration() {
-        // This would need LocalStack with a pre-created KMS key.
-        // Placeholder for integration testing.
+        use aws_sdk_kms::types::{KeySpec, KeyUsageType};
+
+        // Fixed fake credentials: the emulator does not check them, and the test
+        // must never pick up (or need) real AWS credentials from the environment.
         let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .endpoint_url("http://localhost:4566")
+            .endpoint_url(aws_test_endpoint())
             .region(aws_config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_kms::config::Credentials::new(
+                "fakeAccessKey",
+                "fakeSecretKey",
+                None,
+                None,
+                "test",
+            ))
             .load()
             .await;
-
         let client = aws_sdk_kms::Client::new(&config);
+
+        // The test creates its own signing key, so it needs no pre-seeded state.
+        let created = client
+            .create_key()
+            .key_spec(KeySpec::EccNistP256)
+            .key_usage(KeyUsageType::SignVerify)
+            .send()
+            .await
+            .expect("create an ECC_NIST_P256 signing key in the emulator");
+        let key_id = created
+            .key_metadata()
+            .map(|metadata| metadata.key_id().to_string())
+            .expect("CreateKey returns the new key's metadata");
+
         let mgr = KmsKeyManager::new(
             client,
-            "alias/test-signing-key".to_string(),
+            key_id,
             SigningAlgorithm::ES256,
             "test-kid".to_string(),
         );
 
         let payload = b"test payload for signing";
         let signature = mgr.sign(payload).await.expect("sign should succeed");
-        assert!(!signature.is_empty(), "signature should not be empty");
+        assert_eq!(
+            signature.len(),
+            64,
+            "ES256 signatures are the fixed-width raw r||s form"
+        );
 
         let jwk = mgr.public_jwk().await.expect("public_jwk should succeed");
         assert_eq!(jwk["alg"], "ES256");
         assert_eq!(jwk["kid"], "test-kid");
+        assert_eq!(jwk["kty"], "EC");
+        assert_eq!(jwk["crv"], "P-256");
+
+        assert!(
+            mgr.verify(payload, &signature).await.expect("verify"),
+            "the KMS signature must verify against the published public key"
+        );
+        assert!(
+            !mgr.verify(b"a different payload", &signature)
+                .await
+                .expect("verify"),
+            "the signature must not verify for a different payload"
+        );
     }
 }

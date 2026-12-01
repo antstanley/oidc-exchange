@@ -11,8 +11,8 @@
 //!
 //! - **LMDB** and **SQLite** run everywhere (embedded stores).
 //! - **Valkey** (`docker run -p 6379:6379 valkey/valkey:8-alpine`, or `VALKEY_TEST_URL`),
-//!   **Postgres** (`POSTGRES_TEST_URL` / local docker), and **DynamoDB Local**
-//!   (`docker run -p 8000:8000 amazon/dynamodb-local`) are `#[ignore]`d like their
+//!   **Postgres** (`POSTGRES_TEST_URL` / local docker), and **DynamoDB** via floci
+//!   (`docker run -p 4566:4566 floci/floci`, or `AWS_TEST_ENDPOINT`) are `#[ignore]`d like their
 //!   sibling integration suites; run them with `cargo nextest run --run-ignored only`.
 //! - **MockRepository** carries no `#[instrument]` today; driving it under the same
 //!   capture is a tripwire: if anyone later adds unskipped instrumentation to the
@@ -330,7 +330,7 @@ async fn postgres_session_spans_never_render_sentinels() {
 }
 
 // ---------------------------------------------------------------------------
-// DynamoDB Local — requires a live local endpoint
+// DynamoDB — requires a live AWS emulator (floci)
 // ---------------------------------------------------------------------------
 
 const DYNAMO: Sentinels = Sentinels {
@@ -341,7 +341,7 @@ const DYNAMO: Sentinels = Sentinels {
 };
 
 #[tokio::test]
-#[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+#[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
 async fn dynamodb_session_spans_never_render_sentinels() {
     use aws_sdk_dynamodb::types::{
         AttributeDefinition, GlobalSecondaryIndex, KeySchemaElement, KeyType, Projection,
@@ -351,7 +351,10 @@ async fn dynamodb_session_spans_never_render_sentinels() {
     const GSI1_NAME: &str = "GSI1";
 
     let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-        .endpoint_url("http://localhost:8000")
+        .endpoint_url(
+            std::env::var("AWS_TEST_ENDPOINT")
+                .unwrap_or_else(|_| "http://localhost:4566".to_string()),
+        )
         .region(aws_config::Region::new("us-east-1"))
         .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
             "fakeAccessKey",
@@ -364,7 +367,7 @@ async fn dynamodb_session_spans_never_render_sentinels() {
         .await;
     let client = aws_sdk_dynamodb::Client::new(&config);
 
-    // Same shape as the adapter's own DynamoDB Local fixtures: pk/sk primary key plus
+    // Same shape as the adapter's own DynamoDB fixtures: pk/sk primary key plus
     // the GSI1 user-index projection the repository queries.
     let _ = client.delete_table().table_name("leak-corpus").send().await;
     client
@@ -461,10 +464,23 @@ async fn dynamodb_session_spans_never_render_sentinels() {
         3600,
     );
 
+    // Session writes are conditioned on the owner's roster item existing (it is
+    // written by `create_user`), so the lifecycle must run against a real user. The
+    // table is recreated above, so plain creation never collides with a prior run.
+    let created = repo
+        .create_user(&NewUser {
+            external_id: "corpus-dynamo-sub".to_string(),
+            provider: "corpus-dynamo".to_string(),
+            email: Some("corpus-dynamo@example.com".to_string()),
+            display_name: None,
+        })
+        .await
+        .expect("seed user and session roster for the DynamoDB lifecycle");
+
     let capture = install_span_capture(SharedBuffer::default());
-    drive_lifecycle(&repo, &DYNAMO, "usr_corpus_dynamo").await;
+    drive_lifecycle(&repo, &DYNAMO, &created.id).await;
 
     let declared = capture.declared();
     let rendered = capture.rendered();
-    assert_no_leak(&rendered, &declared, &DYNAMO, "usr_corpus_dynamo");
+    assert_no_leak(&rendered, &declared, &DYNAMO, &created.id);
 }

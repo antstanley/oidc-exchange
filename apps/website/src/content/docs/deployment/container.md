@@ -102,10 +102,10 @@ services:
       timeout: 5s
       retries: 3
 
-  dynamodb-local:
-    image: amazon/dynamodb-local
+  floci:
+    image: floci/floci
     ports:
-      - "8000:8000"
+      - "4566:4566"
 ```
 
 ## ECS Fargate

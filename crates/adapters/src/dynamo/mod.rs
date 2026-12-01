@@ -2546,18 +2546,38 @@ impl SessionRepository for DynamoRepository {
 
         // Delete-and-inspect in one atomic call: ALL_OLD returns the deleted item, so
         // liveness of what this call removed is decided from its stored `expires_at`.
-        // An absent key returns no attributes; an expired one (TTL not yet fired)
-        // returns attributes whose expiry has passed — both report false.
-        let result = self
+        // An absent key reports false; an expired one (TTL not yet fired) returns
+        // attributes whose expiry has passed, which also reports false.
+        //
+        // The delete is conditioned on the item existing so that exactly one of N
+        // racing consumers can remove it: the losers fail the condition instead of
+        // relying on every store to hand ALL_OLD only to the first unconditional
+        // delete (local emulators do not all guarantee that).
+        let outcome = self
             .client
             .delete_item()
             .table_name(&self.table_name)
             .key("pk", AttributeValue::S(single_use_pk(key)))
             .key("sk", AttributeValue::S(schema::SINGLE_USE_SK.to_string()))
+            .condition_expression("attribute_exists(pk)")
             .return_values(aws_sdk_dynamodb::types::ReturnValue::AllOld)
             .send()
-            .await
-            .map_err(Self::store_err)?;
+            .await;
+
+        let result = match outcome {
+            Ok(result) => result,
+            Err(err) => {
+                let absent = matches!(
+                    err.as_service_error(),
+                    Some(aws_sdk_dynamodb::operation::delete_item::DeleteItemError::ConditionalCheckFailedException(_))
+                );
+                return if absent {
+                    Ok(false)
+                } else {
+                    Err(Self::store_err(err))
+                };
+            }
+        };
 
         match result.attributes {
             Some(item) => {
@@ -2573,7 +2593,7 @@ impl SessionRepository for DynamoRepository {
 }
 
 // ---------------------------------------------------------------------------
-// Unit tests for the BatchWriteItem retry helper (no DynamoDB Local required)
+// Unit tests for the BatchWriteItem retry helper (no DynamoDB emulator required)
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -2762,7 +2782,7 @@ mod retry_tests {
 }
 
 // ---------------------------------------------------------------------------
-// Integration tests (require DynamoDB Local)
+// Integration tests (require a DynamoDB emulator: floci, see `aws_test_endpoint`)
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -2784,9 +2804,16 @@ mod tests {
     /// admin listing paths.
     const GSI1_NAME: &str = "GSI1";
 
+    /// Endpoint of the AWS emulator the `#[ignore]`d tests run against:
+    /// `AWS_TEST_ENDPOINT`, defaulting to a local floci
+    /// (`docker run -p 4566:4566 floci/floci`).
+    fn aws_test_endpoint() -> String {
+        std::env::var("AWS_TEST_ENDPOINT").unwrap_or_else(|_| "http://localhost:4566".to_string())
+    }
+
     async fn create_test_client() -> aws_sdk_dynamodb::Client {
         let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .endpoint_url("http://localhost:8000")
+            .endpoint_url(aws_test_endpoint())
             .region(aws_config::Region::new("us-east-1"))
             .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
                 "fakeAccessKey",
@@ -2895,7 +2922,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn dynamo_repository_crud() {
         let table_name = "oidc-exchange-test";
         let client = create_test_client().await;
@@ -3098,7 +3125,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn create_user_writes_profile_and_guard_items() {
         let table_name = "oidc-exchange-test-guard-write";
         let client = create_test_client().await;
@@ -3160,7 +3187,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn concurrent_create_user_same_identity_yields_one_user_and_one_conflict() {
         let table_name = "oidc-exchange-test-guard-conflict";
         let client = create_test_client().await;
@@ -3263,7 +3290,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn create_user_non_conditional_failure_maps_to_store_error() {
         // Point the repository at a table that was never created, so `TransactWriteItems`
         // fails with `ResourceNotFoundException` — a transaction failure that is not a
@@ -3296,7 +3323,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn backfill_writes_guards_for_legacy_users_and_is_idempotent() {
         let table_name = "oidc-exchange-test-guard-backfill";
         let client = create_test_client().await;
@@ -3407,7 +3434,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn get_user_by_external_id_resolves_through_guard_then_profile() {
         let table_name = "oidc-exchange-test-guard-lookup";
         let client = create_test_client().await;
@@ -3449,7 +3476,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn get_user_by_external_id_with_no_guard_item_returns_none() {
         let table_name = "oidc-exchange-test-guard-lookup-miss";
         let client = create_test_client().await;
@@ -3488,7 +3515,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn racing_suspend_and_claims_patch_ends_suspended() {
         let table_name = "oidc-exchange-test-version-race";
         let client = create_test_client().await;
@@ -3579,7 +3606,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn delete_user_removes_guard_and_frees_identity_for_recreation() {
         let table_name = "oidc-exchange-test-delete-frees-identity";
         let client = create_test_client().await;
@@ -3677,7 +3704,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn retried_delete_of_already_deleted_user_does_not_evict_a_recreated_users_guard() {
         // Regression test: create A -> delete A -> recreate B for the same identity ->
         // delete_user(A.id) again (simulating a retried DELETE /internal/users/:id or a
@@ -3904,13 +3931,13 @@ mod tests {
         }
     }
 
-    /// A client wired to DynamoDB Local through a [`ProbeHandle`], returned
+    /// A client wired to the DynamoDB emulator through a [`ProbeHandle`], returned
     /// alongside the handle so tests can reset and read captured traffic.
     async fn create_probed_client() -> (aws_sdk_dynamodb::Client, ProbeHandle) {
         let probe = ProbeHandle(Arc::new(CapacityProbe::default()));
         let config = aws_sdk_dynamodb::config::Builder::new()
             .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
-            .endpoint_url("http://localhost:8000")
+            .endpoint_url(aws_test_endpoint())
             .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
             .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
                 "fakeAccessKey",
@@ -3969,7 +3996,7 @@ mod tests {
     }
 
     /// Users seeded by the bounded-list test. Sized so the whole listing's
-    /// capacity measurably exceeds one page under DynamoDB Local's
+    /// capacity measurably exceeds one page under the emulator's
     /// size-based accounting (0.5 RCUs per started 4KB of returned items).
     const LIST_TEST_USERS: usize = 120;
     /// Page size requested by the bounded-list test.
@@ -4002,9 +4029,9 @@ mod tests {
     /// The list page must be ONE bounded scan whose reported capacity matches
     /// a replicated page-shaped scan and sits strictly below walking every
     /// profile, and following cursors to exhaustion must be duplicate-free and
-    /// skip-free regardless of DynamoDB Local's key order.
+    /// skip-free regardless of the emulator's key order.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn list_users_executes_one_bounded_scan_per_page_measured_by_consumed_capacity() {
         let table_name = "oidc-exchange-test-capacity-list";
         let (client, probe) = create_probed_client().await;
@@ -4095,7 +4122,7 @@ mod tests {
     /// consumed capacity, not wall clock — and the transactionally-maintained
     /// counters must track create/status/delete transitions exactly.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn stats_counter_costs_one_item_read_and_tracks_status_transitions() {
         let table_name = "oidc-exchange-test-capacity-stats";
         let (client, probe) = create_probed_client().await;
@@ -4218,7 +4245,7 @@ mod tests {
     /// cache, calls inside the window are served without touching DynamoDB,
     /// and expiry forces exactly one refresh that sees newer sessions.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn active_session_cache_serves_within_ttl_and_refreshes_after_expiry() {
         let table_name = "oidc-exchange-test-capacity-session-cache";
         let (client, probe) = create_probed_client().await;
@@ -4422,7 +4449,7 @@ mod tests {
     /// namespaces every fixture the suite creates; each test gets its own
     /// table so concurrent ignored runs cannot collide.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn dynamo_session_store_meets_sr1_through_sr5() {
         let table_name = "oidc-exchange-test-session-conformance";
         let client = create_test_client().await;
@@ -4475,7 +4502,7 @@ mod tests {
     /// replacement carries the caller's newly-minted family; nothing here
     /// synthesizes one.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn legacy_row_first_redemption_swaps_without_retirement_record() {
         let table_name = "oidc-exchange-test-dynamo-legacy-first-redemption";
         let client = create_test_client().await;
@@ -4556,7 +4583,7 @@ mod tests {
 
     /// Negative space: a losing CAS against a legacy row writes nothing at all.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn legacy_row_failed_cas_leaves_store_untouched() {
         let table_name = "oidc-exchange-test-dynamo-legacy-failed-cas";
         let client = create_test_client().await;
@@ -4626,7 +4653,7 @@ mod tests {
     /// retirement record exists, and — per the DoD — only the *live*
     /// generation's cancellation maps to `false`; this one is a store error.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn failed_replacement_insert_rolls_back_delete_and_retirement() {
         let table_name = "oidc-exchange-test-dynamo-rollback";
         let client = create_test_client().await;
@@ -4700,7 +4727,7 @@ mod tests {
     /// their retained retirement records from the authoritative roster,
     /// leaving other users untouched.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn revoke_all_user_sessions_sweeps_retired_records_of_that_user_only() {
         let table_name = "oidc-exchange-test-dynamo-revoke-all";
         let client = create_test_client().await;
@@ -4781,11 +4808,11 @@ mod tests {
     /// implementation (`g3-dynamo-revoke-all-gsi-incompleteness`): owner
     /// discovery scans the base table under strong consistency and member
     /// enumeration reads the user-item roster, so index freshness is
-    /// irrelevant to completeness. (DynamoDB Local cannot *manufacture* real
+    /// irrelevant to completeness. (An emulator cannot *manufacture* real
     /// replication lag; what it proves is that nothing in the implementation
     /// depends on waiting one out.)
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn revoke_immediately_after_writes_is_complete_despite_gsi_lag_window() {
         let table_name = "oidc-exchange-test-dynamo-gsi-staleness";
         let client = create_test_client().await;
@@ -4867,7 +4894,7 @@ mod tests {
     /// roster arm's condition cancels the transaction) rather than writing an
     /// unfindable credential.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn session_mutations_leave_storage_and_roster_mutually_consistent() {
         let table_name = "oidc-exchange-test-dynamo-roster-consistency";
         let client = create_test_client().await;
@@ -5006,7 +5033,7 @@ mod tests {
     /// `OauthClient` kind revocation leaves it live, and a `FirstParty` one
     /// removes and counts it alongside the user's first-party families.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn kind_revocation_treats_pre_rotation_rows_as_first_party() {
         let table_name = "oidc-exchange-test-dynamo-kind-legacy";
         let client = create_test_client().await;
@@ -5107,7 +5134,7 @@ mod tests {
     /// `session_kind` materialized by that rotation; the retirement record
     /// carries the live row's kind.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn pre_migration_family_defaults_rotates_and_materializes_roster_kind() {
         let table_name = "oidc-exchange-test-dynamo-kind-premigration";
         let client = create_test_client().await;
@@ -5225,7 +5252,7 @@ mod tests {
     /// without a `scopes` attribute as the empty grant, and only as that: a
     /// non-empty expectation fails against it, an empty one succeeds.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn absent_scopes_attribute_matches_only_the_empty_grant() {
         let table_name = "oidc-exchange-test-dynamo-absent-scopes";
         let client = create_test_client().await;
@@ -5294,45 +5321,52 @@ mod tests {
 
     use oidc_exchange_test_utils::single_use_conformance as conformance;
 
-    async fn create_single_use_test_repo() -> DynamoRepository {
-        let table_name = "oidc-exchange-single-use-test";
+    /// Each test gets its own table: `create_test_table` drops and recreates the
+    /// table it is given, so tests sharing one name would wipe each other's
+    /// records when they run in parallel.
+    async fn create_single_use_test_repo(test_name: &str) -> DynamoRepository {
+        let table_name = format!("oidc-exchange-single-use-test-{test_name}");
         let client = create_test_client().await;
-        create_test_table(&client, table_name).await;
-        DynamoRepository::new(client, table_name.to_string(), 3600)
+        create_test_table(&client, &table_name).await;
+        DynamoRepository::new(client, table_name, 3600)
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn single_use_first_claim_wins_duplicate_loses() {
-        let repo = create_single_use_test_repo().await;
+        let repo = create_single_use_test_repo("first-claim-wins-duplicate-loses").await;
         conformance::first_claim_wins_duplicate_loses(&repo).await;
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn single_use_consume_live_record_exactly_once() {
-        let repo = create_single_use_test_repo().await;
+        let repo = create_single_use_test_repo("consume-live-record-exactly-once").await;
         conformance::consume_live_record_exactly_once(&repo).await;
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn single_use_expired_record_is_absent_to_put_and_take() {
-        let repo = create_single_use_test_repo().await;
+        let repo = create_single_use_test_repo("expired-record-is-absent-to-put-and-take").await;
         conformance::expired_record_is_absent_to_put_and_take(&repo).await;
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn single_use_concurrent_put_has_exactly_one_winner() {
-        let repo = std::sync::Arc::new(create_single_use_test_repo().await);
+        let repo = std::sync::Arc::new(
+            create_single_use_test_repo("concurrent-put-has-exactly-one-winner").await,
+        );
         conformance::concurrent_put_has_exactly_one_winner(repo).await;
     }
 
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn single_use_concurrent_take_has_exactly_one_winner() {
-        let repo = std::sync::Arc::new(create_single_use_test_repo().await);
+        let repo = std::sync::Arc::new(
+            create_single_use_test_repo("concurrent-take-has-exactly-one-winner").await,
+        );
         conformance::concurrent_take_has_exactly_one_winner(repo).await;
     }
 }

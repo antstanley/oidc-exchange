@@ -29,9 +29,9 @@
 //!
 //! ```text
 //! #[tokio::test]
-//! #[ignore = "requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local"]
+//! #[ignore = "requires an AWS emulator: docker run -p 4566:4566 floci/floci"]
 //! async fn dynamodb_session_store_meets_sr1_through_sr5() {
-//!     let store = DynamoDbSessionStore::from_env().await.expect("dynamodb-local");
+//!     let store = DynamoDbSessionStore::from_env().await.expect("dynamodb emulator");
 //!     oidc_exchange_test_utils::session_contract::assert_full_conformance(
 //!         &store,
 //!         "dynamo-session-conformance",
