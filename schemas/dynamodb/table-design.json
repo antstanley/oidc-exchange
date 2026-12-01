@@ -43,6 +43,16 @@
       "operation": "Query + BatchWrite (delete)",
       "description": "Read the user roster, batch delete the live and retired items it names, then clear the roster. Returns the number of sessions removed: families with a live generation (plus any pre-rotation live hash no family claims), not the number of hashes deleted"
     },
+    "revoke_user_sessions_by_kind": {
+      "operation": "GetItem (consistent) + BatchWrite (delete) + GetItem (consistent) + UpdateItem",
+      "description": "Read the user roster (pk USER#<user_id>, sk USER) under strong consistency and select the families whose roster session_kind equals the requested kind (entries without session_kind count as first_party), plus — for first_party only — every live hash in sessions that no family claims (pre-rotation rows). Batch delete only the selected SESSION# and RETIRED# items, re-read the roster to confirm the selection did not change mid-flight (retrying, bounded, when a matching family changed; ignoring other-kind mutations), then remove only the selected families.<family_id> keys and their non-empty live hashes from sessions via chunked UpdateItems. Families of the other kind and their retirement records are untouched. Returns the number of matching live sessions removed, deduplicated by family id (and legacy hash) across retries; live-less families are removed but not counted."
+    },
+    "update_session_scopes": {
+      "operation": "UpdateItem (conditioned)",
+      "description": "SET scopes = :new on the live session item, conditioned on attribute_exists(pk) AND family_id = :family_id AND scopes = :expected (with OR attribute_not_exists(scopes) admitted on the last term only when the expected list is empty). A ConditionalCheckFailedException maps to Ok(false) and writes nothing; the user roster is untouched.",
+      "pk": "SESSION#<refresh_token_hash>",
+      "sk": "SESSION"
+    },
     "delete_user": {
       "operation": "TransactWriteItems (Put + Delete)",
       "description": "A patch that transitions status to Deleted writes the versioned User item (Put, conditioned on version) and removes the UserUniquenessGuard item (Delete, pk EXT#<provider>#<external_id> / sk UNIQUE) in the same transaction — both succeed or neither does. Removing the guard frees (provider, external_id) for re-registration: get_user_by_external_id returns None for the identity, and a later create_user for the same pair writes a fresh guard instead of losing to attribute_not_exists(pk). Any other update_user patch (no status change, or a change to Active/Suspended) stays a plain versioned PutItem and never touches the guard."
@@ -91,6 +101,11 @@
         "user_agent": "S (optional)",
         "ip_address": "S (optional)",
         "created_at": "S (ISO 8601)",
+        "session_kind": "S (\"first_party\" | \"oauth_client\"; absent on pre-migration items, read as first_party)",
+        "audience": "S (absent on pre-migration items, read as \"\")",
+        "client_id": "S (optional)",
+        "client_name": "S (optional)",
+        "scopes": "L of S (canonical sorted order; absent on pre-migration items, read as [])",
         "ttl": "N (epoch seconds, DynamoDB TTL)"
       }
     },
