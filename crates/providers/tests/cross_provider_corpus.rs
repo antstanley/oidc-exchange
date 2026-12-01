@@ -178,15 +178,17 @@ fn signed_token(pem: &[u8], is_rsa: bool, kid: &str, issuer: &str, audience: &st
     jwt_encode(&header, &claims, &encoding_key).expect("signing with the corpus key works")
 }
 
-/// Serve `jwks` at `/jwks.json` and return the server URI.
-async fn serve_jwks(jwks: &serde_json::Value) -> String {
+/// Serve `jwks` at `/jwks.json`. The caller must keep the returned server alive
+/// for as long as the provider may fetch: dropping a `MockServer` resets its
+/// mocks, so a later JWKS fetch would miss and the key lookup would fail.
+async fn serve_jwks(jwks: &serde_json::Value) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/jwks.json"))
         .respond_with(ResponseTemplate::new(200).set_body_json(jwks))
         .mount(&server)
         .await;
-    server.uri()
+    server
 }
 
 fn oidc_config(server_uri: &str) -> OidcProviderConfig {
@@ -255,7 +257,8 @@ fn classify(outcome: Result<IdentityClaims, Error>) -> Disposition {
 
 async fn oidc_disposition(case: Case) -> Disposition {
     let jwks = corpus::jwks_for_case(case);
-    let server_uri = serve_jwks(&jwks).await;
+    let jwks_server = serve_jwks(&jwks).await;
+    let server_uri = jwks_server.uri();
     let provider = OidcProvider::from_config("corpus-oidc", &oidc_config(&server_uri))
         .await
         .expect("OIDC provider builds against the mock JWKS");
@@ -266,7 +269,8 @@ async fn oidc_disposition(case: Case) -> Disposition {
 
 async fn apple_disposition(case: Case) -> Disposition {
     let jwks = corpus::jwks_for_case(case);
-    let server_uri = serve_jwks(&jwks).await;
+    let jwks_server = serve_jwks(&jwks).await;
+    let server_uri = jwks_server.uri();
     let provider = apple_provider(&server_uri).await;
 
     let token = unsigned_token(kid_for_case(case), APPLE_ISSUER, APPLE_CLIENT_ID);
@@ -308,7 +312,8 @@ async fn both_validators_agree_on_selection_for_every_corpus_case() {
 #[tokio::test]
 async fn rsa_sig_key_verifies_on_the_oidc_path() {
     let jwks = json!({ "keys": [corpus::rsa_sig_entry(corpus::RSA_KID)] });
-    let server_uri = serve_jwks(&jwks).await;
+    let jwks_server = serve_jwks(&jwks).await;
+    let server_uri = jwks_server.uri();
     let provider = OidcProvider::from_config("corpus-oidc", &oidc_config(&server_uri))
         .await
         .expect("provider builds");
@@ -333,7 +338,8 @@ async fn rsa_sig_key_verifies_on_the_oidc_path() {
 #[tokio::test]
 async fn ec_sig_key_verifies_on_the_apple_path() {
     let jwks = json!({ "keys": [corpus::ec_sig_entry(corpus::EC_KID)] });
-    let server_uri = serve_jwks(&jwks).await;
+    let jwks_server = serve_jwks(&jwks).await;
+    let server_uri = jwks_server.uri();
     let provider = apple_provider(&server_uri).await;
 
     let token = signed_token(
@@ -357,7 +363,8 @@ async fn ec_sig_key_verifies_on_the_apple_path() {
 #[tokio::test]
 async fn rsa_sig_key_verifies_on_the_apple_path() {
     let jwks = json!({ "keys": [corpus::rsa_sig_entry(corpus::RSA_KID)] });
-    let server_uri = serve_jwks(&jwks).await;
+    let jwks_server = serve_jwks(&jwks).await;
+    let server_uri = jwks_server.uri();
     let provider = apple_provider(&server_uri).await;
 
     let token = signed_token(

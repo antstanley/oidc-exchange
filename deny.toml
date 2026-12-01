@@ -4,9 +4,7 @@
 version = 2
 yanked = "warn"
 unmaintained = "all"
-ignore = [
-  "RUSTSEC-2023-0071",
-]
+ignore = []
 
 [bans]
 multiple-versions = "warn"

@@ -449,7 +449,7 @@ mod tests {
         use rsa::pkcs8::EncodePrivateKey;
         use rsa::traits::PublicKeyParts;
 
-        let rsa_key = rsa::RsaPrivateKey::new(&mut rand::rng(), 2048).unwrap();
+        let rsa_key = rsa::PrivateKey::new(&mut rand::rng(), 2048).unwrap();
         let pkcs8_pem = rsa_key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap();
         let encoding_key = EncodingKey::from_rsa_pem(pkcs8_pem.as_bytes()).unwrap();
 

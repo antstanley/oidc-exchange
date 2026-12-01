@@ -14,11 +14,11 @@ tokio.workspace = true
 # by consuming response.bytes_stream() instead of an unbounded text().
 reqwest = { version = "0.13", features = ["json", "form", "stream"] }
 ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pkcs8", "pem"] }
-jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 base64.workspace = true
 aws-sdk-dynamodb = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-kms = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
-rsa = "0.10.0-rc.20"
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }
 p256 = { version = "0.14.0", features = ["ecdsa"] }
 p384 = "0.14.0"
 p521 = { version = "0.14.0", features = ["ecdsa"] }
@@ -41,7 +41,7 @@ oidc-exchange-test-utils.workspace = true
 wiremock = "0.6"
 tempfile = "3"
 rand.workspace = true
-rsa = "0.10.0-rc.20"
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }
 tokio = { workspace = true, features = ["test-util"] }
 # Interceptor support for the DynamoDB capacity-probe tests: must resolve to
 # the same versions the SDK uses so the `Intercept` impl registers (the

@@ -197,7 +197,7 @@ fn parse_spki_to_jwk(spki_der: &[u8], algorithm: &str, kid: &str) -> Result<serd
     match algorithm {
         a if a.starts_with("RS") || a.starts_with("PS") => {
             let public_key =
-                rsa::RsaPublicKey::from_public_key_der(spki_der).map_err(|e| Error::KeyError {
+                rsa::PublicKey::from_public_key_der(spki_der).map_err(|e| Error::KeyError {
                     detail: format!("failed to parse RSA public key DER: {e}"),
                 })?;
 
@@ -270,7 +270,7 @@ where
     D: Digest + AssociatedOid,
 {
     let public_key =
-        rsa::RsaPublicKey::from_public_key_der(spki_der).map_err(|e| Error::KeyError {
+        rsa::PublicKey::from_public_key_der(spki_der).map_err(|e| Error::KeyError {
             detail: format!("failed to parse RSA public key DER for local verify: {e}"),
         })?;
     let verifying_key = rsa::pkcs1v15::VerifyingKey::<D>::new(public_key);
@@ -289,7 +289,7 @@ where
     D: Digest + rsa::signature::digest::FixedOutputReset,
 {
     let public_key =
-        rsa::RsaPublicKey::from_public_key_der(spki_der).map_err(|e| Error::KeyError {
+        rsa::PublicKey::from_public_key_der(spki_der).map_err(|e| Error::KeyError {
             detail: format!("failed to parse RSA public key DER for local verify: {e}"),
         })?;
     let verifying_key = rsa::pss::VerifyingKey::<D>::new(public_key);
@@ -647,9 +647,9 @@ mod tests {
     #[test]
     fn test_parse_rsa_public_key_to_jwk() {
         use rsa::pkcs8::EncodePublicKey;
-        use rsa::RsaPrivateKey;
+        use rsa::PrivateKey;
 
-        let private_key = RsaPrivateKey::new(&mut rand::rng(), 2048).unwrap();
+        let private_key = PrivateKey::new(&mut rand::rng(), 2048).unwrap();
         let public_key = private_key.to_public_key();
         let spki_der = public_key
             .to_public_key_der()
@@ -662,7 +662,7 @@ mod tests {
         assert_eq!(jwk["alg"], "RS256");
         assert_eq!(jwk["kid"], "test-kid");
         assert!(jwk["n"].as_str().is_some(), "should have modulus");
-        // RsaPrivateKey::new() always uses the standard public exponent
+        // PrivateKey::new() always uses the standard public exponent
         // 65537 (0x010001); Base64urlUInt of that value is "AQAB" (no
         // leading zero octet from the 0x01 high byte's own padding, and no
         // extra byte for the value's own 3-byte minimal encoding).
@@ -846,7 +846,7 @@ mod tests {
                 use rsa::pkcs8::EncodePublicKey;
                 use rsa::signature::{SignatureEncoding, Signer};
 
-                let private_key = rsa::RsaPrivateKey::new(&mut rand::rng(), 2048)
+                let private_key = rsa::PrivateKey::new(&mut rand::rng(), 2048)
                     .expect("RSA key generation should succeed");
                 let spki_der = private_key
                     .to_public_key()
@@ -899,7 +899,7 @@ mod tests {
                 use rsa::pss::SigningKey;
                 use rsa::signature::{RandomizedSigner, SignatureEncoding};
 
-                let private_key = rsa::RsaPrivateKey::new(&mut rand::rng(), 2048)
+                let private_key = rsa::PrivateKey::new(&mut rand::rng(), 2048)
                     .expect("RSA key generation should succeed");
                 let spki_der = private_key
                     .to_public_key()

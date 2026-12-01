@@ -90,8 +90,9 @@ if (oldVersion !== newVersion) {
   console.log(`Projecting ${oldVersion} -> ${newVersion} onto Rust + Python:\n`)
   sub('Cargo.toml', `\nversion = "${oldVersion}"\n`, `\nversion = "${newVersion}"\n`)
   sub('bindings/python/pyproject.toml', `\nversion = "${oldVersion}"\n`, `\nversion = "${newVersion}"\n`)
-  // The signing-path policy pins the workspace crate version in its roots and paths.
-  sub('config/signing-path-policy.json', `oidc-exchange-adapters@${oldVersion}`, `oidc-exchange-adapters@${newVersion}`, 4)
+  // The signing-path policy pins the workspace crate version in its two mode roots
+  // (plus each exception path, if any are open — raise the count when adding one).
+  sub('config/signing-path-policy.json', `oidc-exchange-adapters@${oldVersion}`, `oidc-exchange-adapters@${newVersion}`, 2)
   // The install and verify examples pin the current release tag (download URL,
   // cosign certificate identity, installer --version).
   for (const [doc, count] of DOC_TAG_PINS) subTag(doc, count)
