@@ -3,7 +3,9 @@ use chrono::{DateTime, Utc};
 use fred::prelude::*;
 use fred::types::ExpireOptions;
 use oidc_exchange_core::domain::{
-    is_valid_family_id, RefreshResolution, RetiredRefreshToken, Session, SessionKind,
+    is_valid_family_id, AuthCodeConsumeResult, AuthTransaction, AuthTransactionState,
+    AuthTxDecisionResult, AuthorizationCode, RefreshResolution, RetiredRefreshToken, Session,
+    SessionKind,
 };
 use oidc_exchange_core::error::{Error, Result};
 use oidc_exchange_core::ports::SessionRepository;
@@ -119,6 +121,316 @@ bump_ttl(KEYS[4], tonumber(ARGV[8]))
 
 return 1
 "#;
+
+/// The minimum native TTL, in milliseconds, an OAuth 2.1 key is written with:
+/// the same `>= 1s` floor as sessions, so no immortal key is ever written.
+/// Unlike sessions, a transaction or code whose deadline has already passed is
+/// legal storage state (the port says it simply reads as absent), so its TTL
+/// is clamped up to this floor rather than refused; every read evaluates the
+/// stored deadline against the caller's `now`, so the floor never extends a
+/// row's logical life.
+const OAUTH_TTL_MILLIS_MIN: i64 = 1_000;
+
+/// Field carrying a stored row's `expires_at` as a `[seconds, nanoseconds]`
+/// epoch pair, which the Lua scripts compare exactly (an RFC 3339 string does
+/// not order lexicographically across fractional-second widths, and a single
+/// nanosecond count exceeds a Lua double's exact range). Written beside the
+/// serde fields; `AuthTransaction`/`AuthorizationCode` ignore it on decode.
+const EXPIRES_AT_EPOCH_FIELD: &str = "expires_at_epoch";
+
+/// [`EXPIRES_AT_EPOCH_FIELD`]'s counterpart for a code's `retain_until`.
+const RETAIN_UNTIL_EPOCH_FIELD: &str = "retain_until_epoch";
+
+/// Lua shared by every OAuth 2.1 script. Rows are JSON strings authored by
+/// serde; scripts decode them with `cjson`, compare, and — for transitions —
+/// merge a Rust-authored JSON patch (so every value the script writes was
+/// formatted by serde, never by Lua) and re-encode.
+///
+/// - `is_after(pair, now_s, now_ns)`: the stored `[s, ns]` deadline is
+///   strictly after `now` (exact at these magnitudes).
+/// - `merge(rec, patch_json)`: overwrite `rec`'s fields with the patch's.
+/// - `encode(rec)`: `cjson` cannot tell an empty array from an empty object
+///   and would write `{}`; the two array fields (`requested_scopes`,
+///   `scopes`) are `#[serde(default)]`, so an empty one is dropped and reads
+///   back as `[]`.
+/// - `decide(raw, awaiting, nonce_hash, now_s, now_ns)`: the approve/deny
+///   pre-check — `0` absent/expired/not awaiting consent, `1` nonce
+///   mismatch, `2` proceed.
+macro_rules! oauth_lua_prelude {
+    () => {
+        r#"
+local function is_after(pair, now_s, now_ns)
+  local s = tonumber(pair[1])
+  local ns = tonumber(pair[2])
+  return s > now_s or (s == now_s and ns > now_ns)
+end
+local function merge(rec, patch_json)
+  for k, v in pairs(cjson.decode(patch_json)) do
+    rec[k] = v
+  end
+end
+local function encode(rec)
+  for _, k in ipairs({'requested_scopes', 'scopes'}) do
+    if type(rec[k]) == 'table' and next(rec[k]) == nil then
+      rec[k] = nil
+    end
+  end
+  return cjson.encode(rec)
+end
+local function decide(raw, awaiting, nonce_hash, now_s, now_ns)
+  if not raw then
+    return 0
+  end
+  local rec = cjson.decode(raw)
+  if rec.state ~= awaiting or not is_after(rec.expires_at_epoch, now_s, now_ns) then
+    return 0
+  end
+  if type(rec.nonce_hash) ~= 'string' or rec.nonce_hash ~= nonce_hash then
+    return 1
+  end
+  return 2
+end
+"#
+    };
+}
+
+/// `claim_auth_transaction_for_callback`'s compare-and-swap.
+///
+/// KEYS[1] transaction key. ARGV[1] presented `upstream_state_hash` ·
+/// ARGV[2]/ARGV[3] `now` as epoch seconds/nanoseconds · ARGV[4] the
+/// `pending_upstream` state spelling · ARGV[5] JSON patch (`state:
+/// exchanging`). Returns `{1, row}` with the row as it now stands, or `{0,
+/// ''}` having written nothing. The key keeps its TTL (`expires_at` is
+/// unchanged).
+const OAUTH_CLAIM_SCRIPT: &str = concat!(
+    oauth_lua_prelude!(),
+    r#"
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+  return {0, ''}
+end
+local rec = cjson.decode(raw)
+if rec.state ~= ARGV[4]
+  or not is_after(rec.expires_at_epoch, tonumber(ARGV[2]), tonumber(ARGV[3]))
+  or rec.upstream_state_hash ~= ARGV[1] then
+  return {0, ''}
+end
+merge(rec, ARGV[5])
+local out = encode(rec)
+redis.call('SET', KEYS[1], out, 'KEEPTTL')
+return {1, out}
+"#
+);
+
+/// `set_auth_transaction_awaiting_consent`'s compare-and-swap.
+///
+/// KEYS[1] transaction key. ARGV[1]/ARGV[2] `now` as epoch
+/// seconds/nanoseconds · ARGV[3] the `exchanging` state spelling · ARGV[4]
+/// JSON patch (state, consent-time fields, new `expires_at` and its epoch
+/// pair) · ARGV[5] new TTL in milliseconds (native expiry moves with
+/// `expires_at`). Returns `1` after the write, `0` having written nothing.
+const OAUTH_AWAITING_CONSENT_SCRIPT: &str = concat!(
+    oauth_lua_prelude!(),
+    r#"
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+  return 0
+end
+local rec = cjson.decode(raw)
+if rec.state ~= ARGV[3]
+  or not is_after(rec.expires_at_epoch, tonumber(ARGV[1]), tonumber(ARGV[2])) then
+  return 0
+end
+merge(rec, ARGV[4])
+redis.call('SET', KEYS[1], encode(rec), 'PX', ARGV[5])
+return 1
+"#
+);
+
+/// `approve_auth_transaction`: the pre-check, then delete the transaction and
+/// insert the code as one unit (OA4), never overwriting a code (OA6).
+///
+/// KEYS[1] transaction key · KEYS[2] code key. ARGV[1] presented
+/// `nonce_hash` · ARGV[2]/ARGV[3] `now` as epoch seconds/nanoseconds ·
+/// ARGV[4] the `awaiting_consent` state spelling · ARGV[5] the code row ·
+/// ARGV[6] the code's TTL in milliseconds. Returns `{0, ''}` (absent,
+/// expired, or wrong state), `{1, ''}` (nonce mismatch), `{3, ''}` (a code
+/// already exists under the hash) — all having written nothing — or `{2,
+/// row}` with the transaction as it stood before deletion.
+const OAUTH_APPROVE_SCRIPT: &str = concat!(
+    oauth_lua_prelude!(),
+    r#"
+local raw = redis.call('GET', KEYS[1])
+local verdict = decide(raw, ARGV[4], ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3]))
+if verdict ~= 2 then
+  return {verdict, ''}
+end
+if redis.call('EXISTS', KEYS[2]) == 1 then
+  return {3, ''}
+end
+redis.call('DEL', KEYS[1])
+redis.call('SET', KEYS[2], ARGV[5], 'PX', ARGV[6])
+return {2, raw}
+"#
+);
+
+/// `deny_auth_transaction`: the same pre-check as [`OAUTH_APPROVE_SCRIPT`],
+/// then delete the transaction.
+///
+/// KEYS[1] transaction key. ARGV[1] presented `nonce_hash` · ARGV[2]/ARGV[3]
+/// `now` as epoch seconds/nanoseconds · ARGV[4] the `awaiting_consent` state
+/// spelling. Returns `{0, ''}` / `{1, ''}` as approval does, or `{2, row}`
+/// with the transaction as it stood before deletion.
+const OAUTH_DENY_SCRIPT: &str = concat!(
+    oauth_lua_prelude!(),
+    r#"
+local raw = redis.call('GET', KEYS[1])
+local verdict = decide(raw, ARGV[4], ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3]))
+if verdict ~= 2 then
+  return {verdict, ''}
+end
+redis.call('DEL', KEYS[1])
+return {2, raw}
+"#
+);
+
+/// `consume_authorization_code`: single-use redemption and replay
+/// classification in one atomic step (OA3/OA5).
+///
+/// KEYS[1] code key. ARGV[1]/ARGV[2] `now` as epoch seconds/nanoseconds ·
+/// ARGV[3] JSON patch (`consumed_at`, `retain_until` and its epoch pair) ·
+/// ARGV[4] the new TTL in milliseconds (`retain_until - now`). Returns `{1,
+/// row}` after consuming (the row as it now stands), `{2, row}` for a replay
+/// inside `retain_until` (nothing written), or `{0, ''}` for absent,
+/// unconsumed past `expires_at`, or consumed past `retain_until` (nothing
+/// written).
+const OAUTH_CONSUME_SCRIPT: &str = concat!(
+    oauth_lua_prelude!(),
+    r#"
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+  return {0, ''}
+end
+local rec = cjson.decode(raw)
+local now_s = tonumber(ARGV[1])
+local now_ns = tonumber(ARGV[2])
+if rec.consumed_at == nil or rec.consumed_at == cjson.null then
+  if not is_after(rec.expires_at_epoch, now_s, now_ns) then
+    return {0, ''}
+  end
+  merge(rec, ARGV[3])
+  local out = encode(rec)
+  redis.call('SET', KEYS[1], out, 'PX', ARGV[4])
+  return {1, out}
+end
+if is_after(rec.retain_until_epoch, now_s, now_ns) then
+  return {2, raw}
+end
+return {0, ''}
+"#
+);
+
+/// Script status codes shared by the OAuth 2.1 scripts above.
+const OAUTH_SCRIPT_REFUSED: i64 = 0;
+const OAUTH_SCRIPT_NONCE_MISMATCH: i64 = 1;
+const OAUTH_SCRIPT_APPLIED: i64 = 2;
+const OAUTH_SCRIPT_CODE_EXISTS: i64 = 3;
+/// `OAUTH_CONSUME_SCRIPT`'s first-redemption status.
+const OAUTH_SCRIPT_CONSUMED: i64 = 1;
+/// `OAUTH_CONSUME_SCRIPT`'s replay status.
+const OAUTH_SCRIPT_REPLAYED: i64 = 2;
+
+/// `t` as the `[seconds, nanoseconds]` epoch pair the scripts compare.
+fn epoch_pair(t: DateTime<Utc>) -> serde_json::Value {
+    serde_json::json!([t.timestamp(), t.timestamp_subsec_nanos()])
+}
+
+/// `t` as the two ARGV strings (`seconds`, `nanoseconds`) a script reads
+/// `now` from.
+fn epoch_args(t: DateTime<Utc>) -> [String; 2] {
+    [
+        t.timestamp().to_string(),
+        t.timestamp_subsec_nanos().to_string(),
+    ]
+}
+
+/// Native TTL, in milliseconds, for a row whose deadline is `deadline`,
+/// measured against the wall clock (the server's expiry clock) and clamped
+/// to [`OAUTH_TTL_MILLIS_MIN`].
+fn oauth_ttl_millis(deadline: DateTime<Utc>) -> i64 {
+    (deadline - Utc::now())
+        .num_milliseconds()
+        .max(OAUTH_TTL_MILLIS_MIN)
+}
+
+fn oauth_encode_err(e: serde_json::Error) -> Error {
+    Error::StoreError {
+        detail: format!("failed to encode OAuth 2.1 row: {e}"),
+    }
+}
+
+/// A store error for an OAuth 2.1 row that does not decode. The serde message
+/// is deliberately withheld (it can quote field values, digests included);
+/// only the position survives.
+fn oauth_decode_err(what: &str, e: &serde_json::Error) -> Error {
+    Error::StoreError {
+        detail: format!(
+            "undecodable {what} row (line {}, column {}; content withheld)",
+            e.line(),
+            e.column()
+        ),
+    }
+}
+
+/// Serialize `row` (a serde struct) to a JSON object with the epoch-pair
+/// fields the scripts compare added beside the serde fields.
+fn encode_oauth_record<T: serde::Serialize>(
+    row: &T,
+    epochs: &[(&str, DateTime<Utc>)],
+) -> Result<String> {
+    let mut value = serde_json::to_value(row).map_err(oauth_encode_err)?;
+    let object = value.as_object_mut().ok_or_else(|| Error::StoreError {
+        detail: "OAuth 2.1 row did not serialize to a JSON object".to_string(),
+    })?;
+    for (field, at) in epochs {
+        object.insert((*field).to_string(), epoch_pair(*at));
+    }
+    serde_json::to_string(&value).map_err(oauth_encode_err)
+}
+
+fn encode_auth_tx(tx: &AuthTransaction) -> Result<String> {
+    encode_oauth_record(tx, &[(EXPIRES_AT_EPOCH_FIELD, tx.expires_at)])
+}
+
+fn encode_auth_code(code: &AuthorizationCode) -> Result<String> {
+    encode_oauth_record(
+        code,
+        &[
+            (EXPIRES_AT_EPOCH_FIELD, code.expires_at),
+            (RETAIN_UNTIL_EPOCH_FIELD, code.retain_until),
+        ],
+    )
+}
+
+fn decode_auth_tx(raw: &str) -> Result<AuthTransaction> {
+    serde_json::from_str(raw).map_err(|e| oauth_decode_err("oauth_tx", &e))
+}
+
+fn decode_auth_code(raw: &str) -> Result<AuthorizationCode> {
+    serde_json::from_str(raw).map_err(|e| oauth_decode_err("oauth_code", &e))
+}
+
+/// A JSON patch value for a timestamp, formatted by serde exactly as the
+/// struct field is.
+fn json_timestamp(t: DateTime<Utc>) -> Result<serde_json::Value> {
+    serde_json::to_value(t).map_err(oauth_encode_err)
+}
+
+fn unexpected_script_status(script: &str, status: i64) -> Error {
+    Error::StoreError {
+        detail: format!("{script}: unexpected script status {status}"),
+    }
+}
 
 /// JSON form of a session's location as stored in the hash's `location` field;
 /// the empty string when none was recorded (hashes written before the field
@@ -393,6 +705,29 @@ impl ValkeySessionRepository {
 
     fn single_use_key(&self, key: &str) -> String {
         format!("{}single_use:{}", self.key_prefix, key)
+    }
+
+    fn oauth_tx_key(&self, tx_id: &str) -> String {
+        format!("{}oauth_tx:{}", self.key_prefix, tx_id)
+    }
+
+    fn oauth_code_key(&self, code_hash: &Secret<String>) -> String {
+        format!("{}oauth_code:{}", self.key_prefix, code_hash.expose())
+    }
+
+    /// `EVAL` an OAuth 2.1 script returning `{status, payload}`.
+    async fn eval_oauth(
+        &self,
+        script: &str,
+        keys: Vec<String>,
+        args: Vec<String>,
+    ) -> Result<(i64, String)> {
+        self.client
+            .eval(script, keys, args)
+            .await
+            .map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })
     }
 }
 
@@ -1623,78 +1958,290 @@ impl SessionRepository for ValkeySessionRepository {
     // ------------------------------------------------------------------
     // OAuth 2.1 transactions and authorization codes (contract: the
     // `SessionRepository` OA1–OA6 docs; conformance:
-    // `oidc_exchange_test_utils::oauth21_contract`). Not yet implemented.
+    // `oidc_exchange_test_utils::oauth21_contract`). Rows are JSON strings
+    // under `{prefix}oauth_tx:{tx_id}` (TTL `expires_at - now`) and
+    // `{prefix}oauth_code:{code_hash}` (TTL `retain_until - now`), both
+    // floored at `OAUTH_TTL_MILLIS_MIN` and expiring natively; neither family
+    // touches `{prefix}active_sessions`. Every conditional transition is one
+    // `EVAL`'d script, so read-check-write is atomic server-side (OA3/OA4),
+    // and every deadline is evaluated against the caller's `now` (OA2), never
+    // against whether native expiry has fired. Spans record no argument
+    // values beyond `tx_id`: digests never reach telemetry.
     // ------------------------------------------------------------------
 
-    async fn put_auth_transaction(
-        &self,
-        _tx: &oidc_exchange_core::domain::AuthTransaction,
-    ) -> oidc_exchange_core::error::Result<()> {
-        todo!("oauth21: put_auth_transaction")
+    /// `SET … NX PX`: insert-only (OA6) and arms the native TTL in the same
+    /// atomic step.
+    #[instrument(skip_all, fields(tx_id = %tx.tx_id))]
+    async fn put_auth_transaction(&self, tx: &AuthTransaction) -> Result<()> {
+        assert!(!tx.tx_id.is_empty(), "transaction id must be non-empty");
+        let ttl_millis = oauth_ttl_millis(tx.expires_at);
+        debug_assert!(ttl_millis >= OAUTH_TTL_MILLIS_MIN);
+        let outcome: Option<String> = self
+            .client
+            .set(
+                self.oauth_tx_key(&tx.tx_id),
+                encode_auth_tx(tx)?,
+                Some(Expiration::PX(ttl_millis)),
+                Some(SetOptions::NX),
+                false,
+            )
+            .await
+            .map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })?;
+        if outcome.is_none() {
+            return Err(Error::StoreError {
+                detail: "auth transaction already exists".to_string(),
+            });
+        }
+        Ok(())
     }
 
+    /// One `EVAL` of [`OAUTH_CLAIM_SCRIPT`].
+    #[instrument(skip_all, fields(tx_id = %tx_id))]
     async fn claim_auth_transaction_for_callback(
         &self,
-        _tx_id: &str,
-        _upstream_state_hash: &Secret<String>,
-        _now: DateTime<Utc>,
-    ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
-    {
-        todo!("oauth21: claim_auth_transaction_for_callback")
+        tx_id: &str,
+        upstream_state_hash: &Secret<String>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AuthTransaction>> {
+        let [now_s, now_ns] = epoch_args(now);
+        let patch = serde_json::json!({
+            "state": AuthTransactionState::Exchanging.as_str(),
+        });
+        let (status, row) = self
+            .eval_oauth(
+                OAUTH_CLAIM_SCRIPT,
+                vec![self.oauth_tx_key(tx_id)],
+                vec![
+                    /* ARGV[1] */ upstream_state_hash.expose().clone(),
+                    /* ARGV[2] */ now_s,
+                    /* ARGV[3] */ now_ns,
+                    /* ARGV[4] */ AuthTransactionState::PendingUpstream.as_str().to_string(),
+                    /* ARGV[5] */ patch.to_string(),
+                ],
+            )
+            .await?;
+        match status {
+            OAUTH_SCRIPT_REFUSED => Ok(None),
+            1 => decode_auth_tx(&row).map(Some),
+            other => Err(unexpected_script_status(
+                "claim_auth_transaction_for_callback",
+                other,
+            )),
+        }
     }
 
+    /// One `EVAL` of [`OAUTH_AWAITING_CONSENT_SCRIPT`]; the key's TTL moves
+    /// to the new `expires_at`.
+    #[instrument(skip_all, fields(tx_id = %tx_id))]
     async fn set_auth_transaction_awaiting_consent(
         &self,
-        _tx_id: &str,
-        _user_id: &str,
-        _email: Option<&str>,
-        _display_name: Option<&str>,
-        _nonce_hash: &Secret<String>,
-        _expires_at: DateTime<Utc>,
-        _now: DateTime<Utc>,
-    ) -> oidc_exchange_core::error::Result<bool> {
-        todo!("oauth21: set_auth_transaction_awaiting_consent")
+        tx_id: &str,
+        user_id: &str,
+        email: Option<&str>,
+        display_name: Option<&str>,
+        nonce_hash: &Secret<String>,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let [now_s, now_ns] = epoch_args(now);
+        let mut patch = serde_json::Map::new();
+        patch.insert(
+            "state".to_string(),
+            AuthTransactionState::AwaitingConsent.as_str().into(),
+        );
+        patch.insert("user_id".to_string(), user_id.into());
+        patch.insert("email".to_string(), email.into());
+        patch.insert("display_name".to_string(), display_name.into());
+        patch.insert(
+            "nonce_hash".to_string(),
+            nonce_hash.expose().as_str().into(),
+        );
+        patch.insert("expires_at".to_string(), json_timestamp(expires_at)?);
+        patch.insert(EXPIRES_AT_EPOCH_FIELD.to_string(), epoch_pair(expires_at));
+        let applied: i64 = self
+            .client
+            .eval(
+                OAUTH_AWAITING_CONSENT_SCRIPT,
+                vec![self.oauth_tx_key(tx_id)],
+                vec![
+                    /* ARGV[1] */ now_s,
+                    /* ARGV[2] */ now_ns,
+                    /* ARGV[3] */ AuthTransactionState::Exchanging.as_str().to_string(),
+                    /* ARGV[4] */ serde_json::Value::Object(patch).to_string(),
+                    /* ARGV[5] */ oauth_ttl_millis(expires_at).to_string(),
+                ],
+            )
+            .await
+            .map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })?;
+        match applied {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(unexpected_script_status(
+                "set_auth_transaction_awaiting_consent",
+                other,
+            )),
+        }
     }
 
+    /// One `GET`: Valkey reads are strongly consistent with the last write
+    /// on the same server (OA1).
+    #[instrument(skip_all, fields(tx_id = %tx_id))]
     async fn get_auth_transaction(
         &self,
-        _tx_id: &str,
-        _now: DateTime<Utc>,
-    ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
-    {
-        todo!("oauth21: get_auth_transaction")
+        tx_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AuthTransaction>> {
+        let raw: Option<String> = self
+            .client
+            .get(self.oauth_tx_key(tx_id))
+            .await
+            .map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let tx = decode_auth_tx(&raw)?;
+        Ok(
+            (tx.state == AuthTransactionState::AwaitingConsent && tx.expires_at > now)
+                .then_some(tx),
+        )
     }
 
+    /// One `EVAL` of [`OAUTH_APPROVE_SCRIPT`].
+    #[instrument(skip_all, fields(tx_id = %tx_id))]
     async fn approve_auth_transaction(
         &self,
-        _tx_id: &str,
-        _nonce_hash: &Secret<String>,
-        _code: &oidc_exchange_core::domain::AuthorizationCode,
-        _now: DateTime<Utc>,
-    ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult> {
-        todo!("oauth21: approve_auth_transaction")
+        tx_id: &str,
+        nonce_hash: &Secret<String>,
+        code: &AuthorizationCode,
+        now: DateTime<Utc>,
+    ) -> Result<AuthTxDecisionResult> {
+        assert!(
+            !code.code_hash.expose().is_empty(),
+            "authorization code hash must be non-empty"
+        );
+        let [now_s, now_ns] = epoch_args(now);
+        let (status, row) = self
+            .eval_oauth(
+                OAUTH_APPROVE_SCRIPT,
+                vec![
+                    self.oauth_tx_key(tx_id),
+                    self.oauth_code_key(&code.code_hash),
+                ],
+                vec![
+                    /* ARGV[1] */ nonce_hash.expose().clone(),
+                    /* ARGV[2] */ now_s,
+                    /* ARGV[3] */ now_ns,
+                    /* ARGV[4] */ AuthTransactionState::AwaitingConsent.as_str().to_string(),
+                    /* ARGV[5] */ encode_auth_code(code)?,
+                    /* ARGV[6] */ oauth_ttl_millis(code.retain_until).to_string(),
+                ],
+            )
+            .await?;
+        match status {
+            OAUTH_SCRIPT_REFUSED => Ok(AuthTxDecisionResult::NotFoundOrExpired),
+            OAUTH_SCRIPT_NONCE_MISMATCH => Ok(AuthTxDecisionResult::NonceMismatch),
+            OAUTH_SCRIPT_APPLIED => decode_auth_tx(&row).map(AuthTxDecisionResult::Applied),
+            OAUTH_SCRIPT_CODE_EXISTS => Err(Error::StoreError {
+                detail: "authorization code already exists".to_string(),
+            }),
+            other => Err(unexpected_script_status("approve_auth_transaction", other)),
+        }
     }
 
+    /// One `EVAL` of [`OAUTH_DENY_SCRIPT`].
+    #[instrument(skip_all, fields(tx_id = %tx_id))]
     async fn deny_auth_transaction(
         &self,
-        _tx_id: &str,
-        _nonce_hash: &Secret<String>,
-        _now: DateTime<Utc>,
-    ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult> {
-        todo!("oauth21: deny_auth_transaction")
+        tx_id: &str,
+        nonce_hash: &Secret<String>,
+        now: DateTime<Utc>,
+    ) -> Result<AuthTxDecisionResult> {
+        let [now_s, now_ns] = epoch_args(now);
+        let (status, row) = self
+            .eval_oauth(
+                OAUTH_DENY_SCRIPT,
+                vec![self.oauth_tx_key(tx_id)],
+                vec![
+                    /* ARGV[1] */ nonce_hash.expose().clone(),
+                    /* ARGV[2] */ now_s,
+                    /* ARGV[3] */ now_ns,
+                    /* ARGV[4] */ AuthTransactionState::AwaitingConsent.as_str().to_string(),
+                ],
+            )
+            .await?;
+        match status {
+            OAUTH_SCRIPT_REFUSED => Ok(AuthTxDecisionResult::NotFoundOrExpired),
+            OAUTH_SCRIPT_NONCE_MISMATCH => Ok(AuthTxDecisionResult::NonceMismatch),
+            OAUTH_SCRIPT_APPLIED => decode_auth_tx(&row).map(AuthTxDecisionResult::Applied),
+            other => Err(unexpected_script_status("deny_auth_transaction", other)),
+        }
     }
 
-    async fn delete_auth_transaction(&self, _tx_id: &str) -> oidc_exchange_core::error::Result<()> {
-        todo!("oauth21: delete_auth_transaction")
+    /// Unconditional `DEL` of the transaction key; never touches codes.
+    #[instrument(skip_all, fields(tx_id = %tx_id))]
+    async fn delete_auth_transaction(&self, tx_id: &str) -> Result<()> {
+        self.client
+            .del::<(), _>(self.oauth_tx_key(tx_id))
+            .await
+            .map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })
     }
 
+    /// One `EVAL` of [`OAUTH_CONSUME_SCRIPT`]: redemption and replay
+    /// classification in one atomic step; on redemption the key's TTL moves
+    /// to `retain_until`.
+    #[instrument(skip_all)]
     async fn consume_authorization_code(
         &self,
-        _code_hash: &Secret<String>,
-        _now: DateTime<Utc>,
-        _retain_until: DateTime<Utc>,
-    ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthCodeConsumeResult> {
-        todo!("oauth21: consume_authorization_code")
+        code_hash: &Secret<String>,
+        now: DateTime<Utc>,
+        retain_until: DateTime<Utc>,
+    ) -> Result<AuthCodeConsumeResult> {
+        let [now_s, now_ns] = epoch_args(now);
+        let mut patch = serde_json::Map::new();
+        patch.insert("consumed_at".to_string(), json_timestamp(now)?);
+        patch.insert("retain_until".to_string(), json_timestamp(retain_until)?);
+        patch.insert(
+            RETAIN_UNTIL_EPOCH_FIELD.to_string(),
+            epoch_pair(retain_until),
+        );
+        let (status, row) = self
+            .eval_oauth(
+                OAUTH_CONSUME_SCRIPT,
+                vec![self.oauth_code_key(code_hash)],
+                vec![
+                    /* ARGV[1] */ now_s,
+                    /* ARGV[2] */ now_ns,
+                    /* ARGV[3] */ serde_json::Value::Object(patch).to_string(),
+                    /* ARGV[4] */ oauth_ttl_millis(retain_until).to_string(),
+                ],
+            )
+            .await?;
+        match status {
+            OAUTH_SCRIPT_REFUSED => Ok(AuthCodeConsumeResult::NotFoundOrExpired),
+            OAUTH_SCRIPT_CONSUMED => decode_auth_code(&row).map(AuthCodeConsumeResult::Consumed),
+            OAUTH_SCRIPT_REPLAYED => {
+                let code = decode_auth_code(&row)?;
+                Ok(AuthCodeConsumeResult::AlreadyConsumed {
+                    family_id: code.family_id,
+                    user_id: code.user_id,
+                    client_id: code.client_id,
+                    resource: code.resource,
+                    scopes: code.scopes,
+                })
+            }
+            other => Err(unexpected_script_status(
+                "consume_authorization_code",
+                other,
+            )),
+        }
     }
 }
 
@@ -2271,6 +2818,156 @@ mod tests {
                 .await
                 .expect("delete own prefix");
         }
+    }
+
+    /// The full OAuth 2.1 persistence suite (OA1–OA6) against the Valkey
+    /// store, with native-TTL reclamation in place of the sweep. A fresh key
+    /// prefix per run keeps re-runs independent (fixture ids derive from the
+    /// tag alone).
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn valkey_oauth21_store_meets_oa1_through_oa6() {
+        let repo = create_test_repo().await;
+        oidc_exchange_test_utils::oauth21_contract::assert_full_oauth21_conformance_native_expiry(
+            &repo,
+            "valkey-oauth21-conformance",
+        )
+        .await;
+        cleanup_prefix(&repo).await;
+    }
+
+    /// Valkey-specific OAuth 2.1 storage shape: each key family carries a
+    /// native TTL tracking its deadline (kept on claim, moved on entering
+    /// consent and on redemption, floored at 1s for an already-expired row),
+    /// neither touches `{prefix}active_sessions`, and rows re-encoded by the
+    /// Lua scripts (`cjson`) still decode exactly — including an empty
+    /// `scopes` array and non-ASCII / `/`-bearing strings.
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn oauth_keys_carry_native_ttls_and_survive_script_reencoding() {
+        use oidc_exchange_test_utils::oauth21_contract as oauth;
+
+        let repo = create_test_repo().await;
+        let tag = "valkey-oauth-shape";
+        let base = oauth::oauth21_base_instant();
+        let pttl = |key: String| {
+            let client = repo.client.clone();
+            async move { client.pttl::<i64, _>(key).await.expect("PTTL probe") }
+        };
+
+        let mut tx = oauth::pending_transaction(tag, "shape", base);
+        tx.client_name = "Clïent / Ünïcode".to_string();
+        let tx_key = repo.oauth_tx_key(&tx.tx_id);
+        repo.put_auth_transaction(&tx).await.expect("put");
+        let put_ttl = pttl(tx_key.clone()).await;
+        assert!(
+            put_ttl > 0 && put_ttl <= oauth::FIXTURE_TX_TTL_SECS * 1_000,
+            "the transaction key must expire with expires_at, PTTL={put_ttl}"
+        );
+
+        repo.claim_auth_transaction_for_callback(&tx.tx_id, &tx.upstream_state_hash, base)
+            .await
+            .expect("claim")
+            .expect("fresh transaction claims");
+        let claimed_ttl = pttl(tx_key.clone()).await;
+        assert!(
+            claimed_ttl > 0 && claimed_ttl <= put_ttl,
+            "a claim keeps the key's TTL, PTTL={claimed_ttl}"
+        );
+
+        let nonce_hash = oauth::fixture_nonce_hash(&tx);
+        let consent_deadline = base + chrono::Duration::seconds(oauth::FIXTURE_CONSENT_TTL_SECS);
+        assert!(repo
+            .set_auth_transaction_awaiting_consent(
+                &tx.tx_id,
+                &oauth::fixture_oauth_user_id(tag),
+                Some("ü@example.com"),
+                None,
+                &nonce_hash,
+                consent_deadline,
+                base,
+            )
+            .await
+            .expect("awaiting consent"));
+        let consent_ttl = pttl(tx_key.clone()).await;
+        assert!(
+            consent_ttl > oauth::FIXTURE_TX_TTL_SECS * 1_000,
+            "entering consent moves the TTL to the new expires_at, PTTL={consent_ttl}"
+        );
+        let stored = repo
+            .get_auth_transaction(&tx.tx_id, base)
+            .await
+            .expect("get")
+            .expect("awaiting consent is readable");
+        assert_eq!(stored.client_name, "Clïent / Ünïcode");
+        assert_eq!(stored.email.as_deref(), Some("ü@example.com"));
+        assert_eq!(stored.display_name, None);
+
+        let mut code = oauth::fixture_code(&format!("{tag}:code"), &stored, base);
+        code.scopes = Vec::new();
+        let code_key = repo.oauth_code_key(&code.code_hash);
+        assert!(matches!(
+            repo.approve_auth_transaction(&tx.tx_id, &nonce_hash, &code, base)
+                .await
+                .expect("approve"),
+            AuthTxDecisionResult::Applied(_)
+        ));
+        let exists: bool = repo.client.exists(&tx_key).await.expect("exists probe");
+        assert!(!exists, "approval deletes the transaction key");
+        let code_ttl = pttl(code_key.clone()).await;
+        assert!(
+            code_ttl > 0 && code_ttl <= oauth::FIXTURE_CODE_TTL_SECS * 1_000,
+            "the code key expires with retain_until, PTTL={code_ttl}"
+        );
+
+        let retain_until = base + chrono::Duration::seconds(oauth::FIXTURE_RETAIN_SECS);
+        let mut expected = code.clone();
+        expected.consumed_at = Some(base);
+        expected.retain_until = retain_until;
+        assert_eq!(
+            repo.consume_authorization_code(&code.code_hash, base, retain_until)
+                .await
+                .expect("consume"),
+            AuthCodeConsumeResult::Consumed(expected),
+            "the script-rewritten code (empty scopes included) decodes exactly"
+        );
+        let retained_ttl = pttl(code_key).await;
+        assert!(
+            retained_ttl > oauth::FIXTURE_CODE_TTL_SECS * 1_000,
+            "redemption moves the TTL to retain_until, PTTL={retained_ttl}"
+        );
+        assert_eq!(
+            repo.consume_authorization_code(&code.code_hash, base, retain_until)
+                .await
+                .expect("replay"),
+            AuthCodeConsumeResult::AlreadyConsumed {
+                family_id: code.family_id.clone(),
+                user_id: code.user_id.clone(),
+                client_id: code.client_id.clone(),
+                resource: code.resource.clone(),
+                scopes: Vec::new(),
+            }
+        );
+
+        let mut expired = oauth::pending_transaction(tag, "expired", base);
+        expired.expires_at = base - chrono::Duration::seconds(60);
+        repo.put_auth_transaction(&expired)
+            .await
+            .expect("an already-expired transaction is legal storage state");
+        let floor_ttl = pttl(repo.oauth_tx_key(&expired.tx_id)).await;
+        assert!(
+            floor_ttl > 0 && floor_ttl <= OAUTH_TTL_MILLIS_MIN,
+            "an already-expired row gets the 1s floor, never an immortal key, PTTL={floor_ttl}"
+        );
+
+        let counter: Option<i64> = repo
+            .client
+            .get(repo.active_sessions_key())
+            .await
+            .expect("counter probe");
+        assert_eq!(counter, None, "OAuth 2.1 keys never touch active_sessions");
+
+        cleanup_prefix(&repo).await;
     }
 
     /// A legacy row's first redemption swaps atomically but writes no
