@@ -18,12 +18,12 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
 
 | Canonical page | Nature of change |
 |---|---|
-| [`.specs/canonical-types.schema.json`](../canonical-types.schema.json) | `OAuthErrorEnvelope.properties.error.enum` gains `invalid_client`, `invalid_target`, and `invalid_scope` |
+| [`.specs/canonical-types.schema.json`](../canonical-types.schema.json) | `OAuthErrorEnvelope.properties.error.enum` gains `invalid_client` (on top of `invalid_target` and `invalid_scope`, which prerequisite #81 adds) |
 | [`.specs/service/specs/00-overview.md`](../service/specs/00-overview.md) | Narrow Non-goals for opt-in OAuth 2.1 mode; update port-trait count from seven to eight in Detail pages and Crate map; add OAuth 2.1 Authorization Server row to Scope summary |
 | [`.specs/service/specs/01-domain-model.md`](../service/specs/01-domain-model.md) | Add `tx_` and `code_hash` to ID scheme; add `AuthTransaction`, `AuthorizationCode`, `ResolvedClient`, and `TokenEndpointAuthMethod`; extend `TokenResponse`, `AccessTokenClaims`, `AuditEventType`, `SecurityEvent`, `AdminMutationKind`, `OidcProviderConfig`, Relationships, Lifecycles, and Required query patterns |
 | [`.specs/service/specs/02-ports-and-adapters.md`](../service/specs/02-ports-and-adapters.md) | Update intro port-trait count from seven to eight; add `ClientResolver` port trait; extend `SessionRepository` with OAuth 2.1 transaction/code methods and conformance cases; extend `IdentityProvider` with `authorization_url`; update Adapter inventory and `DiscoveryDocument` |
 | [`.specs/service/specs/03-service-flows.md`](../service/specs/03-service-flows.md) | Add OAuth 2.1 authorization, callback, internal consent, and code-exchange flows; extend `refresh` for `oauth21.enabled` and `oauth21.effective_issuer`; extend `build_access_token` and `validate_access_token` for OAuth 2.1 issuer/audience |
-| [`.specs/service/specs/04-http-api.md`](../service/specs/04-http-api.md) | Add conditional public and internal OAuth 2.1 routes, RFC 8414 metadata, `/authorize` error safety, `/callback` cookie semantics, `POST /token` OAuth 2.1 disambiguation, `no_store_layer` middleware group expansion, role wiring, and `invalid_client`/`invalid_target`/`invalid_scope` error mapping |
+| [`.specs/service/specs/04-http-api.md`](../service/specs/04-http-api.md) | Add conditional public and internal OAuth 2.1 routes, RFC 8414 metadata, `/authorize` error safety, `/callback` cookie semantics, `POST /token` OAuth 2.1 disambiguation, `no_store_layer` middleware group expansion, role wiring, and `invalid_client` error mapping (alongside #81's `invalid_target`/`invalid_scope`), and per-IP throttle coverage of the new public routes |
 | [`.specs/service/specs/05-provider-system.md`](../service/specs/05-provider-system.md) | Update Tiers for Tier 1 `authorization_endpoint` discovery and Tier 2 `AppleProvider` redirect rejection; extend `OidcProvider` behaviour with `authorization_endpoint` resolution and `authorization_url` |
 | [`.specs/service/specs/06-configuration.md`](../service/specs/06-configuration.md) | Add `[oauth21]` and `[oauth21.clients.<name>]` sections, `[providers.<name>].authorization_endpoint`, committed defaults, validation rules, and Defaults summary rows |
 | [`.specs/service/specs/07-telemetry-and-audit.md`](../service/specs/07-telemetry-and-audit.md) | Add OAuth 2.1 credential digests/secrets to Telemetry hygiene; document the five OAuth 2.1 mandatory-channel audit events |
@@ -36,7 +36,7 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
 
 ### `.specs/canonical-types.schema.json` → `$defs.OAuthErrorEnvelope` (Modify)
 
-> Add `"invalid_client"` (RFC 6749 §5.2 unknown or invalid OAuth 2.1 client), `"invalid_target"` (RFC 8707 §2.2 resource indicator rejection), and `"invalid_scope"` (OAuth 2.1 §6 scope downscope rejection) to `OAuthErrorEnvelope.properties.error.enum`. All three map to HTTP `400` and preserve the closed enum shape (eleven members total).
+> Add `"invalid_client"` (RFC 6749 §5.2; unknown or unverifiable OAuth 2.1 client) to `OAuthErrorEnvelope.properties.error.enum`. Prerequisite #81 already adds `"invalid_target"` (RFC 8707 §2) and `"invalid_scope"` (RFC 6749 §5.2) to the same enum; this change relies on both and does not re-add them. All three map to HTTP `400`, and the enum stays closed at eleven members (`main`'s eight, #81's two, and `invalid_client`).
 
 ### `.specs/service/specs/00-overview.md` → Non-goals (Modify)
 
@@ -104,7 +104,7 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
 >     client_uri: Option<String>,
 >     logo_uri: Option<String>,
 >     redirect_uri: String,                   // exact verified client redirect_uri
->     code_challenge: String,                 // PKCE S256 challenge
+>     code_challenge: String,                 // PKCE S256 challenge: 43 base64url characters
 >     resource: String,                       // canonical RFC 8707 target URI
 >     requested_scopes: Vec<String>,
 >     client_state: Option<String>,
@@ -138,11 +138,13 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
 >
 > `AuthTransaction` tracks one in-flight browser authorization from `GET /authorize` through `GET /callback` to the host application's consent decision. It snapshots client display metadata (`client_name`, `client_uri`, `logo_uri`) and the verified `redirect_uri` at `/authorize` so the admin plane serving `/internal/oauth/transactions/*` needs no `ClientResolver` or outbound network access. All digest-bearing fields (`upstream_state_hash`, `upstream_nonce_hash`, `nonce_hash`) are `Secret<String>`; `AuthTransaction` hand-implements `Debug` to redact them.
 >
+> Every OAuth 2.1 digest in this change (`upstream_state_hash`, `upstream_nonce_hash`, `nonce_hash`, `code_hash`) is the lowercase hex SHA-256 of the ASCII bytes of the value's presented string form — the full `<tx_id>.<state_secret>` string, the base64url-no-pad nonce string, and the base64url-no-pad code string — never of the decoded random bytes, so the service hashes exactly what a caller sends back without a decode step that could fail or be malleable.
+>
 > `AuthorizationCode` represents one single-use OAuth 2.1 authorization code. The raw 256-bit code exists only in memory when `/approve` builds `redirect_to`; storage holds only `code_hash` as `Secret<String>`. `family_id` (`fam_` + lowercase ULID) is pre-allocated at `/approve`, so `session_id_for_family(&family_id)` yields the exact opaque `ses_…` identifier returned by `/approve`, stamped as `sid` on `oauth_client` access JWTs, listed by `GET /internal/users/{id}/sessions`, and accepted by `DELETE /internal/users/{id}/sessions/{sessionId}`. After first redemption, the record is retained with `consumed_at = Some(now)` until `retain_until` so a replay can be detected and the session family named by `family_id` revoked.
 
 ### `.specs/service/specs/01-domain-model.md` → Entities → Token types (`domain/token.rs`) (Modify)
 
-> Append to `TokenResponse`: carries an optional `scope: Option<String>` (`#[serde(skip_serializing_if = "Option::is_none")]`), space-delimited and populated on OAuth 2.1 `authorization_code` and `oauth_client` `refresh_token` responses when non-empty; omitted on `first_party` exchange and refresh responses so existing wire bodies are unchanged.
+> Append to `TokenResponse`: the optional `scope: Option<String>` field introduced by prerequisite #81 (`#[serde(default, skip_serializing_if = "Option::is_none")]`, space-delimited) is also populated on OAuth 2.1 `authorization_code` responses when the approved scope set is non-empty; it stays omitted on `first_party` exchange and refresh responses so existing wire bodies are unchanged.
 >
 > Append to `AccessTokenClaims`: for OAuth 2.1 `oauth_client` sessions, minted access JWTs set `iss` to the effective OAuth 2.1 issuer (`oauth21.issuer` when configured, else `server.issuer`, trailing slash trimmed), `aud` to the bound RFC 8707 `resource` URI, `sid` to `session_id_for_family(&session.family_id)` (`ses_…`), and include the protocol-owned `client_id` and optional `scope` claims alongside resolved custom claims.
 
@@ -185,7 +187,7 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
 > │ PendingUpstream │ ──────► │ Exchanging │ ─────────────► │ AwaitingConsent │
 > └────────┬────────┘         └─────┬──────┘                └────┬───────┬────┘
 >          │ TTL                    │ error / policy deny        │       │
->          ▼                        ▼ (deleted)                  │       │
+>          ▼                        ▼                            │       │
 >       (reaped)                 (deleted)                       │       │
 >                                                                │       │
 >                                        POST /deny (CAS)        │       │ POST /approve (atomic)
@@ -204,7 +206,7 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
 >                                                               └───────────────────┘
 > ```
 >
-> Every state transition is a strongly consistent compare-and-swap conditioned on the expected state, digest match, and `expires_at > now`. A nonce mismatch on `/approve` or `/deny` leaves the `AwaitingConsent` transaction intact so a forged submission cannot cancel a victim's legitimate consent flow.
+> Every state transition is a strongly consistent compare-and-swap conditioned on the expected state, digest match, and `expires_at > now`. A nonce mismatch on `/approve` or `/deny` leaves the `AwaitingConsent` transaction intact so a forged submission cannot cancel a victim's legitimate consent flow. A transaction abandoned in any state — including one left in `Exchanging` by a process that died mid-callback, and an `AwaitingConsent` transaction the user never decides — is unreachable once `expires_at` passes and is removed by the reaper; no state has an unbounded lifetime. An unredeemed `AuthorizationCode` likewise becomes unredeemable at `expires_at` and is reaped at `retain_until`.
 
 ### `.specs/service/specs/01-domain-model.md` → Required query patterns (Modify)
 
@@ -297,6 +299,8 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
 
 > Append conformance cases every adapter (DynamoDB, Postgres, SQLite, LMDB, Valkey) and `MockRepository` must pass:
 > - `claim_auth_transaction_for_callback` succeeds once under concurrent calls with the matching `upstream_state_hash` and returns `None` on mismatch, expiry, or second call;
+> - `put_auth_transaction` rejects a duplicate `tx_id` with `Error::StoreError` rather than overwriting, and `approve_auth_transaction` fails without consuming the transaction when `code.code_hash` already exists;
+> - `set_auth_transaction_awaiting_consent` returns `true` exactly once for an unexpired `Exchanging` transaction and `false` — writing nothing — for a transaction that is absent, expired, or in any other state;
 > - `get_auth_transaction` returns `Some` only in `AwaitingConsent` before `expires_at` (never in `PendingUpstream` or `Exchanging`);
 > - `approve_auth_transaction` and `deny_auth_transaction` return `NonceMismatch` without mutating the transaction or writing a code when `nonce_hash` disagrees;
 > - concurrent `approve_auth_transaction` calls on one transaction produce exactly one `Applied` and store one `AuthorizationCode`;
@@ -326,7 +330,7 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
 > }
 > ```
 >
-> `Ok(Some(client))` reports a registered or verified client; `Ok(None)` reports an unknown `client_id`. Errors (`InvalidRequest`, `ProviderError`) are reserved for dynamic resolvers whose remote metadata is malformed or unreachable. `StaticClientResolver` serves `[oauth21.clients.*]` in O(1) from a startup-validated map; `NoopClientResolver` always returns `Ok(None)` and is wired when `oauth21.enabled = false` or `server.role = "admin"`.
+> `Ok(Some(client))` reports a registered or verified client; `Ok(None)` reports an unknown `client_id`. `Err(_)` is reserved for dynamic resolvers whose remote metadata is malformed, refused, or unreachable (the typed variants are owned by the resolver that raises them, such as change #83's CIMD resolver); the static resolver never errors. `oauth_authorize` treats every resolver error as a non-redirecting failure. `StaticClientResolver` serves `[oauth21.clients.*]` in O(1) from a startup-validated map; `NoopClientResolver` always returns `Ok(None)` and is wired when `oauth21.enabled = false` or `server.role = "admin"`.
 
 ### `.specs/service/specs/02-ports-and-adapters.md` → Adapter inventory (Modify)
 
@@ -359,69 +363,73 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
 >
 > ### 1. Start authorization (`oauth_authorize`)
 >
-> Invoked by `GET /authorize`. Two error phases exist to prevent open redirects:
+> Invoked by `GET /authorize`. Validation runs in two phases with different error surfaces so an unverified `redirect_uri` is never a redirect target (steps 1 and 2); steps 3 and 4 run only once both phases pass. Every recognised parameter (`client_id`, `redirect_uri`, `response_type`, `state`, `code_challenge`, `code_challenge_method`, `resource`, `scope`) may appear at most once (RFC 6749 §3.1): a duplicated `client_id` or `redirect_uri` fails phase 1 with a direct `400 invalid_request`, and any other duplicated recognised parameter fails phase 2 (`invalid_target` for `resource`, `invalid_request` otherwise). Unrecognised parameters (for example `nonce`, `prompt`, `request`, `request_uri`) are ignored and never forwarded upstream.
 >
-> 1. **Client and redirect verification (direct error response on failure — `400` for invalid/unknown client or redirect — never redirect)** — require non-empty `client_id` and `redirect_uri`. Call `client_resolver.resolve(&client_id)`. Absent or unresolved `client_id` returns `Error::InvalidClient` (HTTP `400 invalid_client`); missing `redirect_uri` or a `redirect_uri` not matching an entry in `client.redirect_uris` by exact string comparison returns `Error::InvalidRequest` (HTTP `400 invalid_request`); any resolver error (`InvalidRequest`, `ProviderError`) propagates directly. None of these failures ever redirects.
+> 1. **Client and redirect verification (direct error response on failure — never redirect)** — require non-empty `client_id` and `redirect_uri`, each at most 2048 bytes (longer → direct `400 invalid_request` before any resolver call). Call `client_resolver.resolve(&client_id)`. A missing `client_id` or an `Ok(None)` resolution returns `Error::InvalidClient` (HTTP `400 invalid_client`); a missing `redirect_uri`, or one that does not equal an entry in `client.redirect_uris` by exact, case-sensitive, byte-for-byte string comparison (no percent-decoding, case folding, default-port, trailing-slash, or path normalization on either side), returns `Error::InvalidRequest` (HTTP `400 invalid_request`); a resolver `Err(_)` is returned directly through its own error mapping. None of these failures ever redirects, and none persists a transaction or emits `OauthAuthorizeStarted`.
 > 2. **Request parameter validation (redirect to verified `redirect_uri` with `error`, optional valid `state`, and RFC 9207 `iss` on failure)**:
 >    - `state`, when present, is bounded to 1024 bytes with no ASCII control characters (otherwise → `invalid_request` redirect **without** echoing the rejected `state`).
 >    - `response_type` must equal `"code"` (missing → `invalid_request`; other value → `unsupported_response_type`).
->    - `code_challenge` must be present and 43–128 characters from `[A-Za-z0-9._~-]` (PKCE S256); `code_challenge_method` must equal `"S256"` (`plain`, other values, or absence → `invalid_request`).
->    - `resource` (RFC 8707) must be present once (duplicate `resource` query parameters are rejected) and match a configured `[oauth21.resources.*].uri` verbatim (otherwise → `invalid_target`).
+>    - `code_challenge_method` must be present and equal `"S256"` (`plain`, any other value, or absence → `invalid_request`; there is no default to `plain`). `code_challenge` must be present and be exactly 43 characters from `[A-Za-z0-9_-]` — the unpadded base64url encoding of a SHA-256 digest, the only form an `S256` challenge can take (RFC 7636 §4.2) — otherwise → `invalid_request`.
+>    - `resource` (RFC 8707 §2) must be present exactly once and equal a configured `[oauth21.resources.*].uri` verbatim (absent, duplicated, or unmatched → `invalid_target`).
 >    - `scope`, when present, splits on ASCII space into non-empty tokens; every token must belong to the matched resource's configured `scopes` list (empty string or unknown token → `invalid_scope`), and duplicates are removed. When omitted, `requested_scopes` is empty.
 > 3. **Persist transaction** — mint `tx_id` (`tx_` + lowercase ULID), 32 random bytes base64url-no-pad for the state secret, and 32 random bytes base64url-no-pad for `upstream_nonce`. Form `upstream_state` by joining `tx_id` and `state_secret` with `.` (`<tx_id>.<state_secret>`). Store `AuthTransaction` in state `PendingUpstream` with `upstream_state_hash = SHA-256(upstream_state)`, `upstream_nonce_hash = SHA-256(upstream_nonce)`, client metadata snapshot, verified `redirect_uri`, `code_challenge`, `resource`, `requested_scopes`, `client_state`, and `expires_at = now + oauth21.tx_ttl`.
-> 4. **Audit and redirect** — emit `SecurityEvent::OauthAuthorizeStarted` (`Info`, mandatory channel, `actor = None`, `provider = Some(upstream_provider)`, `detail = { client_id, audience: resource, scopes: requested_scopes }`). Under `audit.durability = "enforce"`, a failed emit deletes the transaction and returns the error. Build the upstream redirect URL through `provider.authorization_url(&oauth21.upstream_redirect_uri, &upstream_state, &upstream_nonce)` and return `302 Found`.
+> 4. **Audit and redirect** — build the upstream redirect URL through `provider.authorization_url(&oauth21.upstream_redirect_uri, &upstream_state, &upstream_nonce)`; an error here deletes the transaction and redirects to the verified `redirect_uri` with `error=server_error`, optional `state`, and `iss`. Then emit `SecurityEvent::OauthAuthorizeStarted` (`Info`, mandatory channel, `actor = None`, `provider = Some(upstream_provider)`, `detail = { client_id, audience: resource, scopes: requested_scopes }`). Under `audit.durability = "enforce"`, a failed emit deletes the transaction and returns the error directly. Otherwise return `302 Found` to the upstream URL.
+>
+> `GET /authorize` is unauthenticated and each valid request writes one `AuthTransaction` row and one mandatory audit event, so the route sits behind the same per-IP throttle, access log, and concurrency guard as every other public route ([04-http-api.md](04-http-api.md) → Middleware stack); a throttled request returns `429 slow_down` before any resolver call or store write. Phase-2 failures write nothing and emit no audit event.
 >
 > ### 2. Upstream callback (`oauth_callback`)
 >
 > Invoked by `GET /callback`.
 >
-> 1. **Parse and claim** — require `state`; split on `.` into `(tx_id, _)` and validate `tx_id` format (`tx_` + 26 lowercase Crockford characters). Compute `upstream_state_hash = SHA-256(state)`. Call `session_repo.claim_auth_transaction_for_callback(tx_id, &upstream_state_hash, now)` (atomic `PendingUpstream → Exchanging` CAS). `None` returns a direct `400 invalid_request`.
-> 2. **Handle upstream error** — if the callback carries `error` (for example, the user cancelled login at the upstream IdP), call `delete_auth_transaction(tx_id)` and redirect `302` to `<client_redirect_uri>` with `error=access_denied` (mapping upstream `access_denied` to `access_denied` and other upstream errors to `server_error`, never forwarding upstream error descriptions), optional `state`, and `iss=<effective_issuer>`.
+> 1. **Parse and claim** — require exactly one `state` of at most 128 bytes; split at the first `.` into `(tx_id, _)` and validate `tx_id` format (`tx_` + 26 lowercase Crockford characters). Missing, duplicated, oversized, or malformed `state` returns a direct `400 invalid_request` without a store read. Compute `upstream_state_hash = SHA-256(state)`. Call `session_repo.claim_auth_transaction_for_callback(tx_id, &upstream_state_hash, now)` (atomic `PendingUpstream → Exchanging` CAS). `None` (unknown, expired, already claimed, or hash mismatch — indistinguishable to the caller, and a mismatch leaves the stored transaction untouched) returns a direct `400 invalid_request`. From this point the client redirect target is `tx.redirect_uri` and the echoed `state` is `tx.client_state`, both read from the claimed transaction and never from the callback request.
+> 2. **Handle upstream error** — if the callback carries `error` (for example, the user cancelled login at the upstream IdP), call `delete_auth_transaction(tx_id)`, emit the mandatory `SecurityEvent::ProviderRejected`, and redirect `302` to `<client_redirect_uri>` with `error=access_denied` when the upstream value is exactly `access_denied` and `error=server_error` for every other upstream value (the upstream `error`, `error_description`, and `error_uri` are never forwarded), optional `state`, and `iss=<effective_issuer>`. An `error` parameter takes precedence over any `code` on the same request.
 > 3. **Redeem upstream code and verify identity** — require `code`. Consume one unit of the per-provider rate budget. Call `provider.exchange_code(&code, &oauth21.upstream_redirect_uri)` then `provider.validate_id_token(&tokens.id_token)`. Consume one unit of the per-subject rate budget. On missing `code`, rate-limit denial, or upstream exchange/validation failure, delete the `Exchanging` transaction, emit the corresponding mandatory security event (`AuthenticationFailed`, `ThrottleExceeded`, or `ProviderRejected`), and redirect `302` to `<client_redirect_uri>` with `error=temporarily_unavailable` (on throttle) or `error=server_error` (otherwise), optional `state`, and `iss=<effective_issuer>`.
 > 4. **Bind assertion and verify upstream nonce** — run `service::assertion::bind` (lifetime ceiling, `azp`, `at_hash`, and single-use assertion marker) and verify that `claims.raw_claims["nonce"]` is a string whose SHA-256 hex equals `tx.upstream_nonce_hash` in constant time (`subtle`). Any failure deletes the `Exchanging` transaction, audits `SecurityEvent::AuthenticationFailed` (`ValidationFailed`) on the mandatory channel, and redirects `302` to `<client_redirect_uri>` with `error=server_error`, optional `state`, and `iss=<effective_issuer>`.
 > 5. **Enforce registration policy and user lifecycle** — run the same user lookup, `email_verified == Some(true)` check, `registration.domain_allowlist` check, `registration.mode` gate, `UserStatus::Suspended` check, and JIT `create_user` with `Conflict` race retry as `AppService::exchange` step 4 (emitting `UserCreated` + best-effort `notify_user_created` on creation). If suspended or denied by policy, delete the `Exchanging` transaction, emit the mandatory `PrincipalSuspended` or `RegistrationDenied` event, and redirect `302` to `<client_redirect_uri>` with `error=access_denied`, optional `state`, and `iss=<effective_issuer>`.
-> 6. **Bind browser consent cookie and transition** — mint 32 random bytes base64url-no-pad as `tx_nonce` (`Secret<String>`) and compute `nonce_hash = SHA-256(tx_nonce)`. Call `set_auth_transaction_awaiting_consent(tx_id, &user.id, user.email.as_deref(), user.display_name.as_deref(), &nonce_hash, now + oauth21.tx_ttl, now)`. Return `tx_id`, `tx_nonce`, `oauth21.effective_consent_cookie_path()`, and `oauth21.consent_url` so the HTTP handler sets the consent cookie with `Path=<consent_cookie_path>` (configured `oauth21.consent_cookie_path` or, when omitted, the URL path component of `oauth21.consent_url`) and redirects `302` to `<consent_url>?tx=<tx_id>`.
+> 6. **Bind browser consent cookie and transition** — mint 32 random bytes base64url-no-pad as `tx_nonce` (`Secret<String>`) and compute `nonce_hash = SHA-256(tx_nonce)`. Call `set_auth_transaction_awaiting_consent(tx_id, &user.id, user.email.as_deref(), user.display_name.as_deref(), &nonce_hash, now + oauth21.tx_ttl, now)`. A `false` return (the transaction expired or was reaped while the upstream exchange ran) sets no cookie, calls `delete_auth_transaction(tx_id)`, and redirects `302` to `<client_redirect_uri>` with `error=server_error`, optional `state`, and `iss=<effective_issuer>`. On `true`, return `tx_id`, `tx_nonce`, `oauth21.effective_consent_cookie_path()`, and `oauth21.consent_url` so the HTTP handler sets the consent cookie with `Path=<consent_cookie_path>` (configured `oauth21.consent_cookie_path` or, when omitted, the URL path component of `oauth21.consent_url`) and redirects `302` to `<consent_url>?tx=<tx_id>`.
 >
 > ### 3. Internal consent seam (`oauth_get_transaction`, `oauth_approve_transaction`, `oauth_deny_transaction`)
 >
 > Invoked by `/internal/oauth/transactions/{txId}*` behind operator auth. No silent approval path exists: an `AuthorizationCode` is minted only by an authenticated `POST .../approve` call carrying the browser's `tx_nonce`.
 >
 > - **`oauth_get_transaction(tx_id)`** — calls `get_auth_transaction(tx_id, now)`. Absent, expired, or not in `AwaitingConsent` → `NotFound`. Returns the `OAuthTransactionDetailsResponse` view (`tx_id`, `user_id`, `email`, `display_name`, `client_id`, `client_name`, `client_uri`, `logo_uri`, `resource`, `requested_scopes`, `nonce_hash`, `expires_at`). Read-only; not audited.
-> - **`oauth_approve_transaction(operator, tx_id, request: OAuthApproveRequest)`** — loads `tx` via `get_auth_transaction(tx_id, now)` (`NotFound` if absent, expired, or not in `AwaitingConsent`), looks up the configured `[oauth21.resources.*]` profile for `tx.resource`, and validates `request.approved_scopes` against `resource.scopes` (`approved_scopes ⊆ resource.scopes`; deduplicated and sorted lexicographically to match the canonical `Session.scopes` order; unknown scope → `InvalidRequest`). Computes `nonce_hash = SHA-256(request.nonce)` (verified in constant time inside the transaction check). Pre-allocates `family_id = new_family_id()` and derives `session_id = session_id_for_family(&family_id)`. Mints a 32-byte base64url-no-pad raw authorization `code` (`Secret<String>`) and constructs `AuthorizationCode` with `code_hash = SHA-256(code)`, `expires_at = now + oauth21.auth_code_ttl`, `retain_until = expires_at`, `consumed_at = None`. Calls `approve_auth_transaction(tx_id, &nonce_hash, &auth_code, now)`:
+> - **`oauth_approve_transaction(operator, tx_id, request: OAuthApproveRequest)`** — loads `tx` via `get_auth_transaction(tx_id, now)` (`NotFound` if absent, expired, or not in `AwaitingConsent`), looks up the configured `[oauth21.resources.*]` profile for `tx.resource` (a profile removed from configuration since `/authorize` fails closed with `InvalidTarget`, leaving the transaction to expire), and validates `request.approved_scopes` against `resource.scopes` (`approved_scopes ⊆ resource.scopes`; at most 64 entries; deduplicated and sorted lexicographically to match the canonical `Session.scopes` order; unknown scope → `InvalidRequest`; an empty array is accepted and yields a zero-scope grant). `approved_scopes` is bounded by the resource profile, not by `tx.requested_scopes`: the host application is the policy authority and may narrow the request or grant resource scopes the client did not name (for example when `scope` was omitted at `/authorize`), and the client learns the granted set from `TokenResponse.scope` (RFC 6749 §3.3). Computes `nonce_hash = SHA-256(request.nonce)` (verified in constant time inside the transaction check). Pre-allocates `family_id = new_family_id()` and derives `session_id = session_id_for_family(&family_id)`. Mints a 32-byte base64url-no-pad raw authorization `code` (`Secret<String>`) and constructs `AuthorizationCode` with `code_hash = SHA-256(code)`, `expires_at = now + oauth21.auth_code_ttl`, `retain_until = expires_at`, `consumed_at = None`. Calls `approve_auth_transaction(tx_id, &nonce_hash, &auth_code, now)`:
 >   - `NotFoundOrExpired` → `NotFound`;
 >   - `NonceMismatch` → `AccessDenied` (transaction preserved);
->   - `Applied(tx)` → emit operator-attributed `AdminMutationKind::OauthConsentApproved` (`Notice`, mandatory channel, `actor = Some(user_id)`, `detail = { client_id, audience: resource, scopes: approved_scopes, session_id }`), and return `OAuthApproveResponse { session_id, redirect_to }` where `redirect_to` appends `code`, optional `state`, and `iss=<effective_issuer>` (RFC 9207) to `tx.redirect_uri`.
-> - **`oauth_deny_transaction(operator, tx_id, request: OAuthDenyRequest)`** — validates `request.error` against `{ access_denied, invalid_scope, server_error, temporarily_unavailable }` (default `access_denied`) and bounds `request.error_description` (≤ 256 printable ASCII characters; invalid → `InvalidRequest`). Computes `nonce_hash = SHA-256(request.nonce)` and calls `deny_auth_transaction(tx_id, &nonce_hash, now)`:
+>   - `Applied(tx)` → emit operator-attributed `AdminMutationKind::OauthConsentApproved` (`Notice`, mandatory channel, `actor = Some(user_id)`, `detail = { client_id, audience: resource, scopes: approved_scopes, session_id }`), and return `OAuthApproveResponse { session_id, redirect_to }` where `redirect_to` appends `code`, optional `state`, and `iss=<effective_issuer>` (RFC 9207) to `tx.redirect_uri`. Under `audit.durability = "enforce"`, a failed emit returns the error and discards the raw `code` without ever returning it; the stored `AuthorizationCode` is then unredeemable (its preimage no longer exists) and is reaped at `retain_until`, so no unaudited approval can produce a session.
+> - **`oauth_deny_transaction(operator, tx_id, request: OAuthDenyRequest)`** — validates `request.error` against `{ access_denied, invalid_scope, server_error, temporarily_unavailable }` (default `access_denied`) and bounds `request.error_description` (at most 256 characters from the RFC 6749 §4.1.2.1 set `%x20-21 / %x23-5B / %x5D-7E`, that is printable ASCII excluding `"` and `\`; invalid → `InvalidRequest`). Computes `nonce_hash = SHA-256(request.nonce)` and calls `deny_auth_transaction(tx_id, &nonce_hash, now)`:
 >   - `NotFoundOrExpired` → `NotFound`;
 >   - `NonceMismatch` → `AccessDenied` (transaction preserved);
->   - `Applied(tx)` → emit operator-attributed `AdminMutationKind::OauthConsentDenied` (`Notice`, mandatory channel, `actor = Some(user_id)`, `detail = { client_id, audience: resource, scopes: tx.requested_scopes, error }`), and return `OAuthDenyResponse { redirect_to }` appending `error`, optional `error_description`, optional `state`, and `iss=<effective_issuer>` (RFC 9207) to `tx.redirect_uri`.
+>   - `Applied(tx)` → emit operator-attributed `AdminMutationKind::OauthConsentDenied` (`Notice`, mandatory channel, `actor = Some(user_id)`, `detail = { client_id, audience: resource, scopes: tx.requested_scopes, error }`), and return `OAuthDenyResponse { redirect_to }` appending `error`, optional `error_description`, optional `state`, and `iss=<effective_issuer>` (RFC 9207) to `tx.redirect_uri`. Under `audit.durability = "enforce"`, a failed emit returns the error; the transaction is already consumed, so the flow ends without a redirect and the client's request times out on its side.
+>
+> Both decision routes compare digests, never raw nonces, and the only caller-visible distinction is `403` (transaction exists, wrong nonce) versus `404`; neither response reveals `nonce_hash`, and the `tx_id` in the path is not a credential — possession of the operator credential plus the browser's cookie value is what authorizes a decision.
 >
 > ### 4. Authorization code redemption (`oauth_exchange_code`)
 >
-> Invoked by `POST /token` with OAuth 2.1 `grant_type=authorization_code` (`code`, `code_verifier`, `redirect_uri`, `client_id`, `resource`).
+> Invoked by `POST /token` with OAuth 2.1 `grant_type=authorization_code` (`code`, `code_verifier`, `redirect_uri`, `client_id`, `resource`). Every OAuth 2.1 client is a public client (`token_endpoint_auth_method = "none"`): the request is identified by `client_id` and proven by the PKCE `code_verifier`, no client secret or assertion is accepted, and an `Authorization` header on the request is ignored. `ClientResolver` is not consulted here — `client_id` and `redirect_uri` are verified against the values bound into the `AuthorizationCode` at approval.
 >
 > 1. Resolve the configured `[oauth21.resources.*]` profile matching `resource` verbatim (unknown → `InvalidTarget`). Validate `code_verifier` syntax (43–128 characters from `[A-Za-z0-9._~-]`, RFC 7636 §4.1; malformed → `InvalidGrant`).
 > 2. Compute `code_hash = SHA-256(code)`, `refresh_ttl = resource.effective_refresh_token_ttl(&config.token)`, and `retain_until = RetiredRefreshToken::retention_deadline(now, token.refresh_reuse_retention, now + refresh_ttl)`. Call `session_repo.consume_authorization_code(&code_hash, now, retain_until)`:
 >    - **`NotFoundOrExpired`** → audit `SecurityEvent::AuthenticationFailed` (`ValidationFailed`) and return `InvalidGrant`.
 >    - **`AlreadyConsumed { family_id, user_id, client_id, resource, scopes }`** → **replay detected**: call `let sessions_revoked = session_repo.revoke_family(&family_id)?` first (so an enforce-mode audit failure cannot leave the family alive), emit `SecurityEvent::OauthCodeReplayDetected` (`Warning`, mandatory channel, `AuditOutcome::Failure(AuditFailure::OauthCodeReplayDetected)`, `actor = Some(user_id)`, `detail = { client_id, audience: resource, scopes, session_id: session_id_for_family(&family_id), sessions_revoked }`), and return `InvalidGrant` (indistinguishable from any other invalid code).
 >    - **`Consumed(auth_code)`** → continue.
-> 3. Verify `auth_code.client_id == client_id`, `auth_code.redirect_uri == redirect_uri`, `auth_code.resource == resource`, and `base64url_no_pad(SHA-256(code_verifier)) == auth_code.code_challenge` in constant time (`subtle`). Any mismatch audits `SecurityEvent::AuthenticationFailed` and returns `InvalidGrant` (the code stays consumed).
+> 3. Verify `auth_code.client_id == client_id`, `auth_code.redirect_uri == redirect_uri`, `auth_code.resource == resource`, and `base64url_no_pad(SHA-256(code_verifier)) == auth_code.code_challenge` in constant time (`subtle`). Any mismatch audits `SecurityEvent::AuthenticationFailed` and returns `InvalidGrant` (the code stays consumed, so a failed redemption burns the code and no session is created; a later presentation of the same code takes the `AlreadyConsumed` arm, where `revoke_family` finds no family and reports `sessions_revoked = 0`).
 > 4. Load `user = user_repo.get_user_by_id(&auth_code.user_id)`: missing or `Deleted` → audit `SecurityEvent::AuthenticationFailed` and return `InvalidGrant`; `Suspended` → audit `SecurityEvent::PrincipalSuspended` and return `UserSuspended`.
 > 5. Mint a 32-byte opaque refresh token and store the generation-0 `oauth_client` `Session` using `family_id = auth_code.family_id`, `expires_at = now + refresh_ttl`, `session_kind = SessionKind::OauthClient`, `provider = auth_code.provider`, `audience = auth_code.resource`, `client_id = Some(auth_code.client_id)`, `client_name = Some(auth_code.client_name)`, `scopes = auth_code.scopes`, and request `ip_address` (from `client_addr.audit_address()`) / `user_agent` / `device_id` / `location`.
-> 6. Sign the access JWT via `build_access_token(&user, &session, &auth_code.scopes)`, stamping `iss = oauth21.effective_issuer`, `aud = auth_code.resource`, `sid = session_id_for_family(&auth_code.family_id)`, `client_id = auth_code.client_id`, `scope = auth_code.scopes.join(" ")` (omitted when empty), and resolved custom claims, using `resource.effective_access_token_ttl(&config.token)`.
+> 6. Let `effective_scopes = auth_code.scopes ∩ resource.scopes` (equal to `auth_code.scopes` unless the profile was narrowed in the seconds since approval; #81's `build_access_token` fails closed on any scope outside the profile, so the intersection is taken here rather than letting a config change burn the code). Sign the access JWT via `build_access_token(&user, &session, &effective_scopes)`, stamping `iss = oauth21.effective_issuer`, `aud = auth_code.resource`, `sid = session_id_for_family(&auth_code.family_id)`, `client_id = auth_code.client_id`, `scope = effective_scopes.join(" ")` (omitted when empty), and resolved custom claims, using `resource.effective_access_token_ttl(&config.token)`.
 > 7. Emit `SecurityEvent::OauthCodeExchanged` (`Info`, mandatory channel, `actor = Some(user.id)`, `provider = Some(auth_code.provider)`, `detail = { client_id, audience: auth_code.resource, scopes: auth_code.scopes, session_id: session_id_for_family(&auth_code.family_id) }`). Under `audit.durability = "enforce"`, a failed emit revokes the newly stored family before returning the error.
-> 8. Respond `TokenResponse { access_token, refresh_token: Some(opaque), token_type: "Bearer", expires_in, scope: (!auth_code.scopes.is_empty()).then(|| auth_code.scopes.join(" ")) }`.
+> 8. Respond `TokenResponse { access_token, refresh_token: Some(opaque), token_type: "Bearer", expires_in, scope: (!effective_scopes.is_empty()).then(|| effective_scopes.join(" ")) }`.
 
 ### `.specs/service/specs/03-service-flows.md` → Token refresh (`refresh.rs`) (Modify)
 
-> Insert before user lookup (extending prerequisite #81's step 5 audience, client, resource, and scope binding, where `family_audience = session.effective_audience(config.token.audience.as_str())`, ahead of user lookup and replacement minting):
+> Extend prerequisite #81's step 5 (audience, client, resource, and scope binding, where `family_audience = session.effective_audience(config.token.audience.as_str())`, evaluated ahead of user lookup and replacement minting). #81 already defines the `client_id`, resource-profile, `resource`, and `scope` checks restated below; this change adds only the `oauth21.enabled` gate (first bullet) and the `iss` selection (last bullet):
 >
 > When the resolved live `Session` is an `oauth_client` session:
-> - `oauth21.enabled` must be `true` (otherwise emit `ValidationFailed` and reject with `InvalidToken`).
+> - `oauth21.enabled` must be `true`; otherwise emit the same mandatory `SecurityEvent::AuthenticationFailed` (rendered as `ValidationFailed`) as #81's other binding failures and reject with `InvalidToken` (the refresh flow's existing refusal for an unusable refresh token) without rotating or revoking, so disabling the authorization server stops `oauth_client` families from refreshing while leaving them in place for a later re-enable.
 > - `request.client_id` must be present and equal `session.client_id` (mismatch or absence → `InvalidGrant`).
 > - The configured `[oauth21.resources.*]` profile whose `uri == family_audience` must still exist (removed profile → `InvalidTarget`).
-> - `request.resource`, when present, must equal `family_audience` (RFC 8707 §2.2; mismatch → `InvalidTarget`). When absent, the session's bound `family_audience` is reused.
-> - `request.scope`, when present, must parse as valid RFC 6749 §3.3 tokens forming a subset of `session.scopes` (OAuth 2.1 §6; malformed, empty, or any scope outside `session.scopes` → `InvalidScope`). The minted access token carries the deduplicated, lexicographically sorted requested subset, while the rotated `Session` retains the family's originally approved `scopes`.
+> - `request.resource`, when present, must equal `family_audience` (RFC 8707 §2.2 access token request; mismatch → `InvalidTarget`). When absent, the session's bound `family_audience` is reused.
+> - Scopes follow #81's live-ceiling rule: `grantable_scopes = session.scopes ∩ resource.scopes`, so a scope the operator has since removed from the resource profile is no longer mintable even though the family still stores it. `request.scope`, when present, must parse as valid RFC 6749 §3.3 tokens forming a subset of `grantable_scopes` (RFC 6749 §6, OAuth 2.1 §4.3.1; malformed, empty, or any scope outside `grantable_scopes` — including a scope still stored on the family but removed from the profile — → `InvalidScope`). The minted access token carries the deduplicated, lexicographically sorted requested subset, or `grantable_scopes` when `request.scope` is absent, while the rotated `Session` retains the family's originally approved `scopes` unchanged.
 > - The replacement access JWT is minted via `build_access_token` with `iss = oauth21.effective_issuer`, `aud = family_audience`, `sid = session_id_for_family(&session.family_id)`, `client_id = session.client_id`, `scope = effective_scopes.join(" ")` (omitted when empty), and `TokenResponse.scope` populated accordingly.
 >
 > When the resolved live `Session` is a `first_party` session, a supplied `request.client_id` is rejected with `InvalidGrant`, a supplied `request.resource` differing from `family_audience` is rejected with `InvalidTarget`, and any supplied `request.scope` is rejected with `InvalidScope`, so OAuth 2.1 client requests cannot redeem first-party refresh tokens.
@@ -442,7 +450,7 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
 
 ### `.specs/service/specs/04-http-api.md` → Routes → Public (mounted for roles `exchange` and `all`) (Modify)
 
-> Add rows (all three mounted **only** when `oauth21.enabled = true`; absent and returning `404` when `oauth21.enabled = false`):
+> Add rows (all three mounted **only** when `oauth21.enabled = true`; absent and returning `404` when `oauth21.enabled = false`). Like every public route they sit behind the per-IP throttle, access log, and concurrency guard described under Middleware stack:
 >
 > | GET | `/.well-known/oauth-authorization-server` | `oauth_metadata` | RFC 8414 Authorization Server metadata (`Cache-Control: public, max-age=300`); mounted only when `oauth21.enabled = true` |
 > | GET | `/authorize` | `oauth_authorize` | OAuth 2.1 authorization entry: validates client, `redirect_uri`, PKCE `S256`, RFC 8707 `resource`, and `scope`, persists `AUTH_TX`, and redirects `302` to upstream IdP; mounted inside `no_store_layer` only when `oauth21.enabled = true` |
@@ -462,7 +470,7 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
 >
 > #### GET /.well-known/oauth-authorization-server
 >
-> Mounted on the public router only when `oauth21.enabled = true`, outside `no_store_layer`, emitting `Cache-Control: public, max-age=300`. Let `issuer` be `oauth21.issuer` when set, otherwise `server.issuer` (trailing slash trimmed). Returns RFC 8414 metadata (`OAuthServerMetadata`):
+> Mounted on the public router only when `oauth21.enabled = true`, outside `no_store_layer`, emitting `Cache-Control: public, max-age=300`. Let `issuer` be the effective OAuth 2.1 issuer (`oauth21.effective_issuer`; see [06-configuration.md](06-configuration.md) → `[oauth21]`). The same byte-identical string is the metadata `issuer`, the prefix of every advertised endpoint, the RFC 9207 `iss` redirect parameter, and the `iss` claim of `oauth_client` access JWTs, so a client's RFC 8414 §3.3 issuer comparison and RFC 9207 §2.4 `iss` comparison both succeed by construction. Returns RFC 8414 metadata (`OAuthServerMetadata`):
 >
 > ```json
 > {
@@ -475,18 +483,19 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
 >   "grant_types_supported": ["authorization_code", "refresh_token"],
 >   "code_challenge_methods_supported": ["S256"],
 >   "token_endpoint_auth_methods_supported": ["none"],
+>   "revocation_endpoint_auth_methods_supported": ["none"],
 >   "authorization_response_iss_parameter_supported": true,
 >   "scopes_supported": ["..."]
 > }
 > ```
 >
-> `scopes_supported` is the sorted, deduplicated union of `scopes` across all configured `[oauth21.resources.*]` entries.
+> `scopes_supported` is the sorted, deduplicated union of `scopes` across all configured `[oauth21.resources.*]` entries. `revocation_endpoint_auth_methods_supported` is published explicitly because RFC 8414 §2 defaults an omitted value to `client_secret_basic`, whereas `POST /revoke` authenticates no client. The document deliberately omits `registration_endpoint` (Dynamic Client Registration is a non-goal) and never lists `plain` under `code_challenge_methods_supported`.
 >
 > `oidc-exchange` exposes this route at `GET /.well-known/oauth-authorization-server` (after any configured `server.base_path` strip). Root-mounted deployments whose effective `issuer` has no path component serve RFC 8414 §3 discovery directly from this route. When `issuer` contains a path component (for example `https://app.example.com/auth`), RFC 8414 §3 clients request `/.well-known/oauth-authorization-server/auth` at the origin root; reverse-proxy deployments forward or mirror that origin-root path to this route.
 >
 > #### GET /authorize
 >
-> Mounted inside `no_store_layer` (`Cache-Control: no-store`, `Pragma: no-cache`) only when `oauth21.enabled = true`. If `client_id` is missing/unresolved, the handler returns HTTP `400` with `OAuthErrorEnvelope` (`invalid_client`); if `redirect_uri` is missing or not an exact match in `client.redirect_uris`, it returns HTTP `400` (`invalid_request`). In both cases it **never redirects**. Once `client_id` and `redirect_uri` are verified, protocol validation errors redirect `302 Found` to `<redirect_uri>` with `error=<code>`, optional valid `state`, and `iss=<issuer>` (RFC 9207). Valid requests persist `AUTH_TX#{txId}` and return `302 Found` to the upstream provider's `authorization_endpoint`.
+> Mounted inside `no_store_layer` (`Cache-Control: no-store`, `Pragma: no-cache`) only when `oauth21.enabled = true`. If `client_id` is missing/unresolved, the handler returns HTTP `400` with `OAuthErrorEnvelope` (`invalid_client`); if `redirect_uri` is missing or not an exact match in `client.redirect_uris`, it returns HTTP `400` (`invalid_request`). In both cases it **never redirects**. Once `client_id` and `redirect_uri` are verified, protocol validation errors redirect `302 Found` to `<redirect_uri>` with `error=<code>`, optional valid `state`, and `iss=<issuer>` (RFC 9207). Valid requests persist `AUTH_TX#{txId}` and return `302 Found` to the upstream provider's `authorization_endpoint`. Only `GET` is served; the response never renders caller-supplied input into HTML.
 >
 > #### GET /callback
 >
@@ -500,6 +509,8 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
 > ```
 >
 > `<consent_cookie_path>` is `oauth21.effective_consent_cookie_path()`: the configured `oauth21.consent_cookie_path` when set, or the URL path component of `oauth21.consent_url` when omitted (validated as a `CookiePath` at config load and emitted verbatim per RFC 6265 §5.1.4), so deployments whose consent API sits on a sibling or sub-path receive the cookie without scoping it to `/`. Upstream errors, assertion-binding failures, and registration-policy denials consume the transaction and redirect `302 Found` to `<client_redirect_uri>` with `error=<code>`, optional `state`, and `iss=<issuer>` without setting a consent cookie.
+>
+> The consent cookie is a single named cookie per browser: starting a second authorization in the same browser before the first is decided overwrites the first transaction's nonce, after which the first can only expire (its `/approve` and `/deny` return `403`). The service never reads the cookie itself and cannot clear it — `/approve` and `/deny` are called server-to-server by the host application — so the host application expires it (`Max-Age=0` with the same `Path`) once a decision is submitted; an uncleared cookie is harmless because its transaction is consumed and it lapses at `Max-Age`. The cookie carries no `Domain` attribute (host-only).
 
 ### `.specs/service/specs/04-http-api.md` → Routes → POST /token request (Modify)
 
@@ -529,13 +540,13 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
 
 ### `.specs/service/specs/04-http-api.md` → Error mapping (`error.rs`) (Modify)
 
-> Add rows to the error-mapping table:
+> Add one row to the error-mapping table (prerequisite #81 already adds the `InvalidTarget` → `400 invalid_target` and `InvalidScope` → `400 invalid_scope` rows this change relies on):
 >
 > | `InvalidClient` | 400 | `invalid_client` |
-> | `InvalidTarget` | 400 | `invalid_target` |
-> | `InvalidScope` | 400 | `invalid_scope` |
 >
-> All three carry fixed static `client_description()` strings (`"client authentication or identification failed"`, `"the requested resource target is invalid or not permitted for this grant"`, and `"the requested scope is invalid, unknown, or exceeds the granted scopes"`) and never echo caller input.
+> `InvalidClient` carries the fixed static `client_description()` string `"client authentication or identification failed"` and never echoes caller input. It maps to `400` rather than RFC 6749 §5.2's `401` because no client authentication scheme is offered (every client is public), so there is no `WWW-Authenticate` challenge to return.
+>
+> These mappings govern direct responses only. Errors delivered to a client by redirect (`/authorize` phase 2, `/callback`, and the `/deny` `redirect_to`) carry the RFC 6749 §4.1.2.1 / RFC 8707 §2 `error` query values `invalid_request`, `unsupported_response_type`, `access_denied`, `invalid_scope`, `invalid_target`, `server_error`, and `temporarily_unavailable`, which are query-parameter values and not members of `OAuthErrorEnvelope`.
 
 ### `.specs/service/specs/05-provider-system.md` → Tiers (Modify)
 
@@ -591,15 +602,15 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
 > Target resource servers and their allowed scopes are declared under `[oauth21.resources.<name>]`.
 >
 > - `enabled` (`bool`, default `false`): when `false`, no OAuth 2.1 public or internal routes are mounted and no cross-field `[oauth21]` requirements run.
-> - `issuer` (optional `HttpsUrl`, no query or fragment per RFC 8414 §2): public OAuth 2.1 issuer used in RFC 8414 metadata, RFC 9207 `iss` redirect parameters, and `oauth_client` access JWT `iss` claims; defaults to `server.issuer` when omitted (trailing slash trimmed).
+> - `issuer` (optional `HttpsUrl`, no query or fragment per RFC 8414 §2): public OAuth 2.1 issuer used in RFC 8414 metadata, RFC 9207 `iss` redirect parameters, and `oauth_client` access JWT `iss` claims. The **effective issuer** (`OAuth21Config::effective_issuer`, written `oauth21.effective_issuer` throughout) is `oauth21.issuer` when configured, otherwise `server.issuer`, in either case with trailing `/` characters removed; it is computed once at config resolve and used byte-identically everywhere. `first_party` tokens and `GET /.well-known/openid-configuration` keep using `server.issuer` verbatim. The public router must be reachable under the effective issuer, because the metadata advertises `<effective_issuer>/authorize`, `/token`, `/revoke`, and `/keys`.
 > - `upstream_provider` (`String`): name of an existing `[providers.<name>]` block with `adapter = "oidc"`.
-> - `upstream_redirect_uri` (`HttpsUrl`, no fragment): static callback URL registered with the upstream provider.
+> - `upstream_redirect_uri` (`HttpsUrl`, no fragment): static callback URL registered with the upstream provider; it must route to this service's `GET /callback` (typically `<effective_issuer>/callback`).
 > - `consent_url` (`HttpsUrl`, no query or fragment): host application consent page URL; its URL path component is the default `Path` attribute for the consent cookie when `consent_cookie_path` is omitted (and must itself satisfy `CookiePath` in that case).
 > - `tx_ttl` (`Duration`, default `"10m"`): lifetime of `PendingUpstream` / `AwaitingConsent` transactions and `Max-Age` of the consent cookie; strictly positive, at most `"1h"`.
 > - `auth_code_ttl` (`Duration`, default `"60s"`): redemption lifetime of issued authorization codes; strictly positive, at most `"10m"`.
 > - `consent_cookie_name` (`CookieName`, default `"oidc_exchange_oauth_tx"`): HTTP cookie name token (RFC 6265 §4.1.1, 1–64 ASCII token bytes).
 > - `consent_cookie_path` (optional `CookiePath`, default: URL path of `consent_url`): explicit `Path` attribute for the browser-binding consent cookie set by `GET /callback`, emitted verbatim without percent-decoding or trailing-slash trimming (preserving RFC 6265 §5.1.4 path-matching semantics). Must be non-empty, start with `/`, be at most 256 printable ASCII bytes (`0x21..=0x7E`) excluding `;`, `?`, `#`, and `\`, and contain no `.` or `..` path segments. Omitting it defaults to `consent_url`'s URL path component (covering the consent page and sub-path APIs such as `/oauth/consent/api/*`), which is validated through `CookiePath` at config load; setting it explicitly lets deployments whose consent API sits on a sibling or parent path receive the cookie without scoping it to `/`.
-> - `[oauth21.clients.<name>]`: static pre-registered public PKCE clients. Each entry requires non-empty `client_id` (unique across all entries), non-empty `client_name`, non-empty `redirect_uris`, and `token_endpoint_auth_method = "none"` (default `"none"`), plus optional `client_uri` and `logo_uri` (`HttpsUrl`). Each `redirect_uri` must be a valid absolute URI with no fragment: `https://`, loopback `http://localhost` / `http://127.0.0.1` / `http://[::1]` (RFC 8252 §7.3), or a private-use custom scheme (RFC 8252 §7.1); non-loopback `http://`, `javascript:`, and `data:` are rejected.
+> - `[oauth21.clients.<name>]`: static pre-registered public PKCE clients. Each entry requires non-empty `client_id` (unique across all entries), non-empty `client_name`, non-empty `redirect_uris`, and `token_endpoint_auth_method = "none"` (default `"none"`), plus optional `client_uri` and `logo_uri` (`HttpsUrl`). Each `redirect_uri` must be a valid absolute URI of at most 2048 bytes with no fragment and no userinfo, in one of three forms: `https://` with a non-empty host; loopback `http://localhost` / `http://127.0.0.1` / `http://[::1]` with any port and path (RFC 8252 §7.3); or a private-use URI scheme (RFC 8252 §7.1, such as `com.example.app:/callback`). Non-loopback `http://` and the schemes `javascript:`, `data:`, `vbscript:`, `blob:`, and `file:` are rejected at load (scheme compared ASCII case-insensitively) — the same admitted set change #83 applies to CIMD `redirect_uris`. No wildcard or pattern syntax exists; entries are compared verbatim (see `oauth_authorize` step 1). Duplicate entries within one client are rejected.
 
 ### `.specs/service/specs/06-configuration.md` → Sections → `[providers.<name>]` (Modify)
 
@@ -618,8 +629,8 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
 > | `oauth21.clients.<name>.token_endpoint_auth_method` | `TokenEndpointAuthMethod` | `none` |
 > | `oauth21.clients.<name>.{client_uri,logo_uri}` | `HttpsUrl` | `https` only |
 >
-> Add cross-field check when `oauth21.enabled = true`:
-> - **OAuth 2.1 server completeness.** `upstream_provider`, `upstream_redirect_uri`, and `consent_url` must be present; `upstream_provider` must name a configured `[providers.<name>]` with `adapter = "oidc"`; the effective issuer (`oauth21.issuer` or fallback `server.issuer`) must carry no query or fragment (RFC 8414 §2); when `consent_cookie_path` is omitted, `consent_url`'s URL path component must satisfy the `CookiePath` domain (rejecting `;`, paths longer than 256 bytes, or any other `CookiePath` violation before emitting `Set-Cookie`); at least one `[oauth21.resources.<name>]` entry must be configured; all `[oauth21.clients.*].client_id` values must be distinct; each client's `redirect_uris` must be non-empty and valid. At bootstrap on exchange-serving roles, `upstream_provider` must resolve an `authorization_endpoint` (configured or discovered). If `oauth21.clients` is empty when no dynamic client resolver is configured, bootstrap logs a structured startup warning; if `server.role` is `admin` or `all` with `internal_api.enabled = false`, bootstrap logs a structured startup warning that `/internal/oauth/transactions/*` is unmounted.
+> Add one cross-field check, run when `oauth21.enabled = true`, and bump the lead-in count accordingly (`main`'s "Three cross-field checks" becomes four with prerequisite #81's resource-audience check and five with this one):
+> - **OAuth 2.1 server completeness.** `upstream_provider`, `upstream_redirect_uri`, and `consent_url` must be present; `upstream_provider` must name a configured `[providers.<name>]` with `adapter = "oidc"`; the effective issuer (`oauth21.issuer` or fallback `server.issuer`) must carry no query or fragment (RFC 8414 §2); when `consent_cookie_path` is omitted, `consent_url`'s URL path component must satisfy the `CookiePath` domain (rejecting `;`, paths longer than 256 bytes, or any other `CookiePath` violation before emitting `Set-Cookie`); at least one `[oauth21.resources.<name>]` entry must be configured; all `[oauth21.clients.*].client_id` values must be distinct; each client's `redirect_uris` must be non-empty, valid, and free of duplicates. At bootstrap on exchange-serving roles, `upstream_provider` must resolve an `authorization_endpoint` (configured or discovered). If `oauth21.clients` is empty when no dynamic client resolver is configured, bootstrap logs a structured startup warning; if `server.role` is `admin` or `all` with `internal_api.enabled = false`, bootstrap logs a structured startup warning that `/internal/oauth/transactions/*` is unmounted.
 
 ### `.specs/service/specs/06-configuration.md` → Defaults summary (Modify)
 
@@ -742,7 +753,7 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
   "$comment": "Fragment for 2026-12-01-oauth21_authorization_server. Folds into .specs/canonical-types.schema.json on merge.",
   "$defs": {
     "OAuthErrorEnvelope": {
-      "$comment": "Modified: adds invalid_client, invalid_target, and invalid_scope to the closed error enum, preserving all eight existing values.",
+      "$comment": "Modified: adds invalid_client to the closed error enum. Shown as the post-#81 shape: main's eight values, #81's invalid_target and invalid_scope, and invalid_client (eleven members).",
       "type": "object",
       "description": "RFC 6749 §5.2 error body returned by the public HTTP API.",
       "required": ["error"],
@@ -835,7 +846,7 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
         "client_uri": { "type": ["string", "null"], "format": "uri" },
         "logo_uri": { "type": ["string", "null"], "format": "uri" },
         "redirect_uri": { "$ref": "../../canonical-types.schema.json#/$defs/Url" },
-        "code_challenge": { "type": "string", "minLength": 43, "maxLength": 128 },
+        "code_challenge": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
         "resource": { "$ref": "../../canonical-types.schema.json#/$defs/Url" },
         "requested_scopes": {
           "type": "array",
@@ -881,7 +892,7 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
           "type": "array",
           "items": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" }
         },
-        "code_challenge": { "type": "string", "minLength": 43, "maxLength": 128 },
+        "code_challenge": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
         "provider": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
         "created_at": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp" },
         "expires_at": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp" },
@@ -930,6 +941,7 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
         "nonce": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
         "approved_scopes": {
           "type": "array",
+          "maxItems": 64,
           "items": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" }
         }
       }
@@ -958,7 +970,9 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
         },
         "error_description": {
           "type": ["string", "null"],
-          "maxLength": 256
+          "maxLength": 256,
+          "pattern": "^[\\x20-\\x21\\x23-\\x5B\\x5D-\\x7E]*$",
+          "description": "RFC 6749 §4.1.2.1 error_description characters: printable ASCII excluding the double quote and backslash."
         }
       }
     },
@@ -985,6 +999,7 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
         "grant_types_supported",
         "code_challenge_methods_supported",
         "token_endpoint_auth_methods_supported",
+        "revocation_endpoint_auth_methods_supported",
         "authorization_response_iss_parameter_supported",
         "scopes_supported"
       ],
@@ -1010,6 +1025,10 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
           "type": "array",
           "items": { "$ref": "#/$defs/TokenEndpointAuthMethod" }
         },
+        "revocation_endpoint_auth_methods_supported": {
+          "type": "array",
+          "items": { "const": "none" }
+        },
         "authorization_response_iss_parameter_supported": { "const": true },
         "scopes_supported": {
           "type": "array",
@@ -1018,7 +1037,7 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
       }
     },
     "TokenResponse": {
-      "$comment": "Modified: adds optional scope for OAuth 2.1 token responses, preserving all existing fields.",
+      "$comment": "Unchanged in shape from #81, which introduces the optional scope member; restated because this change also populates it on OAuth 2.1 authorization_code responses.",
       "type": "object",
       "required": ["access_token", "token_type", "expires_in"],
       "properties": {
@@ -1082,7 +1101,7 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
       "additionalProperties": true
     },
     "AuditEventType": {
-      "$comment": "Modified: adds the five OAuth 2.1 event types, preserving all 19 existing variants.",
+      "$comment": "Modified: adds the five OAuth 2.1 event types. Shown as the post-#81 shape: main's 19 variants plus #81's session_scopes_narrowed, so folding this fragment after #81 does not drop it.",
       "type": "string",
       "enum": [
         "token_exchange",
@@ -1090,6 +1109,7 @@ Keeping authentication federated to existing `[providers.<name>]` blocks while d
         "token_revocation",
         "session_revoked",
         "all_sessions_revoked",
+        "session_scopes_narrowed",
         "user_created",
         "user_updated",
         "user_suspended",
@@ -1165,7 +1185,7 @@ Prerequisite: land change #81 (`2026-12-01-multi_audience_session_isolation.md`)
    - `crates/core/src/domain/audit.rs:56,183,216,390`: add the five `AuditEventType` variants, three `SecurityEvent` variants, two `AdminMutationKind` variants, and `AuditFailure::OauthCodeReplayDetected`, with exhaustive `severity()` and `event_type()` arms; update `crates/core/tests/datamodel_schema_mirror.rs:26,62` (`all_event_types` and `all_failures`).
    - `crates/core/src/error.rs:4,79`: add `Error::InvalidClient { reason }` (alongside `Error::InvalidTarget { reason }` and `Error::InvalidScope { reason }` introduced in #81) with fixed static `client_description()` strings.
 2. **Configuration**:
-   - `crates/core/src/config.rs:12,32,58,101`: extend `RawConfig` / `Config` with `oauth21` (`RawOAuth21Config` / `OAuth21Config`, `RawOAuth21ClientConfig` / `OAuth21ClientConfig`, merging alongside #81's `[oauth21.resources.*]`), including validated `CookieName` and `CookiePath` newtypes (`consent_cookie_path: Option<CookiePath>`), fallback validation of `consent_url`'s URL path component through `CookiePath` when `oauth21.enabled = true` and `consent_cookie_path` is omitted (and query/fragment rejection on fallback `server.issuer`), and `OAuth21Config::effective_consent_cookie_path(&self) -> &str` (returning the configured `consent_cookie_path` or the validated URL path component of `consent_url`); add `authorization_endpoint` to `ProviderConfig` (`crates/core/src/config.rs:1843-1894`). Add `config/default.toml` `[oauth21]` defaults block.
+   - `crates/core/src/config.rs:12,32,58,101`: extend the `RawOAuth21Config` / `OAuth21Config` pair that prerequisite #81 introduces for `[oauth21.resources.*]` (same type names, which change #83 also extends) with the server fields and `RawOAuth21ClientConfig` / `OAuth21ClientConfig`, including validated `CookieName` and `CookiePath` newtypes (`consent_cookie_path: Option<CookiePath>`), fallback validation of `consent_url`'s URL path component through `CookiePath` when `oauth21.enabled = true` and `consent_cookie_path` is omitted (and query/fragment rejection on fallback `server.issuer`), `OAuth21Config::effective_consent_cookie_path(&self) -> &str` (returning the configured `consent_cookie_path` or the validated URL path component of `consent_url`), and the resolve-time `effective_issuer` (`oauth21.issuer` or `server.issuer`, trailing `/` removed); add `authorization_endpoint` to `ProviderConfig` (`crates/core/src/config.rs:1843-1894`). Add `config/default.toml` `[oauth21]` defaults block.
 3. **Ports & test doubles**:
    - Add `crates/core/src/ports/client_resolver.rs` (`ClientResolver` trait) and export from `crates/core/src/ports/mod.rs:1`.
    - `crates/core/src/ports/identity_provider.rs:7`: add `authorization_url(&self, redirect_uri: &str, state: &str, nonce: &str) -> Result<String>`.
@@ -1188,13 +1208,13 @@ Prerequisite: land change #81 (`2026-12-01-multi_audience_session_isolation.md`)
    - Add `crates/core/src/service/oauth21.rs` implementing `oauth_authorize`, `oauth_callback`, `oauth_get_transaction`, `oauth_approve_transaction`, `oauth_deny_transaction`, and `oauth_exchange_code` (reusing `service::assertion::bind` and the registration-policy helper from `crates/core/src/service/exchange.rs:69-119`).
    - `crates/core/src/service/refresh.rs:41,78`: extend `RefreshRequest` with optional `client_id`, `resource`, `scope` and enforce `oauth21.enabled`, `oauth_client` binding, and scope downscoping.
 7. **Server routes, error mapping, and bootstrap**:
-   - `crates/server/src/error.rs:81,130,695`: map `InvalidClient` (`invalid_client`), `InvalidTarget` (`invalid_target`), and `InvalidScope` (`invalid_scope`), and update the `OAuthErrorEnvelope` enum-count test at line 696 to 11.
+   - `crates/server/src/error.rs:81,130,695`: map `InvalidClient` (`invalid_client`) next to #81's `InvalidTarget` / `InvalidScope` arms, and update the `OAuthErrorEnvelope` enum-count test at line 696 from #81's 10 to 11.
    - Add `crates/server/src/routes/oauth21.rs` for `GET /.well-known/oauth-authorization-server`, `GET /authorize`, and `GET /callback` (building the consent cookie `Set-Cookie` header with `Path=<config.oauth21.effective_consent_cookie_path()>`), plus internal handlers in `crates/server/src/routes/internal.rs:33` (`GET /oauth/transactions/{tx_id}`, `POST /oauth/transactions/{tx_id}/approve`, `POST /oauth/transactions/{tx_id}/deny`, mounting `/approve` and `/deny` inside `no_store_layer`).
    - `crates/server/src/routes/token.rs:21,98,213`: add optional `code_verifier`, `client_id`, `resource`, `scope` to `RawTokenForm` / `TokenForm` and gate the OAuth 2.1 `authorization_code` `TokenGrant` parsing on `state.config.oauth21.enabled`.
    - `crates/server/src/routes/mod.rs:16` & `crates/server/src/bootstrap.rs:383,764,998,1022,1730`: mount public OAuth 2.1 routes conditionally when `oauth21.enabled = true` (placing `/authorize` and `/callback` inside `no_store_layer`, and `/.well-known/oauth-authorization-server` outside with `Cache-Control: public, max-age=300`), mount internal OAuth 2.1 routes conditionally when `internal_api.enabled && oauth21.enabled`, wire `StaticClientResolver`/`NoopClientResolver`, lift `authorization_endpoint` in `provider_config_to_oidc`, and verify upstream `authorization_endpoint` presence at startup on exchange roles.
 8. **Code-side schemas, docs, and tests**:
    - Update `schemas/datamodel.schema.json` (`AuthTransaction`, `AuthorizationCode`, `AuditEvent.event_type` / `outcome.reason`), `schemas/internal-api.schema.json` (three OAuth transaction operations and response/request `$defs`), `schemas/dynamodb/table-design.json` (`AUTH_TX#`, `AUTH_CODE#`), `README.md`, `apps/website/src/content/docs/guides/api-reference.md`, and add a `.changeset/` entry.
-   - Tests: disabled-by-default `404` on all six new routes and unchanged `/token` behavior; `/authorize` direct-400 on unknown `client_id` or mismatched `redirect_uri` (never redirects); PKCE `plain`/missing rejection; RFC 8707 `resource` mismatch at `/authorize` and `/token`; RFC 9207 `iss` present on every client redirect (success and error); `/callback` nonce verification, `domain_allowlist` and `Suspended` enforcement, and `Set-Cookie` attributes (`HttpOnly; Secure; SameSite=Lax; Path=<consent_cookie_path>; Max-Age=<tx_ttl>`) covering both the default path derived from `consent_url` and an explicit `consent_cookie_path` override; config-load rejection of invalid `consent_cookie_path` values (empty string, missing leading `/`, whitespace or control characters, `;`, `?`, `#`, `\`, `.` or `..` segments, length > 256) and of a `consent_url` whose derived path violates `CookiePath` (such as `;` or length > 256) when `consent_cookie_path` is omitted; `/approve` nonce-mismatch `403` preserving the transaction; pre-allocated `ses_…` matching `GET /internal/users/{id}/sessions` and revocable via `DELETE /internal/users/{id}/sessions/{sessionId}`; single-use auth code consumption and replay revocation of the issued session family + `oauth_code_replay_detected` audit event; `Cache-Control: no-store` and `Pragma: no-cache` on `/authorize`, `/callback`, `/token`, `/approve`, `/deny`; `Secret<T>` leak tests confirming no code, verifier, nonce, or hash appears in logs, spans, or audit events.
+   - Tests: disabled-by-default `404` on all six new routes and unchanged `/token` behavior; `/authorize` direct-400 on unknown `client_id` or mismatched `redirect_uri` (never redirects), including near-miss `redirect_uri` values (case, trailing slash, port, extra query, percent-encoding); duplicated recognised parameters; PKCE `plain`/missing rejection and malformed (non-43-character or non-base64url) `code_challenge`; per-IP throttle `429` on `/authorize` before any store write; `/callback` with a `state` whose secret half is wrong leaving the transaction claimable by the genuine callback; metadata `issuer` byte-equal to the redirect `iss` and the JWT `iss`; enforce-mode audit failure on `/approve` yielding no redeemable code; RFC 8707 `resource` mismatch at `/authorize` and `/token`; RFC 9207 `iss` present on every client redirect (success and error); `/callback` nonce verification, `domain_allowlist` and `Suspended` enforcement, and `Set-Cookie` attributes (`HttpOnly; Secure; SameSite=Lax; Path=<consent_cookie_path>; Max-Age=<tx_ttl>`) covering both the default path derived from `consent_url` and an explicit `consent_cookie_path` override; config-load rejection of invalid `consent_cookie_path` values (empty string, missing leading `/`, whitespace or control characters, `;`, `?`, `#`, `\`, `.` or `..` segments, length > 256) and of a `consent_url` whose derived path violates `CookiePath` (such as `;` or length > 256) when `consent_cookie_path` is omitted; `/approve` nonce-mismatch `403` preserving the transaction; pre-allocated `ses_…` matching `GET /internal/users/{id}/sessions` and revocable via `DELETE /internal/users/{id}/sessions/{sessionId}`; single-use auth code consumption and replay revocation of the issued session family + `oauth_code_replay_detected` audit event; `Cache-Control: no-store` and `Pragma: no-cache` on `/authorize`, `/callback`, `/token`, `/approve`, `/deny`; `Secret<T>` leak tests confirming no code, verifier, nonce, or hash appears in logs, spans, or audit events.
 9. **Order**: domain/errors/config → ports & conformance suite → five storage adapters & provider `authorization_url` → core `oauth21` & `refresh` flows → HTTP routes & bootstrap → schemas, docs, and E2E tests.
 
 ---
@@ -1217,6 +1237,10 @@ Prerequisite: land change #81 (`2026-12-01-multi_audience_session_isolation.md`)
 - The OAuth 2.1 public endpoints (`/authorize`, `/callback`) and the host application's `consent_url` (and any sibling or sub-path consent API covered by `consent_cookie_path`) are served on the same origin (for example behind a reverse proxy), so the host-only `SameSite=Lax; Secure; HttpOnly` consent cookie set by `/callback` with `Path=<consent_cookie_path>` is delivered to the host application.
 - `GET /.well-known/oauth-authorization-server` serves root-mounted (origin-level) issuers directly; deployments whose effective issuer carries a non-empty path component (for example `https://app.example.com/auth`) forward or mirror the RFC 8414 §3 origin-root URL (`/.well-known/oauth-authorization-server/auth`) to this route at their reverse proxy.
 - The upstream provider named by `oauth21.upstream_provider` supports standard OIDC authorization code flow with `GET /callback` redirects (`adapter = "oidc"`).
+- The public router is reachable under the effective OAuth 2.1 issuer: `<effective_issuer>/authorize`, `/token`, `/revoke`, and `/keys` all reach this service (directly or through a reverse proxy that strips `server.base_path`), and `oauth21.upstream_redirect_uri` reaches `GET /callback`. A distinct `oauth21.issuer` is a second public name for the same router, not a second deployment.
+- The host application submits consent decisions from its own backend using state-changing requests (`POST`) from its consent page. The `SameSite=Lax` consent cookie is withheld from cross-site `POST`s, which is what stops a third-party page from driving an approval; a host application that triggers `/approve` from a `GET` navigation forfeits that protection. The host application also expires the consent cookie after a decision.
+- One authorization is in flight per browser at a time; a second `/callback` in the same browser replaces the consent cookie and strands the first transaction until it expires.
+- OAuth 2.1 clients send `redirect_uri` on the `authorization_code` token request (RFC 6749 §4.1.3). The OAuth 2.1 draft drops that parameter in favour of PKCE; this change keeps it required, as issue #82 specifies, and a client that omits it receives `invalid_request`.
 
 ### Decisions
 
@@ -1230,10 +1254,13 @@ Prerequisite: land change #81 (`2026-12-01-multi_audience_session_isolation.md`)
 - *Snapshot client metadata on `AuthTransaction`.* **Store `client_name`, `client_uri`, `logo_uri`, and verified `redirect_uri` on `AuthTransaction` at `/authorize`.** Lets split-role `admin` processes serve `/internal/oauth/transactions/*` with `NoopClientResolver` and zero outbound network calls, which becomes essential once change #83 adds remote CIMD fetches.
 - *Reset transaction `expires_at` on `AwaitingConsent`.* **Entering `AwaitingConsent` sets `expires_at = now + tx_ttl`, matching the consent cookie's `Max-Age`.** Upstream MFA login time does not eat into the time a user has on the host application's consent screen.
 - *Consent `approve` and `deny` audit via `AdminMutationKind`.* **`OauthConsentApproved` and `OauthConsentDenied` extend `AdminMutationKind`.** Reuses the existing operator-attribution and mandatory durability pipeline of every other `/internal/*` mutation.
+- *`approved_scopes` is bounded by the resource profile, not by the client's request.* **`/approve` requires `approved_scopes ⊆ resource.scopes` and does not additionally require `approved_scopes ⊆ tx.requested_scopes`.** Issue #82 makes the host application the policy authority; it must be able to grant a default scope set when a client omits `scope` and to narrow a request, and RFC 6749 §3.3 lets an authorization server issue a scope different from the one requested provided the token response reports it, which `TokenResponse.scope` does. The consent details response carries `requested_scopes` so the host application can choose to enforce the stricter subset rule itself.
+- *`S256` challenges are validated to their exact shape.* **`code_challenge` must be exactly 43 base64url characters rather than RFC 7636's general 43–128 `unreserved` range.** `S256` is the only accepted method and its output is always a 43-character unpadded base64url SHA-256 digest; any other shape can never verify, so rejecting it at `/authorize` fails fast and keeps unverifiable transactions out of storage.
+- *No browser-binding cookie between `/authorize` and `/callback`.* **The upstream leg is bound by the 256-bit `upstream_state` secret and the upstream `nonce` only.** A callback URL replayed into another browser can at worst land that browser on a consent screen for a transaction whose `code_challenge` and `redirect_uri` belong to whoever started it; the resulting code is redeemable only with the initiator's PKCE verifier at the initiator's registered `redirect_uri`, and the consent screen shows the authenticated identity before any approval. The consent cookie then binds the approval itself to the browser that completed the upstream login.
+- *Zero-scope approvals are allowed.* **`/approve` accepts an empty `approved_scopes` array even when the resource defines scopes.** A resource may gate some operations on audience alone, #81 already models an `oauth_client` session with `scopes = []` (the `scope` claim is omitted), and refusing consent has its own route in `/deny`; rejecting the empty set would force host applications to invent a placeholder scope.
 - *Exact string match on `redirect_uri`.* **`GET /authorize` requires `redirect_uri` to equal a configured entry verbatim.** Prevents open-redirect bypasses through path traversal or query/host normalization.
 
 ### Open questions
 
 - Should static `[oauth21.clients.*]` `redirect_uris` also support RFC 8252 §7.3 dynamic ephemeral port matching for `http://127.0.0.1` / `http://[::1]` loopback URIs in this change (matching the loopback rule proposed for CIMD in #83), or keep strict verbatim string matching for static clients?
 - For deployments where the host application's `consent_url` sits on a sibling subdomain of `oauth21.issuer` rather than the same origin, should `[oauth21]` expose an optional `consent_cookie_domain` setting?
-- Should `POST /internal/oauth/transactions/{txId}/approve` reject an empty `approved_scopes` array when the matched resource defines scopes, or allow zero-scope approvals alongside `POST /internal/oauth/transactions/{txId}/deny`?
