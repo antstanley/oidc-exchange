@@ -83,6 +83,25 @@ tier = "{{ user.metadata.membership | default: 'free' }}"
 # refresh_token_ttl = "30d"            # optional; falls back to [token]
 # scopes = ["mcp:read", "mcp:write"]   # ceiling on what a session can be granted
 
+# ─── OAuth 2.1 Authorization Server (opt-in) ──────────────────────
+# Serves /authorize, /callback, and RFC 8414 metadata for pre-registered
+# public PKCE clients. See "OAuth 2.1 Authorization Server" below.
+[oauth21]
+enabled = false                        # off by default
+# issuer = "https://auth.example.com"  # optional; defaults to server.issuer
+# upstream_provider = "google"         # [providers.<name>] with adapter = "oidc"
+# upstream_redirect_uri = "https://auth.example.com/callback"
+# consent_url = "https://auth.example.com/oauth/consent"
+tx_ttl = "10m"                         # authorization transaction and consent cookie lifetime
+auth_code_ttl = "60s"                  # authorization code redemption window
+consent_cookie_name = "oidc_exchange_oauth_tx"
+# consent_cookie_path = "/oauth/consent"  # optional; defaults to the path of consent_url
+
+# [oauth21.clients.claude_desktop]
+# client_id = "claude-desktop"
+# client_name = "Claude Desktop"
+# redirect_uris = ["http://127.0.0.1:8765/callback"]
+
 # ─── Grants ───────────────────────────────────────────────────────
 # authorization_code and refresh_token are always served. The direct
 # ID-token grant is opt-in and also gates the POST /nonce route.
@@ -238,6 +257,9 @@ scopes = ["openid", "email", "profile"]
 # token/revocation endpoints on oauth2.googleapis.com, JWKS on www.googleapis.com.
 # Each entry is a bare https origin; defaults to empty (issuer's origin only).
 endpoint_origins = ["https://oauth2.googleapis.com", "https://www.googleapis.com"]
+# Endpoints are discovered from the issuer unless set explicitly (https only):
+# authorization_endpoint = "https://accounts.google.com/o/oauth2/v2/auth"
+# token_endpoint, jwks_uri, revocation_endpoint
 
 [providers.apple]
 adapter = "apple"
@@ -295,6 +317,9 @@ Use `oidc-exchange config check path/to/config.toml` to run the same side-effect
 | `token.refresh_rotation` / `refresh_rotation_grace` / `refresh_reuse_retention` | `true` / `10s` / `24h` |
 | `oauth21.resources` | `{}` (none; per-resource TTLs inherit `token.access_token_ttl` / `token.refresh_token_ttl`) |
 | `grants.id_token` / `nonce_ttl` / `max_assertion_lifetime` | `false` / `10m` / `1h` |
+| `oauth21.enabled` / `tx_ttl` / `auth_code_ttl` / `consent_cookie_name` | `false` / `10m` / `60s` / `oidc_exchange_oauth_tx` |
+| `oauth21.issuer` / `consent_cookie_path` | unset (`server.issuer` / the URL path of `oauth21.consent_url`) |
+| `oauth21.clients` | `{}` (none) |
 | `server.request_timeout` / `max_request_body_bytes` | `30s` / `2097152` (2 MiB) |
 | `session_repository.cleanup_interval` | `1h` |
 | `telemetry.enabled` | `false` |
@@ -381,6 +406,76 @@ Each session family stays bound to its audience for life; a refresh cannot switc
 ceiling: removing a scope here stops it appearing in access tokens from the next refresh,
 without changing stored sessions. Removing a whole profile makes refreshes of sessions bound to
 it fail with `invalid_target`.
+
+## OAuth 2.1 Authorization Server
+
+Setting `[oauth21].enabled = true` turns oidc-exchange into an OAuth 2.1 Authorization Server
+for pre-registered public clients such as MCP clients. It serves
+`GET /.well-known/oauth-authorization-server`, `GET /authorize`, and `GET /callback`, and the
+OAuth 2.1 `authorization_code` grant at `POST /token`. User sign-in is federated to one
+configured provider, and the consent decision is delegated to your application through
+`/internal/oauth/transactions/*` (see [OAuth 2.1 consent](/guides/api-reference/#oauth-21-consent)).
+Clients get tokens for the audiences declared under
+[`[oauth21.resources.<name>]`](#oauth-21-resource-profiles). With `enabled = false` none of these
+routes exist and none of the checks below run.
+
+```toml
+[oauth21]
+enabled = true
+issuer = "https://auth.example.com"                         # optional; defaults to server.issuer
+upstream_provider = "google"
+upstream_redirect_uri = "https://auth.example.com/callback"
+consent_url = "https://auth.example.com/oauth/consent"
+tx_ttl = "10m"
+auth_code_ttl = "60s"
+consent_cookie_name = "oidc_exchange_oauth_tx"
+consent_cookie_path = "/oauth/consent"                      # optional
+
+[oauth21.clients.claude_desktop]
+client_id = "claude-desktop"
+client_name = "Claude Desktop"
+client_uri = "https://claude.ai"                            # optional
+logo_uri = "https://claude.ai/icon.png"                     # optional
+redirect_uris = ["http://127.0.0.1:8765/callback"]
+token_endpoint_auth_method = "none"                         # default; the only value
+```
+
+| Key | Rules |
+|---|---|
+| `enabled` | Default `false` |
+| `issuer` | Optional `https` URL, no query or fragment. The **effective issuer** is this value, or `server.issuer` when unset, with trailing `/` removed. It appears in the metadata, in the RFC 9207 `iss` redirect parameter, and as `iss` in OAuth client access tokens; first-party tokens and `/.well-known/openid-configuration` keep `server.issuer`. The public router must be reachable at `<effective issuer>/authorize`, `/token`, `/revoke`, and `/keys`. |
+| `upstream_provider` | Required. Name of a `[providers.<name>]` block with `adapter = "oidc"` (Apple is not supported, because it needs `form_post` responses) |
+| `upstream_redirect_uri` | Required. `https` URL, no fragment, registered with the upstream provider and routed to this service's `GET /callback` (typically `<effective issuer>/callback`) |
+| `consent_url` | Required. `https` URL of your consent page, no query or fragment. `/callback` redirects the browser to `consent_url?tx=<txId>` |
+| `tx_ttl` | Default `10m`; at most `1h`. Lifetime of a pending authorization, reset when the user reaches the consent page, and the consent cookie's `Max-Age` |
+| `auth_code_ttl` | Default `60s`; at most `10m`. How long an issued authorization code can be redeemed |
+| `consent_cookie_name` | Default `oidc_exchange_oauth_tx`. RFC 6265 cookie-name token, 1–64 ASCII characters |
+| `consent_cookie_path` | Optional `Path` for the consent cookie; defaults to the path of `consent_url`. Starts with `/`, 1–256 printable ASCII characters excluding `;`, `?`, `#`, and `\`, with no `.` or `..` segments. Emitted verbatim. Set it when the code that reads the cookie lives on a sibling or parent path of the consent page, for example `/oauth` for a consent page at `/oauth/consent` and an API at `/oauth/api/*` |
+
+Each `[oauth21.clients.<name>]` entry registers one public PKCE client:
+
+| Key | Rules |
+|---|---|
+| `client_id` | Required, non-empty, unique across all clients |
+| `client_name` | Required, non-empty; shown to your consent page |
+| `client_uri`, `logo_uri` | Optional `https` URLs, shown to your consent page |
+| `redirect_uris` | Required, non-empty, no duplicates. Each is an absolute URI of at most 2048 bytes with no fragment or userinfo, and one of: `https://` with a host; loopback `http://localhost`, `http://127.0.0.1`, or `http://[::1]` with any port and path; or a private-use scheme such as `com.example.app:/callback`. Other `http://` URIs and `javascript:`, `data:`, `vbscript:`, `blob:`, and `file:` are rejected. |
+| `token_endpoint_auth_method` | `none` (the default and only value) |
+
+`/authorize` compares `redirect_uri` to these entries byte for byte, with no wildcards and no
+normalization, so register the exact strings your client sends, including any loopback port.
+
+When `enabled = true`, startup also requires at least one `[oauth21.resources.<name>]` profile,
+and, on processes that serve the public routes, an `authorization_endpoint` for the upstream
+provider: either set it in the provider block or let discovery find it (a discovered endpoint is
+pinned to the provider's `endpoint_origins` like its other endpoints). Startup logs a warning
+when no clients are configured, and when an `admin` or `all` role runs with
+`internal_api.enabled = false`, because the consent routes are then not mounted.
+
+The consent cookie is host-only (`HttpOnly; Secure; SameSite=Lax`, no `Domain`), so serve
+`/callback` and your consent page on the same host, for example behind one reverse proxy. In a
+split deployment the `exchange` process serves the public routes and the `admin` process serves
+the consent routes; both need the same `[oauth21]` and `[oauth21.resources.*]` configuration.
 
 ## Trusted proxies and rate limiting
 

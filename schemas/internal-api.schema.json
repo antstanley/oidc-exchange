@@ -185,6 +185,69 @@
         "mechanism": { "$ref": "#/$defs/OperatorAuthMechanism" }
       }
     },
+    "OAuthTransactionDetailsResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tx_id", "user_id", "client_id", "client_name", "resource", "requested_scopes", "nonce_hash", "expires_at"],
+      "description": "An OAuth 2.1 authorization transaction awaiting the host application's consent decision. Client metadata is the snapshot taken at /authorize.",
+      "properties": {
+        "tx_id": { "type": "string", "pattern": "^tx_[0-9a-z]{26}$" },
+        "user_id": { "type": "string", "description": "The user the upstream login authenticated." },
+        "email": { "type": ["string", "null"] },
+        "display_name": { "type": ["string", "null"] },
+        "client_id": { "type": "string", "minLength": 1 },
+        "client_name": { "type": "string", "minLength": 1 },
+        "client_uri": { "type": ["string", "null"] },
+        "logo_uri": { "type": ["string", "null"] },
+        "resource": { "type": "string", "description": "The RFC 8707 resource URI the client asked for." },
+        "requested_scopes": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Scopes the client named at /authorize; [] when it sent no scope." },
+        "nonce_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 hex of the consent cookie value bound to this transaction." },
+        "expires_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "OAuthApproveRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nonce", "approved_scopes"],
+      "description": "Approve an OAuth 2.1 transaction. nonce is the value of the browser's consent cookie; approved_scopes must be a subset of the resource profile's scopes and may be empty.",
+      "properties": {
+        "nonce": { "type": "string", "minLength": 1 },
+        "approved_scopes": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1 } }
+      }
+    },
+    "OAuthApproveResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_id", "redirect_to"],
+      "properties": {
+        "session_id": { "type": "string", "pattern": "^ses_[A-Za-z0-9_-]{22}$", "description": "The opaque id of the session the code will create; the same id listUserSessions returns and revokeUserSession accepts." },
+        "redirect_to": { "type": "string", "description": "Client redirect_uri carrying code, optional state, and iss; send the browser here." }
+      }
+    },
+    "OAuthDenyError": {
+      "type": "string",
+      "enum": ["access_denied", "invalid_scope", "server_error", "temporarily_unavailable"],
+      "description": "The RFC 6749 error code a denial redirects to the client with."
+    },
+    "OAuthDenyRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nonce"],
+      "description": "Deny an OAuth 2.1 transaction. nonce is the value of the browser's consent cookie; error defaults to access_denied.",
+      "properties": {
+        "nonce": { "type": "string", "minLength": 1 },
+        "error": { "$ref": "#/$defs/OAuthDenyError" },
+        "error_description": { "type": ["string", "null"], "maxLength": 256, "pattern": "^[\\x20-\\x21\\x23-\\x5B\\x5D-\\x7E]*$", "description": "Printable ASCII excluding the double quote and backslash." }
+      }
+    },
+    "OAuthDenyResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["redirect_to"],
+      "properties": {
+        "redirect_to": { "type": "string", "description": "Client redirect_uri carrying error, optional error_description, optional state, and iss; send the browser here." }
+      }
+    },
     "ErrorResponse": {
       "type": "object",
       "description": "The stable OAuth-style error envelope every non-2xx response renders.",
@@ -334,6 +397,57 @@
           "400": { "$ref": "#/$defs/ErrorResponse" },
           "404": { "$ref": "#/$defs/ErrorResponse" },
           "409": { "$ref": "#/$defs/ErrorResponse" },
+          "401": { "$ref": "#/$defs/ErrorResponse" },
+          "429": { "$ref": "#/$defs/ErrorResponse", "x-throttled": true }
+        }
+      }
+    },
+    "/internal/oauth/transactions/{txId}": {
+      "get": {
+        "operationId": "getOAuthTransaction",
+        "description": "Read an OAuth 2.1 transaction awaiting consent, for the host application's consent screen. Mounted only when oauth21.enabled = true. 404 for an unknown or expired transaction, or one not yet awaiting consent.",
+        "parameters": [
+          { "name": "txId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "$ref": "#/$defs/OAuthTransactionDetailsResponse" },
+          "404": { "$ref": "#/$defs/ErrorResponse" },
+          "401": { "$ref": "#/$defs/ErrorResponse" },
+          "429": { "$ref": "#/$defs/ErrorResponse", "x-throttled": true }
+        }
+      }
+    },
+    "/internal/oauth/transactions/{txId}/approve": {
+      "post": {
+        "operationId": "approveOAuthTransaction",
+        "description": "Approve an OAuth 2.1 transaction: consumes it, stores a single-use authorization code, and returns the pre-allocated session id and the client redirect. Responses carry Cache-Control: no-store. Mounted only when oauth21.enabled = true. 400 (invalid_request) for a scope outside the resource profile or more than 64 scopes; 403 (access_denied) when nonce does not match the consent cookie bound to the transaction, which is left intact; 404 for an unknown, expired, or already-decided transaction.",
+        "parameters": [
+          { "name": "txId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "body": { "$ref": "#/$defs/OAuthApproveRequest" },
+        "responses": {
+          "200": { "$ref": "#/$defs/OAuthApproveResponse" },
+          "400": { "$ref": "#/$defs/ErrorResponse" },
+          "403": { "$ref": "#/$defs/ErrorResponse" },
+          "404": { "$ref": "#/$defs/ErrorResponse" },
+          "401": { "$ref": "#/$defs/ErrorResponse" },
+          "429": { "$ref": "#/$defs/ErrorResponse", "x-throttled": true }
+        }
+      }
+    },
+    "/internal/oauth/transactions/{txId}/deny": {
+      "post": {
+        "operationId": "denyOAuthTransaction",
+        "description": "Deny an OAuth 2.1 transaction: consumes it and returns the client redirect carrying the error. Responses carry Cache-Control: no-store. Mounted only when oauth21.enabled = true. 400 (invalid_request) for an unsupported error or an invalid error_description; 403 (access_denied) when nonce does not match the consent cookie bound to the transaction, which is left intact; 404 for an unknown, expired, or already-decided transaction.",
+        "parameters": [
+          { "name": "txId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "body": { "$ref": "#/$defs/OAuthDenyRequest" },
+        "responses": {
+          "200": { "$ref": "#/$defs/OAuthDenyResponse" },
+          "400": { "$ref": "#/$defs/ErrorResponse" },
+          "403": { "$ref": "#/$defs/ErrorResponse" },
+          "404": { "$ref": "#/$defs/ErrorResponse" },
           "401": { "$ref": "#/$defs/ErrorResponse" },
           "429": { "$ref": "#/$defs/ErrorResponse", "x-throttled": true }
         }

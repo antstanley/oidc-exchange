@@ -338,25 +338,32 @@
         },
         "scope": {
           "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString",
-          "description": "Space-delimited granted scopes; present on oauth_client responses when non-empty and omitted on first_party responses."
+          "description": "Space-delimited granted scopes; present on OAuth 2.1 responses when non-empty and omitted on first-party exchange/refresh responses."
         }
       }
     },
     "AccessTokenClaims": {
       "type": "object",
-      "description": "JWT payload. Custom claims are flattened alongside the registered claims.",
-      "required": ["sub", "iss", "aud", "iat", "exp", "sid"],
+      "description": "JWT payload. custom claims are flattened alongside the registered claims.",
+      "required": [
+        "sub",
+        "iss",
+        "aud",
+        "iat",
+        "exp",
+        "sid"
+      ],
       "properties": {
         "sub": { "$ref": "../../canonical-types.schema.json#/$defs/Id" },
         "iss": {
           "type": "string",
           "minLength": 1,
-          "description": "server.issuer; required non-empty at config load, so an empty iss is unrepresentable."
+          "description": "server.issuer for first_party tokens, or oauth21.effective_issuer (oauth21.issuer when configured, else server.issuer, trailing slash trimmed) for oauth_client tokens."
         },
         "aud": {
           "type": "string",
           "minLength": 1,
-          "description": "Single audience string (never an array): token.audience for first_party sessions, or [oauth21.resources.<name>].uri for oauth_client sessions."
+          "description": "Single audience string (no array). token.audience for first_party tokens, or [oauth21.resources.<name>].uri for oauth_client tokens."
         },
         "sid": {
           "type": "string",
@@ -520,7 +527,12 @@
         "missing_credential",
         "invalid_credential",
         "not_configured",
-        "store_error"
+        "store_error",
+        "oauth_authorize_started",
+        "oauth_consent_approved",
+        "oauth_consent_denied",
+        "oauth_code_exchanged",
+        "oauth_code_replay_detected"
       ]
     },
     "AuditOutcome": {
@@ -650,6 +662,12 @@
             "null"
           ]
         },
+        "authorization_endpoint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "jwks_uri": {
           "type": [
             "string",
@@ -675,7 +693,7 @@
             "type": "string",
             "pattern": "^https://[^/?#]+$"
           },
-          "description": "Extra origins a discovery document may name for token_endpoint, jwks_uri, or revocation_endpoint, beyond the issuer's own origin and those of explicitly configured endpoints. Scheme, host, optional port; no path, query, or fragment."
+          "description": "Extra origins a discovery document may name for authorization_endpoint, token_endpoint, jwks_uri, or revocation_endpoint, beyond the issuer's own origin and those of explicitly configured endpoints. Scheme, host, optional port; no path, query, or fragment."
         },
         "scopes": {
           "type": "array",
@@ -820,6 +838,253 @@
             "pattern": "^[\\x21\\x23-\\x5B\\x5D-\\x7E]+$"
           },
           "description": "Allowed RFC 6749 §3.3 scope tokens for this resource."
+        }
+      }
+    },
+    "TokenEndpointAuthMethod": {
+      "type": "string",
+      "enum": ["none"],
+      "description": "OAuth 2.1 client authentication method at POST /token; public PKCE clients use 'none'."
+    },
+    "ResolvedClient": {
+      "type": "object",
+      "description": "Normalized OAuth 2.1 client metadata returned by ClientResolver.",
+      "additionalProperties": false,
+      "required": ["client_id", "client_name", "redirect_uris", "token_endpoint_auth_method"],
+      "properties": {
+        "client_id": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
+        "client_name": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
+        "client_uri": { "type": ["string", "null"], "format": "uri" },
+        "logo_uri": { "type": ["string", "null"], "format": "uri" },
+        "redirect_uris": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "../../canonical-types.schema.json#/$defs/Url" }
+        },
+        "token_endpoint_auth_method": { "$ref": "#/$defs/TokenEndpointAuthMethod" }
+      }
+    },
+    "AuthTransactionState": {
+      "type": "string",
+      "enum": ["pending_upstream", "exchanging", "awaiting_consent"]
+    },
+    "AuthTransaction": {
+      "type": "object",
+      "description": "In-flight OAuth 2.1 authorization transaction persisted from GET /authorize through host-app consent.",
+      "additionalProperties": false,
+      "required": [
+        "tx_id",
+        "state",
+        "upstream_provider",
+        "upstream_state_hash",
+        "upstream_nonce_hash",
+        "client_id",
+        "client_name",
+        "redirect_uri",
+        "code_challenge",
+        "resource",
+        "requested_scopes",
+        "created_at",
+        "expires_at"
+      ],
+      "properties": {
+        "tx_id": { "type": "string", "pattern": "^tx_[0-9a-z]{26}$" },
+        "state": { "$ref": "#/$defs/AuthTransactionState" },
+        "upstream_provider": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
+        "upstream_state_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "upstream_nonce_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "client_id": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
+        "client_name": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
+        "client_uri": { "type": ["string", "null"], "format": "uri" },
+        "logo_uri": { "type": ["string", "null"], "format": "uri" },
+        "redirect_uri": { "$ref": "../../canonical-types.schema.json#/$defs/Url" },
+        "code_challenge": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
+        "resource": { "$ref": "../../canonical-types.schema.json#/$defs/Url" },
+        "requested_scopes": {
+          "type": "array",
+          "items": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" }
+        },
+        "client_state": { "type": ["string", "null"], "maxLength": 1024 },
+        "user_id": { "type": ["string", "null"] },
+        "email": { "type": ["string", "null"], "format": "email" },
+        "display_name": { "type": ["string", "null"] },
+        "nonce_hash": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+        "created_at": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp" },
+        "expires_at": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp" }
+      }
+    },
+    "AuthorizationCode": {
+      "type": "object",
+      "description": "Single-use OAuth 2.1 authorization code stored only as its SHA-256 digest and retained after consumption for replay detection.",
+      "additionalProperties": false,
+      "required": [
+        "code_hash",
+        "family_id",
+        "user_id",
+        "client_id",
+        "client_name",
+        "redirect_uri",
+        "resource",
+        "scopes",
+        "code_challenge",
+        "provider",
+        "created_at",
+        "expires_at",
+        "retain_until"
+      ],
+      "properties": {
+        "code_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "family_id": { "type": "string", "pattern": "^fam_[0-9a-z]{26}$" },
+        "user_id": { "$ref": "../../canonical-types.schema.json#/$defs/Id" },
+        "client_id": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
+        "client_name": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
+        "redirect_uri": { "$ref": "../../canonical-types.schema.json#/$defs/Url" },
+        "resource": { "$ref": "../../canonical-types.schema.json#/$defs/Url" },
+        "scopes": {
+          "type": "array",
+          "items": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" }
+        },
+        "code_challenge": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
+        "provider": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
+        "created_at": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp" },
+        "expires_at": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp" },
+        "consumed_at": { "type": ["string", "null"], "format": "date-time" },
+        "retain_until": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp" }
+      }
+    },
+    "OAuthTransactionDetailsResponse": {
+      "type": "object",
+      "description": "Response body of GET /internal/oauth/transactions/{txId}.",
+      "additionalProperties": false,
+      "required": [
+        "tx_id",
+        "user_id",
+        "client_id",
+        "client_name",
+        "resource",
+        "requested_scopes",
+        "nonce_hash",
+        "expires_at"
+      ],
+      "properties": {
+        "tx_id": { "type": "string", "pattern": "^tx_[0-9a-z]{26}$" },
+        "user_id": { "$ref": "../../canonical-types.schema.json#/$defs/Id" },
+        "email": { "type": ["string", "null"], "format": "email" },
+        "display_name": { "type": ["string", "null"] },
+        "client_id": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
+        "client_name": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
+        "client_uri": { "type": ["string", "null"], "format": "uri" },
+        "logo_uri": { "type": ["string", "null"], "format": "uri" },
+        "resource": { "$ref": "../../canonical-types.schema.json#/$defs/Url" },
+        "requested_scopes": {
+          "type": "array",
+          "items": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" }
+        },
+        "nonce_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "expires_at": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp" }
+      }
+    },
+    "OAuthApproveRequest": {
+      "type": "object",
+      "description": "Request body of POST /internal/oauth/transactions/{txId}/approve.",
+      "additionalProperties": false,
+      "required": ["nonce", "approved_scopes"],
+      "properties": {
+        "nonce": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
+        "approved_scopes": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" }
+        }
+      }
+    },
+    "OAuthApproveResponse": {
+      "type": "object",
+      "description": "Response body of POST /internal/oauth/transactions/{txId}/approve.",
+      "additionalProperties": false,
+      "required": ["session_id", "redirect_to"],
+      "properties": {
+        "session_id": { "type": "string", "pattern": "^ses_[A-Za-z0-9_-]{22}$" },
+        "redirect_to": { "$ref": "../../canonical-types.schema.json#/$defs/Url" }
+      }
+    },
+    "OAuthDenyRequest": {
+      "type": "object",
+      "description": "Request body of POST /internal/oauth/transactions/{txId}/deny.",
+      "additionalProperties": false,
+      "required": ["nonce"],
+      "properties": {
+        "nonce": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
+        "error": {
+          "type": "string",
+          "enum": ["access_denied", "invalid_scope", "server_error", "temporarily_unavailable"],
+          "default": "access_denied"
+        },
+        "error_description": {
+          "type": ["string", "null"],
+          "maxLength": 256,
+          "pattern": "^[\\x20-\\x21\\x23-\\x5B\\x5D-\\x7E]*$",
+          "description": "RFC 6749 §4.1.2.1 error_description characters: printable ASCII excluding the double quote and backslash."
+        }
+      }
+    },
+    "OAuthDenyResponse": {
+      "type": "object",
+      "description": "Response body of POST /internal/oauth/transactions/{txId}/deny.",
+      "additionalProperties": false,
+      "required": ["redirect_to"],
+      "properties": {
+        "redirect_to": { "$ref": "../../canonical-types.schema.json#/$defs/Url" }
+      }
+    },
+    "OAuthServerMetadata": {
+      "type": "object",
+      "description": "RFC 8414 metadata document returned by GET /.well-known/oauth-authorization-server.",
+      "additionalProperties": false,
+      "required": [
+        "issuer",
+        "authorization_endpoint",
+        "token_endpoint",
+        "revocation_endpoint",
+        "jwks_uri",
+        "response_types_supported",
+        "grant_types_supported",
+        "code_challenge_methods_supported",
+        "token_endpoint_auth_methods_supported",
+        "revocation_endpoint_auth_methods_supported",
+        "authorization_response_iss_parameter_supported",
+        "scopes_supported"
+      ],
+      "properties": {
+        "issuer": { "$ref": "../../canonical-types.schema.json#/$defs/Url" },
+        "authorization_endpoint": { "$ref": "../../canonical-types.schema.json#/$defs/Url" },
+        "token_endpoint": { "$ref": "../../canonical-types.schema.json#/$defs/Url" },
+        "revocation_endpoint": { "$ref": "../../canonical-types.schema.json#/$defs/Url" },
+        "jwks_uri": { "$ref": "../../canonical-types.schema.json#/$defs/Url" },
+        "response_types_supported": {
+          "type": "array",
+          "items": { "const": "code" }
+        },
+        "grant_types_supported": {
+          "type": "array",
+          "items": { "enum": ["authorization_code", "refresh_token"] }
+        },
+        "code_challenge_methods_supported": {
+          "type": "array",
+          "items": { "const": "S256" }
+        },
+        "token_endpoint_auth_methods_supported": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TokenEndpointAuthMethod" }
+        },
+        "revocation_endpoint_auth_methods_supported": {
+          "type": "array",
+          "items": { "const": "none" }
+        },
+        "authorization_response_iss_parameter_supported": { "const": true },
+        "scopes_supported": {
+          "type": "array",
+          "items": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" }
         }
       }
     }

@@ -46,8 +46,10 @@ one of those traits, so a `Secret<T>` reaching `tracing::info!(?x)`, `%x`, `form
 `#[instrument]`'s default argument capture is a compile error. The values it wraps are the
 session refresh-token hash, the raw refresh token at issuance, the three configured secrets
 (`user_sync.webhook.secret`, `internal_api.shared_secret`, `providers.<name>.client_secret`),
-Apple's generated client assertion, and every upstream response body read at a provider
-boundary. `expose()` unwraps deliberately and is legible in review; the type prevents accident,
+Apple's generated client assertion, every upstream response body read at a provider
+boundary, the raw OAuth 2.1 authorization code at `/approve`, the `code_verifier` at `/token`,
+the browser-binding consent `tx_nonce` and `/approve`/`/deny` `nonce` body value, and the stored
+OAuth 2.1 digests `code_hash`, `nonce_hash`, `upstream_state_hash`, and `upstream_nonce_hash`. `expose()` unwraps deliberately and is legible in review; the type prevents accident,
 not intent.
 
 **A client-facing description is a different value from an internal diagnostic.**
@@ -81,6 +83,18 @@ with `detail.sessions_revoked` (and `detail.session_kind` when filtered by the o
 `SessionScopesNarrowed` (`Notice`) for the subject user id with `detail.session_id`,
 `detail.audience`, optional `detail.client_id`, `detail.previous_scopes`, `detail.new_scopes`, and
 `detail.removed_scopes`. None of those `detail` maps ever holds a token, hash, or family id.
+
+The OAuth 2.1 flows emit five mandatory-channel security events (`audit.durability`-governed, never threshold-filtered):
+
+| Event type | Severity | Actor | Operator | `detail` keys |
+|---|---|---|---|---|
+| `oauth_authorize_started` | `info` | `None` | `None` | `client_id`, `audience`, `scopes` |
+| `oauth_consent_approved` | `notice` | `Some(user_id)` | stamped | `client_id`, `audience`, `scopes`, `session_id` |
+| `oauth_consent_denied` | `notice` | `Some(user_id)` | stamped | `client_id`, `audience`, `scopes`, `error` |
+| `oauth_code_exchanged` | `info` | `Some(user_id)` | `None` | `client_id`, `audience`, `scopes`, `session_id` |
+| `oauth_code_replay_detected` | `warning` | `Some(user_id)` | `None` | `client_id`, `audience`, `scopes`, `session_id`, `sessions_revoked` |
+
+`session_id` is always the opaque `ses_…` value (`session_id_for_family(&family_id)`). No OAuth 2.1 audit event ever carries an authorization code, code hash, PKCE verifier or challenge, consent nonce, nonce hash, upstream state, or refresh/access token.
 
 Severity remains on both channels because sinks and SIEMs route and alert on it; on the
 mandatory channel it never determines whether a security event exists.

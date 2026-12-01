@@ -17,6 +17,8 @@ Single-table design with one global secondary index (`GSI1`). Keys `pk`/`sk`, GS
 | User uniqueness guard | `EXT#<provider>#<external_id>` | `UNIQUE` | — | — |
 | Session | `SESSION#<refresh_token_hash>` | `SESSION` | `USER#<user_id>` | `FAM#<family_id>#SESSION#<created_at>` |
 | Retired refresh token | `RETIRED#<refresh_token_hash>` | `RETIRED` | `USER#<user_id>` | `FAM#<family_id>#RETIRED#<retired_at>` |
+| OAuth 2.1 transaction | `AUTH_TX#<tx_id>` | `AUTH_TX` | — | — |
+| OAuth 2.1 auth code | `AUTH_CODE#<code_hash>` | `AUTH_CODE` | — | — |
 
 GSI1 is retired for the User item; it remains for the admin listing paths, where a stale
 read is a cosmetic defect rather than a surviving credential — the revocation paths read
@@ -36,6 +38,14 @@ Access patterns:
 | `update_session_scopes` | one `UpdateItem` on `SESSION#<hash>` / `SESSION` setting `scopes`, conditioned on `attribute_exists(pk) AND family_id = :family_id AND scopes = :expected` |
 | `list_live_sessions` | strongly consistent `GetItem` of the user item's `families` roster, then `BatchGetItem` of the live generations; GSI1 is never queried |
 | `count_by_status` / `count_active_sessions` | table scans / counts |
+| `put_auth_transaction` | `PutItem` on `AUTH_TX#<tx_id>` / `AUTH_TX` conditioned on `attribute_not_exists(pk)`, numeric `expires_at` / `ttl` (epoch seconds) |
+| `claim_auth_transaction_for_callback` | `UpdateItem` conditioned on `state = :pending AND upstream_state_hash = :hash AND expires_at > :now`, setting `state = :exchanging`, `ReturnValues=ALL_NEW` |
+| `set_auth_transaction_awaiting_consent` | `UpdateItem` conditioned on `state = :exchanging AND expires_at > :now`, setting `state = :awaiting`, user fields, `nonce_hash`, numeric `expires_at`, and `ttl` |
+| `get_auth_transaction` | strongly consistent `GetItem` on `AUTH_TX#<tx_id>` / `AUTH_TX`, filtered on `state == AwaitingConsent` and `expires_at > now` |
+| `approve_auth_transaction` | strongly consistent `GetItem` to check state/expiry and constant-time `nonce_hash`, then `TransactWriteItems` (`Delete` of `AUTH_TX#<tx_id>` conditioned on `state = :awaiting AND nonce_hash = :hash AND expires_at > :now` + `Put` of `AUTH_CODE#<code_hash>` conditioned on `attribute_not_exists(pk)`) |
+| `deny_auth_transaction` | strongly consistent `GetItem` for constant-time `nonce_hash` check, then `DeleteItem` on `AUTH_TX#<tx_id>` conditioned on `state = :awaiting AND nonce_hash = :hash AND expires_at > :now` |
+| `delete_auth_transaction` | `DeleteItem` on `AUTH_TX#<tx_id>` / `AUTH_TX` |
+| `consume_authorization_code` | conditioned `UpdateItem` (`attribute_exists(pk) AND attribute_not_exists(consumed_at) AND expires_at > :now`) setting `consumed_at`, numeric `retain_until`, and `ttl`; on `ConditionalCheckFailed`, strongly consistent `GetItem` distinguishes `AlreadyConsumed` (`consumed_at` present and `retain_until > now`) from `NotFoundOrExpired` |
 
 Session items carry an optional `location` map attribute (`city`, `region`, `country`; absent when
 none was recorded). `list_live_sessions` reads the roster with a strongly consistent read for the
@@ -56,6 +66,8 @@ whose reasons include `ConditionalCheckFailed` means the live generation moved a
 `false` return, not an error; any other transaction failure maps to `Error::StoreError`.
 Retirement items carry the same numeric `ttl` attribute as sessions, so DynamoDB reaps them
 natively. `revoke_family` deletes by family id from the same roster (below). The `Delete` of the live session item in `TransactWriteItems` additionally conditions on the stored `scopes` list matching `replacement.scopes` (treating an absent `scopes` attribute as empty when `replacement.scopes` is empty), so a concurrent `update_session_scopes` cancels the rotation with `ConditionalCheckFailed` (`Ok(false)`) instead of resurrecting narrowed scopes. `update_session_scopes` issues one `UpdateItem` on `pk = SESSION#<hash>, sk = SESSION` setting `scopes = :new_scopes` conditioned on `attribute_exists(pk) AND family_id = :family_id AND scopes = :expected` (with `OR attribute_not_exists(scopes)` admitted on the last term only when `expected_scopes` is empty, mirroring the rotation condition), mapping `ConditionalCheckFailedException` to `Ok(false)` (the per-user roster item is untouched because neither the live hash nor family membership changes).
+
+OAuth 2.1 items (`AUTH_TX#`, `AUTH_CODE#`): Neither item uses GSI1: embedding `tx_id` in `upstream_state` keeps every lookup a strongly consistent primary-key operation. Both store numeric epoch-second `expires_at` (and `retain_until` on `AUTH_CODE`) matching `SINGLEUSE` for unambiguous `ConditionExpression` comparisons, alongside a numeric `ttl` attribute for native DynamoDB expiry. `cleanup_expired_sessions` batch-deletes any expired `AUTH_TX#` (`expires_at < now`) and `AUTH_CODE#` (`retain_until < now`) items TTL has not yet reaped.
 
 **The GSI is an index, not the roster.** GSI1 is eventually consistent, so a session written
 moments before a revocation can be absent from the index at query time and survive the sweep
@@ -192,6 +204,54 @@ rows means the live generation moved, the transaction rolls back and the method 
 
 `sessions` also carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, `audience TEXT NOT NULL DEFAULT ''`, `client_id TEXT`, `client_name TEXT`, and `scopes JSONB NOT NULL DEFAULT '[]'::jsonb`, and `retired_refresh_tokens` carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, added by idempotent `ALTER TABLE … ADD COLUMN IF NOT EXISTS` statements in `MIGRATIONS`. The `42501` `migration_invariants_hold` probe, which today checks only the tables, the partial unique index, and `users.version`, is extended to require all six new columns, so a role without DDL rights starts only against a schema an operator has already migrated out of band. Existing rows read back with `session_kind = FirstParty`, `audience = ""` (resolved in core to `[token].audience`), `client_id = None`, `client_name = None`, and `scopes = []`. `rotate_refresh_token` conditions its `DELETE FROM sessions` on `refresh_token_hash = $1 AND scopes = $2` inside the same `BEGIN … COMMIT` and copies `live.session_kind` onto the inserted `retired_refresh_tokens` row. `revoke_user_sessions_by_kind` runs inside one `BEGIN … COMMIT`: `DELETE FROM sessions WHERE user_id = $1 AND session_kind = $2` and `DELETE FROM retired_refresh_tokens WHERE user_id = $1 AND session_kind = $2`, returning `sessions` rows affected (legacy rows and empty-`family_id` rows carry column default `'first_party'`, so they match `FirstParty` and are untouched by `OauthClient`). `update_session_scopes` runs `UPDATE sessions SET scopes = $1 WHERE refresh_token_hash = $2 AND family_id = $3 AND scopes = $4` (`$4` = `expected_scopes`) and reports `rows_affected == 1`.
 
+OAuth 2.1 transactions and authorization codes live in two further tables in `MIGRATIONS`:
+
+```sql
+CREATE TABLE IF NOT EXISTS oauth_auth_transactions (
+    tx_id               TEXT PRIMARY KEY,
+    state               TEXT NOT NULL,
+    upstream_provider   TEXT NOT NULL,
+    upstream_state_hash TEXT NOT NULL,
+    upstream_nonce_hash TEXT NOT NULL,
+    client_id           TEXT NOT NULL,
+    client_name         TEXT NOT NULL,
+    client_uri          TEXT,
+    logo_uri            TEXT,
+    redirect_uri        TEXT NOT NULL,
+    code_challenge      TEXT NOT NULL,
+    resource            TEXT NOT NULL,
+    requested_scopes    JSONB NOT NULL DEFAULT '[]',
+    client_state        TEXT,
+    user_id             TEXT,
+    email               TEXT,
+    display_name        TEXT,
+    nonce_hash          TEXT,
+    created_at          TIMESTAMPTZ NOT NULL,
+    expires_at          TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_auth_tx_expires_at ON oauth_auth_transactions (expires_at);
+
+CREATE TABLE IF NOT EXISTS oauth_auth_codes (
+    code_hash           TEXT PRIMARY KEY,
+    family_id           TEXT NOT NULL,
+    user_id             TEXT NOT NULL,
+    client_id           TEXT NOT NULL,
+    client_name         TEXT NOT NULL,
+    redirect_uri        TEXT NOT NULL,
+    resource            TEXT NOT NULL,
+    scopes              JSONB NOT NULL DEFAULT '[]',
+    code_challenge      TEXT NOT NULL,
+    provider            TEXT NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL,
+    expires_at          TIMESTAMPTZ NOT NULL,
+    consumed_at         TIMESTAMPTZ,
+    retain_until        TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_retain_until ON oauth_auth_codes (retain_until);
+```
+
+`approve_auth_transaction`, `deny_auth_transaction`, and `consume_authorization_code` execute inside `BEGIN … COMMIT` transactions (`SELECT … FOR UPDATE` for constant-time `nonce_hash` verification so a mismatch leaves the row intact, and atomic consume/insert). `cleanup_expired_sessions` additionally deletes from `oauth_auth_transactions WHERE expires_at < $1` and `oauth_auth_codes WHERE retain_until < $1`, folding both row counts into its return value. The `42501` privilege-degradation probe in `create_pool` also verifies that `oauth_auth_transactions` and `oauth_auth_codes` exist when DDL is denied.
+
 ## SQLite (`adapters/sqlite`)
 
 Single-file `sqlx` store with WAL mode and foreign-key enforcement; `metadata`/`claims` stored
@@ -216,12 +276,15 @@ option.
 
 As in Postgres, `sessions` carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, `audience TEXT NOT NULL DEFAULT ''`, `client_id TEXT`, `client_name TEXT`, and `scopes TEXT NOT NULL DEFAULT '[]'` (compact canonical JSON array text produced by `serde_json::to_string`, `"[]"` when empty), and `retired_refresh_tokens` carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, added by the same `pragma_table_info`-guarded idempotent `ALTER TABLE` upgrade step (`SESSION_FAMILY_COLUMNS` and a matching `retired_refresh_tokens` column guard). `rotate_refresh_token` conditions its `DELETE FROM sessions` on `refresh_token_hash = ?1 AND scopes = ?2` inside `BEGIN … COMMIT` and copies `live.session_kind` onto the inserted `retired_refresh_tokens` row. `revoke_user_sessions_by_kind` runs `DELETE FROM sessions WHERE user_id = ?1 AND session_kind = ?2` and `DELETE FROM retired_refresh_tokens WHERE user_id = ?1 AND session_kind = ?2` inside one `BEGIN … COMMIT` and returns `sessions` rows affected. `update_session_scopes` runs `UPDATE sessions SET scopes = ?1 WHERE refresh_token_hash = ?2 AND family_id = ?3 AND scopes = ?4` (`?4` = the canonical JSON text of `expected_scopes`) and reports `rows_affected == 1`.
 
+`MIGRATIONS` also creates the same `oauth_auth_transactions` and `oauth_auth_codes` tables (with `TEXT` ISO-8601 timestamps and `TEXT` JSON arrays for `requested_scopes` / `scopes`, plus the two expiry indexes). Atomic transitions (`claim_auth_transaction_for_callback`, `approve_auth_transaction`, `deny_auth_transaction`, `consume_authorization_code`) execute inside `BEGIN … COMMIT` transactions, and `cleanup_expired_sessions` sweeps both tables alongside `sessions`, `retired_refresh_tokens`, and `single_use`.
+
 ## Session-only stores
 
-- **LMDB (`adapters/lmdb`)** — embedded `heed` store with five named databases: `sessions`
+- **LMDB (`adapters/lmdb`)** — embedded `heed` store with seven named databases (`max_dbs(7)`): `sessions`
   (hash → session), `user_sessions` (user → set of hashes for revoke-all), `retired_tokens`
   (hash → retirement record), `family_index` (`{family_id}\0{hash}` → kind, for
-  `revoke_family`), and `single_use` (digest key → RFC 3339 expiry). `rotate_refresh_token` performs all of its reads and writes inside a
+  `revoke_family`), `single_use` (digest key → RFC 3339 expiry), `oauth_auth_tx`, and
+  `oauth_auth_codes` (OAuth 2.1; below). `rotate_refresh_token` performs all of its reads and writes inside a
   single `heed` write transaction, which is where its compare-and-swap condition is
   evaluated. Constructed with a path and a max map size in MB.
   `cleanup_expired_sessions` commits its deletes in fixed-size batches (256 keys per
@@ -260,6 +323,11 @@ through the same per-user index `revoke_all_user_sessions` uses (`user_sessions`
 whose session record is missing or expired, since those indexes can outlive the sessions they name.
 Both stores persist `session_kind`, `audience`, `client_id`, `client_name`, and `scopes` on every session record and `session_kind` on every retirement record: LMDB via JSON serialization of `Session` and `RetiredRefreshToken` (older records deserialize via `#[serde(default)]` as `FirstParty`, `""`, `None`, `None`, `[]`) and Valkey as hash fields on `{prefix}session:{hash}` (with `scopes` stored as a compact canonical JSON array string produced by `serde_json::to_string`; absent fields on older hashes read back with the same defaults) and `session_kind` on `{prefix}retired:{hash}` (written by `ROTATION_SCRIPT`; absent/empty reads as `"first_party"`, and any unrecognized non-empty `session_kind` on a live or retired hash surfaces as `Error::StoreError`). LMDB's `rotate_refresh_token` checks `live.scopes == replacement.scopes` inside its single write transaction before rotating, `revoke_user_sessions_by_kind` runs inside one exclusive write transaction scanning `user_sessions` (prefix `{user_id}:`) and `retired_tokens` and deleting only live and retired entries whose `session_kind` matches (plus their `user_sessions` and `family_index` filings) while returning the matching live count, and `update_session_scopes` mutates `session.scopes` inside one write transaction conditioned on `(token_hash, family_id)` and on `session.scopes == expected_scopes`. Valkey's `ROTATION_SCRIPT` checks that the live hash's `scopes` field (defaulting absent/empty to `"[]"`) equals `replacement.scopes` before swapping and stamps `session_kind` onto `{prefix}retired:{hash}`; `revoke_user_sessions_by_kind` reads `SMEMBERS {prefix}user_sessions:{user_id}`, inspects each existing `{prefix}session:{hash}` (skipping missing/expired keys so an expired key is never treated as a live `first_party` session, defaulting absent/empty `session_kind` to `FirstParty`, and failing with `Error::StoreError` on an unrecognized value), multi-key `DEL`s matching live keys, clamps `{prefix}active_sessions` by the actual deleted count, `SREM`s only matching hashes from `{prefix}user_sessions:{user_id}` (deleting the set only when `SCARD == 0`) and — when `family_id` is non-empty — from `{prefix}family:{family_id}` (dropping empty family sets), and sweeps `{prefix}retired:*` removing only records matching `(user_id, session_kind)` (defaulting absent/empty `session_kind` to `FirstParty`) plus their `{prefix}family:{family_id}` memberships (dropping empty family sets) while returning the deleted live-key count; `update_session_scopes` runs a single `EVAL`'d Lua script conditioned on `EXISTS KEYS[1]`, `HGET KEYS[1] 'family_id' == ARGV[1]`, and the `scopes` field (defaulting absent/empty to `"[]"`) equalling the canonical JSON text of `expected_scopes`; it preserves the key's TTL.
 
+OAuth 2.1 transactions and authorization codes in the session-only stores:
+
+- **LMDB (`adapters/lmdb`)** — OAuth 2.1 storage: `oauth_auth_tx` (`tx_id` → JSON `AuthTransaction`) and `oauth_auth_codes` (`code_hash` → JSON `AuthorizationCode`). Every transition, `approve_auth_transaction`, and `consume_authorization_code` runs inside a single `heed::RwTxn`. `cleanup_expired_sessions` sweeps expired entries from both databases in the existing `LMDB_CLEANUP_BATCH_SIZE` (256-key) batched write transactions.
+- **Valkey/Redis (`adapters/valkey`)** — adds JSON string keys `{prefix}oauth_tx:{tx_id}` (TTL `expires_at - now`) and `{prefix}oauth_code:{code_hash}` (TTL `retain_until - now`), enforcing the same `>= 1s` TTL floor as sessions so no immortal key is written. Conditional transitions (`claim_auth_transaction_for_callback`, `set_auth_transaction_awaiting_consent`, `approve_auth_transaction`, `deny_auth_transaction`, `consume_authorization_code`) execute as `EVAL`'d Lua scripts so read-check-write is atomic (`consume_authorization_code` updates the key's `EXPIRE` to `retain_until - now`). Both key families expire natively and do not touch `{prefix}active_sessions`.
+
 Both implement `SessionRepository` only and are selected via `[session_repository]`. Every
 session adapter stores retirement records alongside sessions and passes the session-store
 conformance suite ([02-ports-and-adapters.md](02-ports-and-adapters.md)), which is what
@@ -294,7 +362,8 @@ become span field values on any backend.
 ## Logical schema (`schemas/datamodel.schema.json`)
 
 The adapter-agnostic contract every store satisfies, defining `User`, `Session`,
-`RetiredRefreshToken`, `AuditEvent`, and `SingleUseRecord` with their required fields and
+`RetiredRefreshToken`, `AuditEvent`, `SingleUseRecord`, `AuthTransaction`, and
+`AuthorizationCode` with their required fields and
 the `status` / `severity` / `outcome` enums. It is the cross-adapter source of truth; the
 service's typed entities and [canonical-types.schema.json](canonical-types.schema.json)
 mirror it.

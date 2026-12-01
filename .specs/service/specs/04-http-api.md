@@ -17,6 +17,13 @@ startup sequence, and the domain-error-to-HTTP mapping. Lives in `crates/server/
 | GET | `/keys` | `keys` | JWKS: `{"keys":[<jwk>]}` from `KeyManager::public_jwk` |
 | GET | `/.well-known/openid-configuration` | `openid_config` | discovery document |
 | POST | `/nonce` | `nonce` | mint a single-use nonce for the direct ID-token grant; mounted only when `grants.id_token = true` |
+| GET | `/.well-known/oauth-authorization-server` | `oauth_metadata` | RFC 8414 Authorization Server metadata (`Cache-Control: public, max-age=300`); mounted only when `oauth21.enabled = true` |
+| GET | `/authorize` | `oauth_authorize` | OAuth 2.1 authorization entry: validates client, `redirect_uri`, PKCE `S256`, RFC 8707 `resource`, and `scope`, persists `AUTH_TX`, and redirects `302` to upstream IdP; mounted inside `no_store_layer` only when `oauth21.enabled = true` |
+| GET | `/callback` | `oauth_callback` | Upstream OIDC callback: redeems upstream `code`, verifies `id_token` + `nonce`, enforces registration policy, sets browser-binding consent cookie, and redirects `302` to `consent_url`; mounted inside `no_store_layer` only when `oauth21.enabled = true` |
+
+The three OAuth 2.1 routes are mounted **only** when `oauth21.enabled = true` (absent and
+returning `404` when `oauth21.enabled = false`). Like every public route they sit behind the
+per-IP throttle, access log, and concurrency guard described under Middleware stack.
 
 ### Internal (mounted for roles `admin` and `all` only when `internal_api.enabled = true`, behind Bearer auth)
 
@@ -41,8 +48,16 @@ role. When mounted they sit behind Bearer auth (see Middleware stack).
 | DELETE | `/internal/users/{id}/sessions/{sessionId}` | revoke one live session by the opaque id the list returned; `204`; 404 for an unknown or soft-deleted user, or an id that is not one of that user's live sessions |
 | DELETE | `/internal/users/{id}/sessions` | revoke live sessions of the user — all families when `session_kind` is omitted, or only families matching optional query `session_kind=first_party\|oauth_client` (preserving families of the other kind); `200 { "sessions_revoked": <n> }` (`0` when none matched); `400` (`invalid_request`) for any invalid `session_kind` value (including empty string); `404` for an unknown or soft-deleted user |
 | PATCH | `/internal/users/{id}/sessions/{sessionId}/scopes` | narrow the granted `scopes` of a live `oauth_client` session (`{ "scopes": string[] }`); `200` updated `SessionSummary`; `404` for an unknown or soft-deleted user or an id not among that user's live sessions; `400` (`invalid_request`) for a `first_party` session, malformed scope syntax, more than 64 scopes, or adding any scope not already granted; `409` (`conflict`) if concurrent rotations or narrowings exhaust the update retry budget; a body equal to the current scopes is a `200` no-op that writes and audits nothing |
+| GET | `/internal/oauth/transactions/{txId}` | return `AwaitingConsent` transaction details for the host app consent UI (`OAuthTransactionDetailsResponse`); `404` if unknown, expired, or not in `AwaitingConsent` |
+| POST | `/internal/oauth/transactions/{txId}/approve` | accept `OAuthApproveRequest`, verify consent cookie `nonce` and `approved_scopes`, pre-allocate `ses_…`, atomically consume transaction and write `AUTH_CODE`; returns `200` `OAuthApproveResponse` (`{ "session_id", "redirect_to" }`) with `Cache-Control: no-store` and `Pragma: no-cache`; `403` on nonce mismatch, `404` if unknown/expired/wrong state |
+| POST | `/internal/oauth/transactions/{txId}/deny` | accept `OAuthDenyRequest`, verify consent cookie `nonce`, atomically consume transaction, return `200` `OAuthDenyResponse` (`{ "redirect_to" }`) with `error`, optional `state`, and RFC 9207 `iss` (`Cache-Control: no-store`, `Pragma: no-cache`); `403` on nonce mismatch, `404` if unknown/expired/wrong state |
 
 `GET /internal/users/{id}/sessions` responds `200` with `{ "sessions": [SessionSummary…] }`. Each item carries `id`, `provider`, `session_kind`, `audience`, `client_id` (`null` for `first_party`), `client_name` (`null` for `first_party`), `scopes` (`[]` for `first_party`), `user_agent`, `ip_address`, optional `location` (omitted when none was recorded), `created_at`, and `expires_at`. `PATCH /internal/users/{id}/sessions/{sessionId}/scopes` returns the same `SessionSummary` object (`200`) reflecting the narrowed `scopes`, which take effect on the next refresh immediately.
+
+The three `/internal/oauth/transactions/*` routes are mounted **only** when
+`internal_api.enabled = true` **and** `oauth21.enabled = true` (absent and returning `404` when
+`oauth21.enabled = false`); they form the host-app consent seam described in
+[03-service-flows.md](03-service-flows.md) → OAuth 2.1 authorization server flows.
 
 `DELETE /internal/users/{id}/sessions/{sessionId}` revokes only that family (`204`; repeating after success or targeting another user's id is `404`). `DELETE /internal/users/{id}/sessions?session_kind=<kind>` validates `session_kind` (`first_party` or `oauth_client`) before user lookup, returning `400` (`invalid_request`) on any unrecognized or empty value without probing user existence; when valid, it revokes only live sessions (and retained retirement records) of that kind while preserving families of the other kind and returns `200 { "sessions_revoked": <n> }` (repeating or matching none returns `{ "sessions_revoked": 0 }`). Unfiltered `DELETE /internal/users/{id}/sessions` and `DELETE /internal/users/{id}` revoke every family of the user regardless of `session_kind`. Auth and other error behaviour are those of every internal route; the `404` body is the existing `not_found` error.
 
@@ -65,6 +80,9 @@ selects the flow, and a request may carry only the parameters its declared grant
 #                 [& provider_access_token=…]
 # refresh:        grant_type=refresh_token & refresh_token=…
 #                 [& resource=…] [& client_id=…] [& scope=…]
+# OAuth 2.1 code (oauth21.enabled = true; no provider):
+#                 grant_type=authorization_code & code=… & code_verifier=…
+#                 & redirect_uri=… & client_id=… & resource=…
 ```
 
 | `grant_type` | Required parameters | Optional parameters | Rejected if present |
@@ -83,6 +101,17 @@ that sent any of them now gets the rejection tabulated above on the exchange gra
 `refresh_token` gets `invalid_grant` for `client_id`, `invalid_scope` for `scope`, and
 `invalid_target` for a `resource` other than `[token].audience`. A caller that sends none of
 them sees no change.
+
+When `oauth21.enabled = false` (default), `code_verifier` is not recognised and `grant_type=authorization_code` always requires `provider` (first-party); `resource`, `client_id`, and `scope` keep their existing refresh/rejection rules. When `oauth21.enabled = true`, `POST /token` dispatches on the declared `grant_type` and — for `authorization_code` — the presence or absence of `provider`:
+
+| `grant_type` | Mode selector | Required parameters | Optional parameters | Rejected if present |
+|---|---|---|---|---|
+| `authorization_code` | `provider` present (first-party) | `provider`, `code`, `redirect_uri` | — | `id_token`, `refresh_token`, `provider_access_token`, `code_verifier`, `client_id`, `resource` (`invalid_target`), `scope` |
+| `authorization_code` | `provider` absent (OAuth 2.1) | `code`, `code_verifier`, `redirect_uri`, `client_id`, `resource` | — | `id_token`, `refresh_token`, `provider_access_token`, `scope` |
+| `id_token` | `grants.id_token = true` | `provider`, `id_token` | `provider_access_token` | `code`, `redirect_uri`, `refresh_token`, `code_verifier`, `client_id`, `resource` (`invalid_target`), `scope` |
+| `refresh_token` | first-party or OAuth 2.1 (decided by stored session kind) | `refresh_token` | `client_id`, `resource`, `scope` | `provider`, `code`, `redirect_uri`, `id_token`, `provider_access_token`, `code_verifier` |
+
+Because `/token` is already mounted inside `no_store_layer`, every OAuth 2.1 token response (success or error) carries `Cache-Control: no-store` and `Pragma: no-cache`.
 
 The client names the provider (`provider=google`), not a raw issuer URL. The handler parses
 the form into a `TokenGrant` before calling the service, so a request whose fields do not
@@ -138,6 +167,52 @@ true` — `id_token`; the document describes the grants the process actually ser
 `response_types_supported` (`code`), `subject_types_supported` (`public`), and
 `id_token_signing_alg_values_supported` populated from `KeyManager::algorithm()`.
 
+### OAuth 2.1 public endpoints
+
+#### GET /.well-known/oauth-authorization-server
+
+Mounted on the public router only when `oauth21.enabled = true`, outside `no_store_layer`, emitting `Cache-Control: public, max-age=300`. Let `issuer` be the effective OAuth 2.1 issuer (`oauth21.effective_issuer`; see [06-configuration.md](06-configuration.md) → `[oauth21]`). The same byte-identical string is the metadata `issuer`, the prefix of every advertised endpoint, the RFC 9207 `iss` redirect parameter, and the `iss` claim of `oauth_client` access JWTs, so a client's RFC 8414 §3.3 issuer comparison and RFC 9207 §2.4 `iss` comparison both succeed by construction. Returns RFC 8414 metadata (`OAuthServerMetadata`):
+
+```json
+{
+  "issuer": "<issuer>",
+  "authorization_endpoint": "<issuer>/authorize",
+  "token_endpoint": "<issuer>/token",
+  "revocation_endpoint": "<issuer>/revoke",
+  "jwks_uri": "<issuer>/keys",
+  "response_types_supported": ["code"],
+  "grant_types_supported": ["authorization_code", "refresh_token"],
+  "code_challenge_methods_supported": ["S256"],
+  "token_endpoint_auth_methods_supported": ["none"],
+  "revocation_endpoint_auth_methods_supported": ["none"],
+  "authorization_response_iss_parameter_supported": true,
+  "scopes_supported": ["..."]
+}
+```
+
+`scopes_supported` is the sorted, deduplicated union of `scopes` across all configured `[oauth21.resources.*]` entries. `revocation_endpoint_auth_methods_supported` is published explicitly because RFC 8414 §2 defaults an omitted value to `client_secret_basic`, whereas `POST /revoke` authenticates no client. The document deliberately omits `registration_endpoint` (Dynamic Client Registration is a non-goal) and never lists `plain` under `code_challenge_methods_supported`.
+
+`oidc-exchange` exposes this route at `GET /.well-known/oauth-authorization-server` (after any configured `server.base_path` strip). Root-mounted deployments whose effective `issuer` has no path component serve RFC 8414 §3 discovery directly from this route. When `issuer` contains a path component (for example `https://app.example.com/auth`), RFC 8414 §3 clients request `/.well-known/oauth-authorization-server/auth` at the origin root; reverse-proxy deployments forward or mirror that origin-root path to this route.
+
+#### GET /authorize
+
+Mounted inside `no_store_layer` (`Cache-Control: no-store`, `Pragma: no-cache`) only when `oauth21.enabled = true`. If `client_id` is missing/unresolved, the handler returns HTTP `400` with `OAuthErrorEnvelope` (`invalid_client`); if `redirect_uri` is missing or not an exact match in `client.redirect_uris`, it returns HTTP `400` (`invalid_request`). In both cases it **never redirects**. Once `client_id` and `redirect_uri` are verified, protocol validation errors redirect `302 Found` to `<redirect_uri>` with `error=<code>`, optional valid `state`, and `iss=<issuer>` (RFC 9207). Valid requests persist `AUTH_TX#{txId}` and return `302 Found` to the upstream provider's `authorization_endpoint`. Only `GET` is served; the response never renders caller-supplied input into HTML.
+
+#### GET /callback
+
+Mounted inside `no_store_layer` (`Cache-Control: no-store`, `Pragma: no-cache`) only when `oauth21.enabled = true`. Validates the upstream `state` parameter against a `PendingUpstream` transaction (missing, malformed, unknown, expired, or already claimed → direct `400 invalid_request`). On successful upstream code redemption, ID-token/nonce verification, and registration-policy check, emits:
+
+```http
+Set-Cookie: <consent_cookie_name>=<tx_nonce>; HttpOnly; Secure; SameSite=Lax; Path=<consent_cookie_path>; Max-Age=<tx_ttl_secs>
+Location: <consent_url>?tx=<txId>
+Cache-Control: no-store
+Pragma: no-cache
+```
+
+`<consent_cookie_path>` is `oauth21.effective_consent_cookie_path()`: the configured `oauth21.consent_cookie_path` when set, or the URL path component of `oauth21.consent_url` when omitted (validated as a `CookiePath` at config load and emitted verbatim per RFC 6265 §5.1.4), so deployments whose consent API sits on a sibling or sub-path receive the cookie without scoping it to `/`. Upstream errors, assertion-binding failures, and registration-policy denials consume the transaction and redirect `302 Found` to `<client_redirect_uri>` with `error=<code>`, optional `state`, and `iss=<issuer>` without setting a consent cookie.
+
+The consent cookie is a single named cookie per browser: starting a second authorization in the same browser before the first is decided overwrites the first transaction's nonce, after which the first can only expire (its `/approve` and `/deny` return `403`). The service never reads the cookie itself and cannot clear it — `/approve` and `/deny` are called server-to-server by the host application — so the host application expires it (`Max-Age=0` with the same `Path`) once a decision is submitted; an uncleared cookie is harmless because its transaction is consumed and it lapses at `Max-Age`. The cookie carries no `Domain` attribute (host-only).
+
 ## Discovery / state
 
 `AppState { service: Arc<AppService>, config: Arc<AppConfig>, rate_limiter: Arc<dyn RateLimiter> }`
@@ -184,12 +259,20 @@ the safe throttle `429`. Asserted or unknown addresses are not throttled. The ac
 method, matched path, status, safe OAuth error code, and address kind, never token/form/header
 values. It runs inside the request-id middleware's request span and therefore inherits that span
 (and its request-id correlation) for its tracing event. The semaphore-based concurrency guard
-rejects saturation with `503`.
+rejects saturation with `503`. When `oauth21.enabled = true` the OAuth 2.1 public routes
+(`/.well-known/oauth-authorization-server`, `/authorize`, `/callback`) are public routes in this
+sense, so a throttled `/authorize` returns `429 slow_down` before any resolver call or store
+write.
 
 One layer is route-scoped rather than router-wide: **cache control**
 (`middleware/cache_control.rs`) is mounted on the merged credential group (`/token`,
 `/revoke` inside `public_routes`) and stamps `Cache-Control: no-store` / `Pragma: no-cache`
-onto every response that group produces — see the `POST /token request` section.
+onto every response that group produces — see the `POST /token request` section. When
+`oauth21.enabled = true`, `/authorize` and `/callback` join `/token` and `/revoke` inside the
+public `no_store_layer` group, and `/internal/oauth/transactions/{txId}/approve` and
+`/internal/oauth/transactions/{txId}/deny` mount inside `no_store_layer` on the internal router.
+`/.well-known/oauth-authorization-server` sits outside `no_store_layer` alongside `/keys` and
+`/.well-known/openid-configuration` and emits `Cache-Control: public, max-age=300`.
 
 Internal routes mount only when `internal_api.enabled = true` and the role is `admin` or
 `all`; with the flag false no internal routes are mounted regardless of role, so an
@@ -206,9 +289,9 @@ adapters the bootstrap builds:
 
 | Role | Routes | Adapters built |
 |---|---|---|
-| `exchange` | public + `/health` | user repo, session repo, key manager, providers, audit; user-sync → noop |
-| `admin` | `/internal/*` (only when `internal_api.enabled = true`) + `/health` | user repo, session repo, audit, user-sync; key manager → noop, no providers |
-| `all` | all of the above (`/internal/*` only when `internal_api.enabled = true`) | all |
+| `exchange` | public + `/health`; the public OAuth 2.1 routes (`/.well-known/oauth-authorization-server`, `/authorize`, `/callback`) when `oauth21.enabled = true` | user repo, session repo, key manager, providers, audit; client resolver → `StaticClientResolver` (`NoopClientResolver` when `oauth21.enabled = false`); user-sync → noop |
+| `admin` | `/internal/*` (only when `internal_api.enabled = true`; `/internal/oauth/transactions/*` only when `oauth21.enabled = true` as well) + `/health` | user repo, session repo, audit, user-sync; key manager → noop, client resolver → `NoopClientResolver`, no providers (`AuthTransaction` carries the snapshotted client metadata) |
+| `all` | all of the above: public OAuth 2.1 routes on the public listener and internal OAuth 2.1 routes on the admin listener when both flags are enabled | all |
 
 This lets the latency-sensitive public exchange path and the low-traffic admin path scale and
 be network-isolated independently from one binary.
@@ -270,6 +353,7 @@ beyond RFC 6749 §5.2 (`not_found`) use the same shape:
 | `InvalidRequest`, `UnknownProvider` | 400 | `invalid_request` |
 | `InvalidTarget` | 400 | `invalid_target` |
 | `InvalidScope` | 400 | `invalid_scope` |
+| `InvalidClient` | 400 | `invalid_client` |
 | `AccessDenied`, `UserSuspended` | 403 | `access_denied` |
 | `Unauthorized` | 401 | `unauthorized` |
 | `UnsupportedGrantType` | 400 | `unsupported_grant_type` |
@@ -300,6 +384,10 @@ RFC 6749 §5.2 makes `error_description` optional and developer-facing, so gener
 breaks no conformance.
 A `429` carries `Retry-After` in seconds for the remainder of the current fixed window.
 `slow_down` is RFC 8628 §3.5's token-endpoint rate-limit code.
+
+`InvalidClient` carries the fixed static `client_description()` string `"client authentication or identification failed"` and never echoes caller input. It maps to `400` rather than RFC 6749 §5.2's `401` because no client authentication scheme is offered (every client is public), so there is no `WWW-Authenticate` challenge to return.
+
+These mappings govern direct responses only. Errors delivered to a client by redirect (`/authorize` phase 2, `/callback`, and the `/deny` `redirect_to`) carry the RFC 6749 §4.1.2.1 / RFC 8707 §2 `error` query values `invalid_request`, `unsupported_response_type`, `access_denied`, `invalid_scope`, `invalid_target`, `server_error`, and `temporarily_unavailable`, which are query-parameter values and not members of `OAuthErrorEnvelope`.
 
 
 ## Assumptions and open questions

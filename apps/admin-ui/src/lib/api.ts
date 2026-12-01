@@ -7,7 +7,7 @@
 import { env } from "#lib/server/env";
 
 import { requestViaTls } from "./tls-transport";
-import type { ClaimsMap, NarrowSessionScopesRequest, NewUser, SessionKind, SessionList, SessionSummary, SessionsRevokedResponse, Stats, User, UserPage, UserPatch } from "./types";
+import type { ClaimsMap, NarrowSessionScopesRequest, NewUser, OAuthApproveRequest, OAuthApproveResponse, OAuthDenyRequest, OAuthDenyResponse, OAuthTransactionDetailsResponse, SessionKind, SessionList, SessionSummary, SessionsRevokedResponse, Stats, User, UserPage, UserPatch } from "./types";
 
 /** The documented default is the admin listener, not the public one. */
 const INTERNAL_API_URL = env.INTERNAL_API_URL || "http://localhost:8081";
@@ -115,6 +115,16 @@ async function assertOk(response: Response): Promise<void> {
   throw new InternalApiError(response.status, code, description);
 }
 
+export async function approveOAuthTransaction(txId: string, body: OAuthApproveRequest): Promise<OAuthApproveResponse> {
+  const target = `/internal/oauth/transactions/${encodeURIComponent(txId)}/approve`;
+  const init: RequestInit = {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+  return (await request(target, init)) as OAuthApproveResponse;
+}
+
 export async function clearClaims(id: string): Promise<void> {
   const target = `/internal/users/${encodeURIComponent(id)}/claims`;
   const init: RequestInit = { method: "DELETE" };
@@ -135,6 +145,21 @@ export async function deleteUser(id: string): Promise<void> {
   const target = `/internal/users/${encodeURIComponent(id)}`;
   const init: RequestInit = { method: "DELETE" };
   await request(target, init);
+}
+
+export async function denyOAuthTransaction(txId: string, body: OAuthDenyRequest): Promise<OAuthDenyResponse> {
+  const target = `/internal/oauth/transactions/${encodeURIComponent(txId)}/deny`;
+  const init: RequestInit = {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+  return (await request(target, init)) as OAuthDenyResponse;
+}
+
+export async function getOAuthTransaction(txId: string): Promise<OAuthTransactionDetailsResponse> {
+  const target = `/internal/oauth/transactions/${encodeURIComponent(txId)}`;
+  return (await request(target)) as OAuthTransactionDetailsResponse;
 }
 
 export async function getStats(): Promise<Stats> {

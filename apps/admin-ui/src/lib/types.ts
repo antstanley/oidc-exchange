@@ -82,6 +82,45 @@ export interface OperatorPrincipal {
   id: string;
   mechanism: OperatorAuthMechanism;
 }
+export interface OAuthTransactionDetailsResponse {
+  tx_id: string;
+  /** The user the upstream login authenticated. */
+  user_id: string;
+  email?: string | null;
+  display_name?: string | null;
+  client_id: string;
+  client_name: string;
+  client_uri?: string | null;
+  logo_uri?: string | null;
+  /** The RFC 8707 resource URI the client asked for. */
+  resource: string;
+  /** Scopes the client named at /authorize; [] when it sent no scope. */
+  requested_scopes: Array<string>;
+  /** SHA-256 hex of the consent cookie value bound to this transaction. */
+  nonce_hash: string;
+  expires_at: string;
+}
+export interface OAuthApproveRequest {
+  nonce: string;
+  approved_scopes: Array<string>;
+}
+export interface OAuthApproveResponse {
+  /** The opaque id of the session the code will create; the same id listUserSessions returns and revokeUserSession accepts. */
+  session_id: string;
+  /** Client redirect_uri carrying code, optional state, and iss; send the browser here. */
+  redirect_to: string;
+}
+export type OAuthDenyError = "access_denied" | "invalid_scope" | "server_error" | "temporarily_unavailable";
+export interface OAuthDenyRequest {
+  nonce: string;
+  error?: OAuthDenyError;
+  /** Printable ASCII excluding the double quote and backslash. */
+  error_description?: string | null;
+}
+export interface OAuthDenyResponse {
+  /** Client redirect_uri carrying error, optional error_description, optional state, and iss; send the browser here. */
+  redirect_to: string;
+}
 export interface ErrorResponse {
   error: string;
   error_description?: string;

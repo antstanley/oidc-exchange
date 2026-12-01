@@ -40,8 +40,11 @@ subtly wrong when rolled by hand.
 
 ## Non-goals
 
-- Hosting login pages, managing passwords, or running a full OAuth 2.0 authorization server.
-  Authentication is delegated entirely to upstream providers.
+- Hosting login pages, managing passwords, or rendering interactive consent HTML.
+  Authentication is delegated to upstream OIDC providers, and in the opt-in OAuth 2.1
+  Authorization Server mode (`[oauth21].enabled = true`), policy checks and interactive
+  consent are delegated to the host application through the internal API. Dynamic Client
+  Registration (RFC 7591) is not supported.
 - Config hot-reload (restart to apply) and a token introspection endpoint (downstream
   verifies via JWKS).
 - A globally coordinated rate limit. The service bounds attempts per process; a shared
@@ -69,7 +72,7 @@ operator ──Bearer secret──► /internal/* (user CRUD, claims, stats)  �
 | Page | Covers |
 |---|---|
 | [01-domain-model.md](01-domain-model.md) | Entities, IDs, lifecycles: User, Session, AuditEvent, token/claims types |
-| [02-ports-and-adapters.md](02-ports-and-adapters.md) | The seven port traits and every adapter that implements them |
+| [02-ports-and-adapters.md](02-ports-and-adapters.md) | The eight port traits and every adapter that implements them |
 | [03-service-flows.md](03-service-flows.md) | Exchange, refresh, revoke, admin, custom-claims and audit-blocking logic |
 | [04-http-api.md](04-http-api.md) | Routes, middleware, roles, bootstrap, error mapping |
 | [05-provider-system.md](05-provider-system.md) | Provider tiers, the OIDC and Apple providers, the registry |
@@ -82,7 +85,7 @@ operator ──Bearer secret──► /internal/* (user CRUD, claims, stats)  �
 
 | Crate | Role |
 |---|---|
-| `crates/core` | Domain types, the seven port traits, `AppService` orchestration, config, errors |
+| `crates/core` | Domain types, the eight port traits, `AppService` orchestration, config, errors |
 | `crates/adapters` | DynamoDB / Postgres / SQLite / LMDB / Valkey storage, KMS / local / noop keys, stdout / SQS / noop audit, standard OIDC provider, webhook sync, shared OIDC utilities |
 | `crates/providers` | Apple identity provider |
 | `crates/server` | axum routes, middleware, telemetry init, bootstrap (config + adapter wiring + Lambda detection) |
@@ -98,6 +101,7 @@ operator ──Bearer secret──► /internal/* (user CRUD, claims, stats)  �
 | Custom claims (config templates + per-user) | Yes | restricted template language |
 | Internal admin API (users, claims, stats) | Yes | shared-secret auth |
 | Service roles (`all`/`exchange`/`admin`) | Yes | conditional route + adapter wiring |
+| OAuth 2.1 Authorization Server (`/authorize`, `/callback`, PKCE, RFC 8414/8707/9207) | Yes (opt-in) | `crates/core/src/service/oauth21.rs`; off by default (`oauth21.enabled = false`), delegates login to `[providers.*]` and consent to the host app over `/internal/oauth/transactions/*` |
 | Standard OIDC provider, Apple provider | Yes | `crates/adapters/oidc`, `crates/providers/apple` |
 | atproto / non-OIDC provider | No | named in docs and the `IdentityProvider` doc comment only; no implementation exists |
 | Rate limiting (per-IP / per-subject / per-provider, in-process) | Yes | `crates/server/src/middleware/throttle.rs`; per process, not global |

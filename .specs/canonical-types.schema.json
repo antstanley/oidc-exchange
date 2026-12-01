@@ -134,6 +134,7 @@
             "invalid_grant",
             "invalid_token",
             "invalid_request",
+            "invalid_client",
             "invalid_target",
             "invalid_scope",
             "access_denied",

@@ -15,6 +15,11 @@ oidc-exchange provides public endpoints for token operations and internal endpoi
 | GET | `/.well-known/openid-configuration` | OpenID Connect discovery document |
 | GET | `/health` | Health check |
 | POST | `/nonce` | Mint a single-use nonce for the direct ID-token grant (only when `[grants] id_token = true`) |
+| GET | `/.well-known/oauth-authorization-server` | RFC 8414 Authorization Server metadata (only when `oauth21.enabled = true`) |
+| GET | `/authorize` | OAuth 2.1 authorization request (only when `oauth21.enabled = true`) |
+| GET | `/callback` | Upstream provider callback for OAuth 2.1 authorization (only when `oauth21.enabled = true`) |
+
+The three OAuth 2.1 routes are not mounted, and return `404`, unless the [OAuth 2.1 Authorization Server](/guides/configuration/#oauth-21-authorization-server) is enabled. Like every public route they sit behind the per-IP rate limit.
 
 ### POST /token (authorization code exchange)
 
@@ -39,7 +44,9 @@ grant_type=authorization_code
 | `provider` | Yes | Provider name as configured (e.g., `google`, `apple`) |
 | `redirect_uri` | Yes | The redirect URI used in the original authorization request |
 
-The exchange grants always create a first-party session bound to `[token].audience`. A `resource` parameter on either exchange grant is rejected with `invalid_target`; `client_id` or `scope` is rejected with `invalid_request`.
+The exchange grants always create a first-party session bound to `[token].audience`. A `resource` parameter on either exchange grant is rejected with `invalid_target`; `client_id`, `scope`, or `code_verifier` is rejected with `invalid_request`.
+
+When `oauth21.enabled = true`, an `authorization_code` request **without** `provider` is the [OAuth 2.1 authorization code grant](#post-token-oauth-21-authorization-code) instead. With `provider` present it is always this first-party grant.
 
 **Response (200 OK):**
 
@@ -92,6 +99,51 @@ By default (`[token] refresh_rotation = true`), each refresh rotates the token: 
 Each session is bound for its whole life to one audience: first-party sessions to `[token].audience`, OAuth client sessions to one [`[oauth21.resources.<name>]`](/guides/configuration/#oauth-21-resource-profiles) URI. A refresh can never switch audience, and a failed binding check rotates nothing. Every access token carries a single `aud` string. Tokens for an OAuth client session also carry `client_id`, a `ses_…` `sid`, and a space-delimited `scope` when any scopes are granted; the refresh response then includes the same `scope` field. A `scope` parameter narrows only the returned access token; the session keeps its granted scopes.
 
 **Compatibility:** `resource`, `client_id`, and `scope` were previously ignored on every grant. A first-party caller that sends any of them is now rejected: on the exchange grants as described above, and on `refresh_token` with `invalid_grant` (`client_id`), `invalid_scope` (`scope`), or `invalid_target` (a `resource` other than `[token].audience`). Callers that send none of them see no change.
+
+### POST /token (OAuth 2.1 authorization code)
+
+Served only when `oauth21.enabled = true`. Redeems an authorization code issued through [`GET /authorize`](#get-authorize) and the host application's consent decision. Every OAuth 2.1 client is a public client (`token_endpoint_auth_method = "none"`): no client secret is accepted, an `Authorization` header is ignored, and the PKCE `code_verifier` is the proof of possession.
+
+**Request:**
+
+```
+POST /token
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code
+&code=AUTHORIZATION_CODE
+&code_verifier=PKCE_CODE_VERIFIER
+&redirect_uri=http://127.0.0.1:8765/callback
+&client_id=claude-desktop
+&resource=https://mcp.example.com
+```
+
+| Parameter | Required | Description |
+|---|---|---|
+| `grant_type` | Yes | Must be `authorization_code` |
+| `code` | Yes | The authorization code from the redirect |
+| `code_verifier` | Yes | PKCE verifier (43–128 characters from `[A-Za-z0-9._~-]`) whose `S256` hash equals the `code_challenge` sent to `/authorize` |
+| `redirect_uri` | Yes | The same `redirect_uri` sent to `/authorize` |
+| `client_id` | Yes | The client the code was issued to |
+| `resource` | Yes | The RFC 8707 resource the code was issued for; must equal a configured `[oauth21.resources.<name>].uri` (otherwise `invalid_target`) |
+
+`provider`, `id_token`, `refresh_token`, `provider_access_token`, and `scope` are rejected on this grant.
+
+**Response (200 OK):**
+
+```json
+{
+  "access_token": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsImtpZCI6ImtleS0xIn0...",
+  "refresh_token": "dGhpcyBpcyBhIHJlZnJlc2ggdG9rZW4...",
+  "token_type": "Bearer",
+  "expires_in": 900,
+  "scope": "mcp:read mcp:write"
+}
+```
+
+`scope` lists the scopes the host application approved and is omitted when none were. The access token's `iss` is the effective OAuth 2.1 issuer, `aud` is the `resource`, `sid` is the `ses_…` id returned by `/approve`, and it carries `client_id` and `scope`. The new session is an `oauth_client` session; refresh it with `client_id` as described under [POST /token (refresh)](#post-token-refresh). If `oauth21.enabled` is later set to `false`, those sessions stop refreshing (`invalid_token`) but are kept.
+
+Codes are single-use and expire after `oauth21.auth_code_ttl` (default 60 seconds). The code is consumed before the verifier and the other parameters are checked, so a failed redemption burns it. Presenting an already-redeemed code returns `invalid_grant` and revokes the session family that the first redemption created, recording an `oauth_code_replay_detected` audit event. Every response from `/token` carries `Cache-Control: no-store` and `Pragma: no-cache`.
 
 ### POST /token (direct ID-token assertion)
 
@@ -198,6 +250,80 @@ The `id_token_signing_alg_values_supported` field contains the configured key ma
 
 The endpoint returns `200 OK` if the service is running. It does not require authentication.
 
+### GET /.well-known/oauth-authorization-server
+
+RFC 8414 metadata for the OAuth 2.1 Authorization Server, served with `Cache-Control: public, max-age=300`. `<issuer>` is the effective OAuth 2.1 issuer (`oauth21.issuer`, or `server.issuer` when unset, with any trailing `/` removed). The same string is used as the RFC 9207 `iss` redirect parameter and as the `iss` claim of OAuth client access tokens.
+
+**Response (200 OK):**
+
+```json
+{
+  "issuer": "https://auth.example.com",
+  "authorization_endpoint": "https://auth.example.com/authorize",
+  "token_endpoint": "https://auth.example.com/token",
+  "revocation_endpoint": "https://auth.example.com/revoke",
+  "jwks_uri": "https://auth.example.com/keys",
+  "response_types_supported": ["code"],
+  "grant_types_supported": ["authorization_code", "refresh_token"],
+  "code_challenge_methods_supported": ["S256"],
+  "token_endpoint_auth_methods_supported": ["none"],
+  "revocation_endpoint_auth_methods_supported": ["none"],
+  "authorization_response_iss_parameter_supported": true,
+  "scopes_supported": ["mcp:read", "mcp:write"]
+}
+```
+
+`scopes_supported` is the sorted union of every `[oauth21.resources.<name>].scopes`. There is no `registration_endpoint`: Dynamic Client Registration is not supported. If the issuer has a path component (for example `https://app.example.com/auth`), RFC 8414 clients request `/.well-known/oauth-authorization-server/auth` at the origin root; forward that path to this route at your reverse proxy.
+
+### GET /authorize
+
+Starts an OAuth 2.1 authorization for a client registered under `[oauth21.clients.<name>]`, then redirects the browser to the upstream provider named by `oauth21.upstream_provider`.
+
+```
+GET /authorize?response_type=code
+  &client_id=claude-desktop
+  &redirect_uri=http://127.0.0.1:8765/callback
+  &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+  &code_challenge_method=S256
+  &resource=https://mcp.example.com
+  &scope=mcp:read%20mcp:write
+  &state=af0ifjsldkj
+```
+
+| Parameter | Required | Description |
+|---|---|---|
+| `client_id` | Yes | A configured client's `client_id` (at most 2048 bytes) |
+| `redirect_uri` | Yes | Must equal one of the client's `redirect_uris` exactly, byte for byte (no normalization of case, ports, trailing slashes, or encoding) |
+| `response_type` | Yes | Must be `code` |
+| `code_challenge` | Yes | PKCE `S256` challenge: exactly 43 base64url characters |
+| `code_challenge_method` | Yes | Must be `S256`; `plain` is not supported and there is no default |
+| `resource` | Yes | RFC 8707 resource indicator; must equal a configured `[oauth21.resources.<name>].uri` |
+| `scope` | No | Space-delimited scopes, each from that resource's `scopes` |
+| `state` | No | Opaque client value echoed on the redirect back (at most 1024 bytes, no control characters) |
+
+Each parameter may appear only once; unrecognized parameters are ignored. Errors are reported in one of two ways:
+
+- **Direct `400`, never a redirect**, while the client and redirect are unverified: an unknown or missing `client_id` returns `invalid_client`; a missing or non-matching `redirect_uri` (or a duplicated `client_id` / `redirect_uri`, or one over 2048 bytes) returns `invalid_request`.
+- **Redirect to the verified `redirect_uri`** for every later problem, with `error`, the client's `state` when it was valid, and `iss=<issuer>` (RFC 9207): `unsupported_response_type`, `invalid_request` (PKCE or `state` problems), `invalid_target` (`resource`), or `invalid_scope`.
+
+A valid request stores a short-lived transaction (`oauth21.tx_ttl`) and answers `302 Found` to the upstream provider. Responses carry `Cache-Control: no-store` and `Pragma: no-cache`.
+
+### GET /callback
+
+The upstream provider's redirect target; register `oauth21.upstream_redirect_uri` with the provider and route it here. An unknown, expired, reused, or malformed `state` returns a direct `400 invalid_request`. Otherwise the service redeems the upstream code, verifies the ID token and its nonce, and applies the [registration policy](/guides/configuration/) and user status checks exactly as the first-party exchange does. On success it binds the browser and hands it to your consent page:
+
+```http
+HTTP/1.1 302 Found
+Set-Cookie: oidc_exchange_oauth_tx=<tx_nonce>; HttpOnly; Secure; SameSite=Lax; Path=/oauth/consent; Max-Age=600
+Location: https://auth.example.com/oauth/consent?tx=tx_01jd9w6y0m8p7r2c4v5x3k1n9q
+Cache-Control: no-store
+Pragma: no-cache
+```
+
+The cookie name is `oauth21.consent_cookie_name`, its `Path` is `oauth21.consent_cookie_path` (or the path of `consent_url` when unset), and its `Max-Age` is `oauth21.tx_ttl`. It has no `Domain` attribute, so your consent page must be served on the same host as `/callback`.
+
+Failures after the `state` check consume the transaction and redirect to the client's `redirect_uri` with `error`, `state`, and `iss`, and set no cookie: `access_denied` when the user cancelled at the provider, is suspended, or is refused by registration policy; `temporarily_unavailable` when rate-limited; `server_error` otherwise. Upstream error details are never forwarded.
+
 ## Internal endpoints
 
 Internal endpoints provide user CRUD, session listing and revocation, and claims management. They are served on a dedicated admin listener (default `127.0.0.1:8081`), and are mounted only when `server.role` is `admin` or `all` and `internal_api.enabled = true`; with either condition unmet, no `/internal/*` routes exist. All internal routes require authentication.
@@ -240,6 +366,11 @@ shared_secret = "${INTERNAL_API_SECRET}"
 | PUT | `/internal/users/{id}/claims` | Replace all of a user's private claims |
 | PATCH | `/internal/users/{id}/claims` | Merge into a user's private claims |
 | DELETE | `/internal/users/{id}/claims` | Clear all of a user's private claims |
+| GET | `/internal/oauth/transactions/{txId}` | Consent details for a pending OAuth 2.1 authorization |
+| POST | `/internal/oauth/transactions/{txId}/approve` | Approve a pending authorization; returns `{ "session_id", "redirect_to" }` |
+| POST | `/internal/oauth/transactions/{txId}/deny` | Deny a pending authorization; returns `{ "redirect_to" }` |
+
+The three `/internal/oauth/transactions/*` routes are mounted only when `oauth21.enabled = true` as well as `internal_api.enabled = true`.
 
 ### GET /internal/users/{id}/sessions
 
@@ -292,6 +423,66 @@ soft-deleted user or an id that is not one of that user's live sessions; `409 co
 concurrent refreshes or narrowings keep winning the race. A successful change records an
 operator-attributed `SessionScopesNarrowed` audit event with the previous, new, and removed
 scopes.
+
+### OAuth 2.1 consent
+
+In OAuth 2.1 mode oidc-exchange authenticates the user upstream but renders no consent screen. Your application (the host app) decides whether to grant access, through these steps:
+
+1. The client opens `GET /authorize`; the user signs in at the upstream provider.
+2. `GET /callback` sets the consent cookie and redirects the browser to `consent_url?tx=<txId>`.
+3. Your consent page's backend calls `GET /internal/oauth/transactions/{txId}` and shows the user who is asking (`client_name`, `client_uri`, `logo_uri`), for which `resource`, and with which `requested_scopes`. Optionally check that the SHA-256 hex of the cookie value equals `nonce_hash`.
+4. The user decides. Submit the decision with a `POST` from your consent page; your backend calls `/approve` or `/deny`, passing the cookie value as `nonce`. Record the returned `session_id` if you want to track or revoke the grant later.
+5. Expire the consent cookie (`Max-Age=0` with the same `Path`) and redirect the browser to the returned `redirect_to`. The client then redeems the code at [`POST /token`](#post-token-oauth-21-authorization-code).
+
+The cookie value is what ties a decision to the browser that completed the sign-in, so read it only from the request your consent page receives. Because the cookie is `SameSite=Lax`, it is not sent on cross-site `POST`s; triggering a decision from a `GET` gives up that CSRF protection. oidc-exchange never reads or clears the cookie itself. One authorization per browser can be pending at a time: a second `/callback` overwrites the cookie, and the first transaction then answers `403` until it expires.
+
+#### GET /internal/oauth/transactions/{txId}
+
+Returns `404` unless the transaction exists, has not expired, and is awaiting consent. Read-only and not audited.
+
+```json
+{
+  "tx_id": "tx_01jd9w6y0m8p7r2c4v5x3k1n9q",
+  "user_id": "usr_01jd9w5f2a3b4c5d6e7f8g9h0j",
+  "email": "user@example.com",
+  "display_name": "Jane Doe",
+  "client_id": "claude-desktop",
+  "client_name": "Claude Desktop",
+  "client_uri": "https://claude.ai",
+  "logo_uri": "https://claude.ai/icon.png",
+  "resource": "https://mcp.example.com",
+  "requested_scopes": ["mcp:read", "mcp:write"],
+  "nonce_hash": "3b4c…",
+  "expires_at": "2026-12-01T10:10:00Z"
+}
+```
+
+#### POST /internal/oauth/transactions/{txId}/approve
+
+```json
+{ "nonce": "<consent cookie value>", "approved_scopes": ["mcp:read"] }
+```
+
+`approved_scopes` (at most 64) must be scopes of the transaction's resource profile. It may narrow the request, add resource scopes the client did not name, or be `[]` for an audience-only grant; the client learns the result from `scope` in the token response. On success the transaction is consumed, a single-use code is stored, and the response is:
+
+```json
+{
+  "session_id": "ses_q7Hn2v0kLm3pX9sT4wYb1A",
+  "redirect_to": "http://127.0.0.1:8765/callback?code=…&state=af0ifjsldkj&iss=https%3A%2F%2Fauth.example.com"
+}
+```
+
+`session_id` is the id the resulting session will have in `GET /internal/users/{id}/sessions` and can be revoked with `DELETE /internal/users/{id}/sessions/{sessionId}`. Errors: `400 invalid_request` for an unknown scope or more than 64; `403 access_denied` when `nonce` does not match (the transaction stays pending); `404` when the transaction is unknown, expired, or not awaiting consent.
+
+#### POST /internal/oauth/transactions/{txId}/deny
+
+```json
+{ "nonce": "<consent cookie value>", "error": "access_denied", "error_description": "User declined" }
+```
+
+`error` is optional (default `access_denied`) and may be `access_denied`, `invalid_scope`, `server_error`, or `temporarily_unavailable`. `error_description` is optional: at most 256 printable ASCII characters, excluding `"` and `\`. On success the transaction is consumed and the response is `{ "redirect_to": "<redirect_uri>?error=access_denied&error_description=…&state=…&iss=…" }`. Errors match `/approve`.
+
+Both decision routes respond with `Cache-Control: no-store` and `Pragma: no-cache`, and record operator-attributed `oauth_consent_approved` / `oauth_consent_denied` audit events. With `audit.durability = "enforce"`, an approval whose audit event cannot be written returns an error and its code is never released.
 
 ### POST /internal/users
 
@@ -366,7 +557,8 @@ All error responses follow the OAuth 2.0 error format (RFC 6749 Section 5.2):
 |---|---|---|
 | `invalid_grant` | 400 | Expired or invalid authorization code or refresh token |
 | `invalid_request` | 400 | Missing required parameter or unknown provider |
-| `invalid_target` | 400 | `resource` sent on an exchange grant, or on refresh a `resource` that does not match the session's audience (or whose resource profile was removed) |
+| `invalid_client` | 400 | OAuth 2.1: unknown or missing `client_id` at `/authorize` |
+| `invalid_target` | 400 | `resource` sent on a first-party exchange grant, an OAuth 2.1 `resource` that is not a configured resource URI, or on refresh a `resource` that does not match the session's audience (or whose resource profile was removed) |
 | `invalid_scope` | 400 | `scope` on refresh is malformed or exceeds the session's granted scopes |
 | `unsupported_grant_type` | 400 | Unknown or empty `grant_type`, or an `id_token` field when the direct grant is disabled |
 | `invalid_token` | 401 | Malformed or expired token |
@@ -376,3 +568,5 @@ All error responses follow the OAuth 2.0 error format (RFC 6749 Section 5.2):
 | `server_error` | 500/502/504 | Internal failure, provider error, or provider timeout |
 
 For `server_error` responses, the service logs details internally and returns a generic message to the client.
+
+`invalid_client` is `400` rather than RFC 6749's `401` because every OAuth 2.1 client is public, so there is no client authentication to challenge. Errors that `/authorize`, `/callback`, and `/deny` deliver to an OAuth 2.1 client by redirect are query parameters on the client's `redirect_uri` (`error`, optional `state`, and `iss`), not JSON bodies.
