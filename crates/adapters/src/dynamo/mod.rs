@@ -5138,7 +5138,7 @@ mod tests {
     /// `AUTH_CODE#` items itself. Own table, so concurrent ignored runs and
     /// re-runs cannot collide.
     #[tokio::test]
-    #[ignore] // Requires DynamoDB Local: docker run -p 8000:8000 amazon/dynamodb-local
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn dynamo_oauth21_store_meets_oa1_through_oa6() {
         let table_name = "oidc-exchange-test-oauth21-conformance";
         let client = create_test_client().await;
