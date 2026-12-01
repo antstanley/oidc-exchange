@@ -273,11 +273,11 @@ RFC 8414 metadata for the OAuth 2.1 Authorization Server, served with `Cache-Con
 }
 ```
 
-`scopes_supported` is the sorted union of every `[oauth21.resources.<name>].scopes`. There is no `registration_endpoint`: Dynamic Client Registration is not supported. If the issuer has a path component (for example `https://app.example.com/auth`), RFC 8414 clients request `/.well-known/oauth-authorization-server/auth` at the origin root; forward that path to this route at your reverse proxy.
+`scopes_supported` is the sorted union of every `[oauth21.resources.<name>].scopes`. When [`[oauth21.cimd]`](/guides/configuration/#client-id-metadata-documents) is enabled the document also includes `"client_id_metadata_document_supported": true`; when it is disabled (the default) the member is omitted. There is no `registration_endpoint`: Dynamic Client Registration is not supported. If the issuer has a path component (for example `https://app.example.com/auth`), RFC 8414 clients request `/.well-known/oauth-authorization-server/auth` at the origin root; forward that path to this route at your reverse proxy.
 
 ### GET /authorize
 
-Starts an OAuth 2.1 authorization for a client registered under `[oauth21.clients.<name>]`, then redirects the browser to the upstream provider named by `oauth21.upstream_provider`.
+Starts an OAuth 2.1 authorization for a client registered under `[oauth21.clients.<name>]` (or, with `[oauth21.cimd]` enabled, a client identified by a Client ID Metadata Document URL), then redirects the browser to the upstream provider named by `oauth21.upstream_provider`.
 
 ```
 GET /authorize?response_type=code
@@ -292,8 +292,8 @@ GET /authorize?response_type=code
 
 | Parameter | Required | Description |
 |---|---|---|
-| `client_id` | Yes | A configured client's `client_id` (at most 2048 bytes) |
-| `redirect_uri` | Yes | Must equal one of the client's `redirect_uris` exactly, byte for byte (no normalization of case, ports, trailing slashes, or encoding) |
+| `client_id` | Yes | A configured client's `client_id`, or a CIMD metadata document URL (at most 2048 bytes) |
+| `redirect_uri` | Yes | Must equal one of the client's `redirect_uris` exactly, byte for byte (no normalization of case, ports, trailing slashes, or encoding). For CIMD clients only, a registered `http://127.0.0.1` or `http://[::1]` URI matches on any port |
 | `response_type` | Yes | Must be `code` |
 | `code_challenge` | Yes | PKCE `S256` challenge: exactly 43 base64url characters |
 | `code_challenge_method` | Yes | Must be `S256`; `plain` is not supported and there is no default |
@@ -307,6 +307,30 @@ Each parameter may appear only once; unrecognized parameters are ignored. Errors
 - **Redirect to the verified `redirect_uri`** for every later problem, with `error`, the client's `state` when it was valid, and `iss=<issuer>` (RFC 9207): `unsupported_response_type`, `invalid_request` (PKCE or `state` problems), `invalid_target` (`resource`), or `invalid_scope`.
 
 A valid request stores a short-lived transaction (`oauth21.tx_ttl`) and answers `302 Found` to the upstream provider. Responses carry `Cache-Control: no-store` and `Pragma: no-cache`.
+
+#### CIMD clients
+
+With [`[oauth21.cimd]`](/guides/configuration/#client-id-metadata-documents) enabled, a `client_id` that is not a configured `[oauth21.clients.*]` entry and contains `://` is treated as the URL of a Client ID Metadata Document:
+
+```
+GET /authorize?response_type=code
+  &client_id=https://claude.ai/oauth/client-metadata.json
+  &redirect_uri=http://127.0.0.1:54321/callback
+  &...
+```
+
+The service fetches the document over HTTPS (or serves it from its cache), checks that its `client_id` equals the URL and that it describes a public client, and uses its `client_name`, `client_uri`, `logo_uri`, and `redirect_uris` as it would a static client's. Static clients are always matched first and never fetched.
+
+Every CIMD failure, whether an invalid or blocked URL, a timeout, an oversized or malformed document, a non-`200` or redirect response, or a `redirect_uri` the document does not list, returns the same direct response, never a redirect:
+
+```http
+HTTP/1.1 400 Bad Request
+Content-Type: application/json
+
+{"error":"invalid_client","error_description":"client authentication or identification failed"}
+```
+
+Note that a non-matching `redirect_uri` is `invalid_client` for a CIMD client, where a static client gets `invalid_request`. Each refusal also records a `cimd_fetch_rejected` audit event (`warning`) whose `detail.reason` is one of `ssrf_blocked`, `invalid_url`, `timeout`, `oversized`, `fetch_failed`, `invalid_content_type`, `invalid_json`, `client_id_mismatch`, `redirect_uri_mismatch`, or `unsupported_auth_method`, and whose `detail.client_id` is the requested URL (cleaned and capped at 256 characters). Upstream response bodies and resolved IP addresses are never returned or recorded. `POST /token` never fetches metadata: it checks `client_id` and `redirect_uri` against the stored authorization code.
 
 ### GET /callback
 
@@ -557,7 +581,7 @@ All error responses follow the OAuth 2.0 error format (RFC 6749 Section 5.2):
 |---|---|---|
 | `invalid_grant` | 400 | Expired or invalid authorization code or refresh token |
 | `invalid_request` | 400 | Missing required parameter or unknown provider |
-| `invalid_client` | 400 | OAuth 2.1: unknown or missing `client_id` at `/authorize` |
+| `invalid_client` | 400 | OAuth 2.1: unknown or missing `client_id` at `/authorize`, or any CIMD fetch, validation, or `redirect_uri` failure |
 | `invalid_target` | 400 | `resource` sent on a first-party exchange grant, an OAuth 2.1 `resource` that is not a configured resource URI, or on refresh a `resource` that does not match the session's audience (or whose resource profile was removed) |
 | `invalid_scope` | 400 | `scope` on refresh is malformed or exceeds the session's granted scopes |
 | `unsupported_grant_type` | 400 | Unknown or empty `grant_type`, or an `id_token` field when the direct grant is disabled |

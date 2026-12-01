@@ -102,6 +102,18 @@ consent_cookie_name = "oidc_exchange_oauth_tx"
 # client_name = "Claude Desktop"
 # redirect_uris = ["http://127.0.0.1:8765/callback"]
 
+# Client ID Metadata Documents (opt-in): accept HTTPS URL client_ids that are
+# not registered above by fetching their metadata document. Requires
+# [oauth21].enabled = true. See "Client ID Metadata Documents" below.
+[oauth21.cimd]
+enabled = false                        # off by default
+max_body_bytes = 16384                 # 1024–65536
+timeout_ms = 5000                      # 500–30000, and at most server.request_timeout
+cache_ttl = "5m"                       # 1s–24h; also caps Cache-Control max-age
+max_cache_entries = 256                # 1–4096
+allowed_hosts = []                     # empty: any public host not in blocked_hosts
+blocked_hosts = []                     # always wins over allowed_hosts
+
 # ─── Grants ───────────────────────────────────────────────────────
 # authorization_code and refresh_token are always served. The direct
 # ID-token grant is opt-in and also gates the POST /nonce route.
@@ -320,6 +332,10 @@ Use `oidc-exchange config check path/to/config.toml` to run the same side-effect
 | `oauth21.enabled` / `tx_ttl` / `auth_code_ttl` / `consent_cookie_name` | `false` / `10m` / `60s` / `oidc_exchange_oauth_tx` |
 | `oauth21.issuer` / `consent_cookie_path` | unset (`server.issuer` / the URL path of `oauth21.consent_url`) |
 | `oauth21.clients` | `{}` (none) |
+| `oauth21.cimd.enabled` | `false` |
+| `oauth21.cimd.max_body_bytes` / `timeout_ms` | `16384` / `5000` |
+| `oauth21.cimd.cache_ttl` / `max_cache_entries` | `5m` / `256` |
+| `oauth21.cimd.allowed_hosts` / `blocked_hosts` | `[]` / `[]` |
 | `server.request_timeout` / `max_request_body_bytes` | `30s` / `2097152` (2 MiB) |
 | `session_repository.cleanup_interval` | `1h` |
 | `telemetry.enabled` | `false` |
@@ -410,7 +426,8 @@ it fail with `invalid_target`.
 ## OAuth 2.1 Authorization Server
 
 Setting `[oauth21].enabled = true` turns oidc-exchange into an OAuth 2.1 Authorization Server
-for pre-registered public clients such as MCP clients. It serves
+for public clients such as MCP clients, pre-registered or (with
+[`[oauth21.cimd]`](#client-id-metadata-documents)) identified by a metadata document URL. It serves
 `GET /.well-known/oauth-authorization-server`, `GET /authorize`, and `GET /callback`, and the
 OAuth 2.1 `authorization_code` grant at `POST /token`. User sign-in is federated to one
 configured provider, and the consent decision is delegated to your application through
@@ -469,13 +486,105 @@ When `enabled = true`, startup also requires at least one `[oauth21.resources.<n
 and, on processes that serve the public routes, an `authorization_endpoint` for the upstream
 provider: either set it in the provider block or let discovery find it (a discovered endpoint is
 pinned to the provider's `endpoint_origins` like its other endpoints). Startup logs a warning
-when no clients are configured, and when an `admin` or `all` role runs with
+when no clients are configured (unless `[oauth21.cimd]` is enabled), and when an `admin` or `all` role runs with
 `internal_api.enabled = false`, because the consent routes are then not mounted.
 
 The consent cookie is host-only (`HttpOnly; Secure; SameSite=Lax`, no `Domain`), so serve
 `/callback` and your consent page on the same host, for example behind one reverse proxy. In a
 split deployment the `exchange` process serves the public routes and the `admin` process serves
 the consent routes; both need the same `[oauth21]` and `[oauth21.resources.*]` configuration.
+
+### Client ID Metadata Documents
+
+MCP clients increasingly identify themselves with an HTTPS URL as their `client_id`, such as
+`https://claude.ai/oauth/client-metadata.json`, instead of being registered in advance. The URL
+serves a JSON metadata document (`draft-ietf-oauth-client-id-metadata-document`) listing the
+client's name and redirect URIs. With `[oauth21.cimd].enabled = true`, `/authorize` fetches and
+validates that document for any `client_id` that is not a configured `[oauth21.clients.*]`
+entry and contains `://`, and the metadata endpoint advertises
+`client_id_metadata_document_supported: true`. It is off by default.
+
+```toml
+[oauth21.cimd]
+enabled = true
+max_body_bytes = 16384
+timeout_ms = 5000
+cache_ttl = "5m"
+max_cache_entries = 256
+allowed_hosts = ["claude.ai", "*.example.com"]
+blocked_hosts = ["admin.example.com"]
+```
+
+| Key | Rules |
+|---|---|
+| `enabled` | Default `false`. Requires `[oauth21].enabled = true`; enabling CIMD without it fails startup |
+| `max_body_bytes` | Default `16384`; `1024`–`65536`. Hard cap on the metadata document body, enforced while streaming |
+| `timeout_ms` | Default `5000`; `500`–`30000`. One budget for the whole fetch: queueing, DNS, connect, TLS, headers, and body. When `enabled = true` it must not exceed `server.request_timeout`, or startup fails |
+| `cache_ttl` | Default `5m`; `1s`–`24h`. How long a validated document is cached. A shorter `Cache-Control: max-age` is honoured; `no-store`, `no-cache`, `private`, and `max-age=0` skip the cache. Failed fetches are never cached |
+| `max_cache_entries` | Default `256`; `1`–`4096`. Cached documents per process; expired entries are evicted first, then the least recently used |
+| `allowed_hosts` | Default `[]`, at most 256 entries. Empty admits any public host not in `blocked_hosts`; otherwise only matching hosts are fetched |
+| `blocked_hosts` | Default `[]`, at most 256 entries. Checked first, so a match always refuses the client, even if `allowed_hosts` also matches |
+
+Host patterns are ASCII DNS names with no scheme, path, query, userinfo, IP literal, or
+whitespace, at most 256 bytes. They are lowercased and a trailing `.` is dropped at load:
+
+- **Exact host** — `claude.ai`. In `allowed_hosts` it admits port `443` only; in
+  `blocked_hosts` it blocks the host on every port.
+- **Wildcard** — `*.example.com` matches any subdomain (`app.example.com`,
+  `a.b.example.com`) but never `example.com` itself. At least two labels must follow `*.`
+  (`*.com` is rejected), and a wildcard cannot carry a port. Port handling is the same as an
+  exact host.
+- **Host and port** — `staging.example.com:8443` matches that host on that port only;
+  `claude.ai:443` matches port `443` only.
+
+A typical policy allows a domain and carves out a sensitive host beneath it: allow
+`*.corp.example`, block `admin.corp.example`.
+
+A CIMD `client_id` must be a lowercase `https://` URL with a path other than `/`, no query,
+fragment, userinfo, percent-encoded host, or `.`/`..` segments, and at most 2048 bytes. The
+document's `client_id` must equal that URL exactly, its `redirect_uris` follow the same rules as
+static clients (at most 32), and it must be a public client: `token_endpoint_auth_method`
+omitted or `"none"`, and no `client_secret`. At `/authorize`, `redirect_uri` must equal a
+listed entry byte for byte, except that a registered `http://127.0.0.1` or `http://[::1]`
+redirect URI matches on any port (RFC 8252 §7.3). `http://localhost` still needs the exact port.
+
+Static `[oauth21.clients.*]` entries always win: a configured `client_id` is never fetched,
+even if it is an HTTPS URL, so you can pin a CIMD client's metadata yourself. Every CIMD
+refusal returns a direct `400 invalid_client` (no redirect) and emits a `cimd_fetch_rejected`
+audit event; see [`GET /authorize`](/guides/api-reference/#get-authorize). `POST /token` never
+fetches metadata; it checks `client_id` and `redirect_uri` against the stored authorization code.
+
+#### SSRF protections
+
+Fetching a caller-supplied URL is a server-side request forgery (SSRF) risk, so CIMD fetches
+use a dedicated HTTP client, separate from the one used for identity providers:
+
+- **Private and reserved addresses are refused.** Loopback, RFC 1918, CGNAT, link-local
+  (including the `169.254.169.254` cloud metadata address), multicast, documentation, and other
+  special-use IPv4 ranges are blocked, and every IPv6 address outside global unicast
+  `2000::/3`, plus special-use ranges inside it, is blocked. IPv4-mapped and NAT64 addresses
+  are judged by the IPv4 address they embed. IP-literal hosts are checked the same way, in every
+  spelling (`127.1`, `0x7f.0.0.1`, `2130706433`). `allowed_hosts` cannot override this list.
+- **DNS is resolved once and pinned.** The client connects only to the addresses it has just
+  checked, which closes the DNS-rebinding window. If any address in the answer is blocked, the
+  whole fetch is refused. TLS still verifies the certificate against the original hostname.
+- **No redirects and no proxies.** A `3xx` response is refused rather than followed, and
+  `HTTP_PROXY`/`HTTPS_PROXY` are ignored for these requests, so a proxy cannot resolve a host
+  on the service's behalf. Deployments that can reach the internet only through an egress
+  proxy cannot use CIMD.
+- **Bounded work.** Only `200 OK` with `Content-Type: application/json` is read; the body is
+  capped at `max_body_bytes` without decompression; one `timeout_ms` budget covers the
+  whole fetch; concurrent fetches of one URL share a single request; and at most 32 fetches run
+  at once per process. `/authorize` is covered by the public per-IP rate limit, which bounds
+  how many fetches one caller can trigger.
+- **Nothing leaks back.** Callers always see the same `invalid_client` response. Response
+  bodies and resolved IP addresses never appear in error messages, audit events, or logs
+  (resolved addresses appear only in `debug` tracing).
+
+A document's `client_name`, `client_uri`, and `logo_uri` are asserted by whoever controls the
+URL. They are sanitised (`client_name` is cleaned and capped at 120 characters, and the URIs must
+be `https://` or they are dropped), but not verified. Show the `client_id` host next to them on
+your consent page, and treat `logo_uri` as an untrusted URL (the service never fetches it).
 
 ## Trusted proxies and rate limiting
 

@@ -196,7 +196,7 @@ Mounted on the public router only when `oauth21.enabled = true`, outside `no_sto
 
 #### GET /authorize
 
-Mounted inside `no_store_layer` (`Cache-Control: no-store`, `Pragma: no-cache`) only when `oauth21.enabled = true`. If `client_id` is missing/unresolved, the handler returns HTTP `400` with `OAuthErrorEnvelope` (`invalid_client`); if `redirect_uri` is missing or not an exact match in `client.redirect_uris`, it returns HTTP `400` (`invalid_request`). In both cases it **never redirects**. Once `client_id` and `redirect_uri` are verified, protocol validation errors redirect `302 Found` to `<redirect_uri>` with `error=<code>`, optional valid `state`, and `iss=<issuer>` (RFC 9207). Valid requests persist `AUTH_TX#{txId}` and return `302 Found` to the upstream provider's `authorization_endpoint`. Only `GET` is served; the response never renders caller-supplied input into HTML.
+Mounted inside `no_store_layer` (`Cache-Control: no-store`, `Pragma: no-cache`) only when `oauth21.enabled = true`. If `client_id` is missing/unresolved, the handler returns HTTP `400` with `OAuthErrorEnvelope` (`invalid_client`); if `redirect_uri` is missing or not an exact match in `client.redirect_uris`, it returns HTTP `400` (`invalid_request`) for a static client, or `400 invalid_client` for a CIMD-resolved client (see [CIMD metadata advertisement and error handling](#cimd-metadata-advertisement-and-error-handling)). In every case it **never redirects**. Once `client_id` and `redirect_uri` are verified, protocol validation errors redirect `302 Found` to `<redirect_uri>` with `error=<code>`, optional valid `state`, and `iss=<issuer>` (RFC 9207). Valid requests persist `AUTH_TX#{txId}` and return `302 Found` to the upstream provider's `authorization_endpoint`. Only `GET` is served; the response never renders caller-supplied input into HTML.
 
 #### GET /callback
 
@@ -212,6 +212,11 @@ Pragma: no-cache
 `<consent_cookie_path>` is `oauth21.effective_consent_cookie_path()`: the configured `oauth21.consent_cookie_path` when set, or the URL path component of `oauth21.consent_url` when omitted (validated as a `CookiePath` at config load and emitted verbatim per RFC 6265 §5.1.4), so deployments whose consent API sits on a sibling or sub-path receive the cookie without scoping it to `/`. Upstream errors, assertion-binding failures, and registration-policy denials consume the transaction and redirect `302 Found` to `<client_redirect_uri>` with `error=<code>`, optional `state`, and `iss=<issuer>` without setting a consent cookie.
 
 The consent cookie is a single named cookie per browser: starting a second authorization in the same browser before the first is decided overwrites the first transaction's nonce, after which the first can only expire (its `/approve` and `/deny` return `403`). The service never reads the cookie itself and cannot clear it — `/approve` and `/deny` are called server-to-server by the host application — so the host application expires it (`Max-Age=0` with the same `Path`) once a decision is submitted; an uncleared cookie is harmless because its transaction is consumed and it lapses at `Max-Age`. The cookie carries no `Domain` attribute (host-only).
+
+#### CIMD metadata advertisement and error handling
+
+- **RFC 8414 advertisement (`GET /.well-known/oauth-authorization-server`).** When `oauth21.cimd.enabled = true`, the authorization-server metadata JSON includes `"client_id_metadata_document_supported": true`. When `oauth21.cimd.enabled = false` (the default), the member is omitted (`draft-ietf-oauth-client-id-metadata-document` §5 registers it as an OPTIONAL boolean, so a client reads absence as unsupported). The route keeps its `Cache-Control: public, max-age=300`. `GET /.well-known/openid-configuration` is unchanged and does not emit this member.
+- **Non-redirecting failure at `GET /authorize`.** Any CIMD URL validation, SSRF, timeout, byte-cap, metadata validation, or `redirect_uri` failure ([03-service-flows.md](03-service-flows.md#cimd-client-resolution-serviceoauth21rs--adapterscimd)) returns HTTP `400` directly with the RFC 6749 §5.2 JSON envelope `{"error":"invalid_client","error_description":"client authentication or identification failed"}` (`Error::InvalidClient`'s static `client_description()`) and no `Location` redirect. `POST /token` verifies `client_id` and `redirect_uri` against the persisted `AuthorizationCode` or `Session` without re-fetching remote CIMD metadata. Internal DNS answers, blocked IPs, upstream HTTP statuses, TLS errors, and response body bytes never cross the HTTP boundary.
 
 ## Discovery / state
 
@@ -310,6 +315,7 @@ be network-isolated independently from one binary.
 3. `telemetry::init_telemetry` — install the tracing subscriber first so all later spans are
    captured ([07-telemetry-and-audit.md](07-telemetry-and-audit.md)).
 4. `bootstrap::build_service` — construct adapters by role and assemble `AppService`.
+   When `server.role` is `exchange` or `all` and both `oauth21.enabled = true` and `oauth21.cimd.enabled = true`, `build_service` constructs `CimdClientResolver` from the validated `config.oauth21.cimd` and composes it after the static `[oauth21.clients.*]` resolver in `CompositeClientResolver`, suppressing the empty-static-clients startup warning because dynamic CIMD resolution is active. When `oauth21.cimd.enabled = false` or under `role = "admin"`, no CIMD HTTP client or cache is constructed. The same bootstrap path backs hyper, Lambda, and FFI runtimes.
 5. `bootstrap::build_router` — build the axum router for the role with middleware and state.
 6. Detect runtime: `AWS_LAMBDA_RUNTIME_API` present → the router is served through
    `lambda_http::run` as a tower service, accepting API Gateway REST/HTTP-API, Function URL,
@@ -354,6 +360,7 @@ beyond RFC 6749 §5.2 (`not_found`) use the same shape:
 | `InvalidTarget` | 400 | `invalid_target` |
 | `InvalidScope` | 400 | `invalid_scope` |
 | `InvalidClient` | 400 | `invalid_client` |
+| `CimdRejected` | 400 | `invalid_client` |
 | `AccessDenied`, `UserSuspended` | 403 | `access_denied` |
 | `Unauthorized` | 401 | `unauthorized` |
 | `UnsupportedGrantType` | 400 | `unsupported_grant_type` |
@@ -386,6 +393,8 @@ A `429` carries `Retry-After` in seconds for the remainder of the current fixed 
 `slow_down` is RFC 8628 §3.5's token-endpoint rate-limit code.
 
 `InvalidClient` carries the fixed static `client_description()` string `"client authentication or identification failed"` and never echoes caller input. It maps to `400` rather than RFC 6749 §5.2's `401` because no client authentication scheme is offered (every client is public), so there is no `WWW-Authenticate` challenge to return.
+
+`Error::CimdRejected { reason: CimdRejectionReason, detail: String }` carries the same fixed static `client_description()` as `Error::InvalidClient` (`"client authentication or identification failed"`). `AppService` intercepts it to emit `SecurityEvent::CimdFetchRejected { reason }` and return `Error::InvalidClient`, and the direct mapping guarantees defense-in-depth so an unintercepted `CimdRejected` never surfaces as `500` or leaks internal details.
 
 These mappings govern direct responses only. Errors delivered to a client by redirect (`/authorize` phase 2, `/callback`, and the `/deny` `redirect_to`) carry the RFC 6749 §4.1.2.1 / RFC 8707 §2 `error` query values `invalid_request`, `unsupported_response_type`, `access_denied`, `invalid_scope`, `invalid_target`, `server_error`, and `temporarily_unavailable`, which are query-parameter values and not members of `OAuthErrorEnvelope`.
 
@@ -421,6 +430,8 @@ These mappings govern direct responses only. Errors delivered to a client by red
   sessions is an operator action and lives behind internal auth.
 - *Discovery reflects the live key.* **`id_token_signing_alg_values_supported` comes from the
   configured `KeyManager`.** The advertised algorithm always matches the signing key.
+- *Omit `client_id_metadata_document_supported` when disabled.* **Emit `"client_id_metadata_document_supported": true` only when `oauth21.cimd.enabled = true`; omit it when `false`.** The member is OPTIONAL in the draft's §5 registration, so absence reads as unsupported; omitting it mirrors `well_known.rs`'s existing rule of omitting disabled capabilities (such as `id_token` when `grants.id_token = false`) so default deployments expose minimal metadata.
+- *Direct `400 invalid_client`, never redirect on CIMD failure.* **Every CIMD refusal at `/authorize` returns a direct JSON `400 invalid_client` response with a fixed static description.** Per OAuth 2.1 §4.1.2.1, an authorization server must not redirect to an unverified `redirect_uri` when client identification fails, and a single static description prevents callers from using `/authorize` as an internal network or SSRF oracle.
 
 ### Open questions
 

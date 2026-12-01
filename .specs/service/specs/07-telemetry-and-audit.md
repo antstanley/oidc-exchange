@@ -63,6 +63,8 @@ non-sensitive values into `fields(...)`. Declaring a bare field name (`fields(to
 keeps the log schema stable — the name appears, the value never does — but is treated as a
 schema aid, not as the control; the control is the type.
 
+**CIMD response bodies never enter logs, spans, or errors.** Fetched Client ID Metadata Document bodies are untrusted external bytes and are discarded immediately after bounded JSON deserialisation. Neither tracing events, domain `Error` display strings, nor `AuditEvent.detail` may carry raw response body bytes or excerpts; operational warnings for CIMD refusals record only the bounded `client_id` (or host), the `CimdRejectionReason`, and safe numeric or status metadata. Resolved IP addresses are likewise kept out of `Error` strings and `AuditEvent.detail`; they may appear only in `debug`-level tracing from `SsrfSafeDnsResolver`.
+
 ## Audit
 
 Audit has two channels. The **mandatory** channel carries `SecurityEvent`s
@@ -83,6 +85,7 @@ with `detail.sessions_revoked` (and `detail.session_kind` when filtered by the o
 `SessionScopesNarrowed` (`Notice`) for the subject user id with `detail.session_id`,
 `detail.audience`, optional `detail.client_id`, `detail.previous_scopes`, `detail.new_scopes`, and
 `detail.removed_scopes`. None of those `detail` maps ever holds a token, hash, or family id.
+CIMD fetch and validation refusals emit `SecurityEvent::CimdFetchRejected { reason }` (`AuditEventType::CimdFetchRejected`, `AuditSeverity::Warning`, `AuditOutcome::Failure(AuditFailure::CimdFetchRejected)`) on the mandatory channel with `detail.reason` carrying the fixed `CimdRejectionReason` value and `detail.client_id` carrying the sanitised, 256-character-bounded `client_id`. Response bodies and resolved internal IP addresses are never written to `detail`. As with `ThrottleExceeded`, an enforce-mode audit-sink failure is recorded through the durability contract without replacing the terminal `400 invalid_client` response or allowing the blocked client.
 
 The OAuth 2.1 flows emit five mandatory-channel security events (`audit.durability`-governed, never threshold-filtered):
 

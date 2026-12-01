@@ -532,7 +532,8 @@
         "oauth_consent_approved",
         "oauth_consent_denied",
         "oauth_code_exchanged",
-        "oauth_code_replay_detected"
+        "oauth_code_replay_detected",
+        "cimd_fetch_rejected"
       ]
     },
     "AuditOutcome": {
@@ -1085,6 +1086,111 @@
         "scopes_supported": {
           "type": "array",
           "items": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" }
+        },
+        "client_id_metadata_document_supported": {
+          "type": "boolean",
+          "const": true,
+          "description": "Present and true only when oauth21.cimd.enabled is true; omitted when disabled."
+        }
+      }
+    },
+    "CimdRejectionReason": {
+      "type": "string",
+      "description": "Closed classification enum for OAuth 2.1 CIMD fetch and validation refusals, recorded in AuditEvent.detail.reason.",
+      "enum": [
+        "ssrf_blocked",
+        "invalid_url",
+        "timeout",
+        "oversized",
+        "fetch_failed",
+        "invalid_content_type",
+        "invalid_json",
+        "client_id_mismatch",
+        "redirect_uri_mismatch",
+        "unsupported_auth_method"
+      ]
+    },
+    "ClientMetadataDocument": {
+      "type": "object",
+      "description": "Validated and sanitised OAuth 2.1 Client ID Metadata Document (draft-ietf-oauth-client-id-metadata-document). Constructed only after URL, SSRF, schema, auth-method, and display-field sanitisation checks succeed.",
+      "required": ["client_id", "redirect_uris", "token_endpoint_auth_method"],
+      "additionalProperties": false,
+      "properties": {
+        "client_id": {
+          "$ref": "../../canonical-types.schema.json#/$defs/Url",
+          "pattern": "^https://[^\\s/?#@%\\\\]+/[^\\s?#\\\\]+$",
+          "maxLength": 2048,
+          "description": "Canonical https:// URL with non-root path, no userinfo, no dot segments, no query, and no fragment; exact match to the fetched URL."
+        },
+        "redirect_uris": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": { "$ref": "../../canonical-types.schema.json#/$defs/Url", "maxLength": 2048 },
+          "description": "Non-empty list of validated redirect URIs (https://, loopback http://127.0.0.1, http://[::1], http://localhost, or custom private-use schemes; no fragments). A document carrying client_secret or client_secret_expires_at is never admitted, so neither appears here."
+        },
+        "token_endpoint_auth_method": {
+          "$ref": "#/$defs/TokenEndpointAuthMethod",
+          "description": "Only public CIMD clients ('none', or omitted in wire JSON) are admitted; confidential auth methods are rejected."
+        },
+        "client_name": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Sanitised display name (control characters stripped, trimmed, <= 120 characters) for the consent transaction and session list."
+        },
+        "client_uri": {
+          "type": ["string", "null"],
+          "format": "uri",
+          "pattern": "^https://",
+          "maxLength": 2048,
+          "description": "Optional sanitised https:// homepage URL; invalid or non-https wire values are dropped to null."
+        },
+        "logo_uri": {
+          "type": ["string", "null"],
+          "format": "uri",
+          "pattern": "^https://",
+          "maxLength": 2048,
+          "description": "Optional sanitised https:// logo URL; invalid or non-https wire values are dropped to null."
+        }
+      }
+    },
+    "CimdConfig": {
+      "type": "object",
+      "description": "Resolved [oauth21.cimd] configuration section.",
+      "required": [
+        "enabled",
+        "max_body_bytes",
+        "timeout_ms",
+        "cache_ttl_secs",
+        "max_cache_entries",
+        "allowed_hosts",
+        "blocked_hosts"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "max_body_bytes": { "type": "integer", "minimum": 1024, "maximum": 65536, "default": 16384 },
+        "timeout_ms": { "type": "integer", "minimum": 500, "maximum": 30000, "default": 5000 },
+        "cache_ttl_secs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400,
+          "default": 300,
+          "description": "Parsed from the TOML cache_ttl duration string (default '5m')."
+        },
+        "max_cache_entries": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 256 },
+        "allowed_hosts": {
+          "type": "array",
+          "maxItems": 256,
+          "default": [],
+          "items": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString", "maxLength": 256 }
+        },
+        "blocked_hosts": {
+          "type": "array",
+          "maxItems": 256,
+          "default": [],
+          "items": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString", "maxLength": 256 }
         }
       }
     }
