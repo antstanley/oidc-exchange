@@ -75,7 +75,7 @@ platform, root Node, and Lambda packages with provenance and ignored lifecycle s
 its own committed lockfile and a frozen, `--ignore-scripts` install. No publishing job resolves
 `@latest`, runs `npx --yes`, or bypasses a lockfile.
 
-Python builds four `cp311-abi3` wheels plus an sdist with the SHA-pinned maturin action and publishes
+Python builds four `cp311-abi3` wheels plus an sdist with the locked maturin action and publishes
 through PyPI Trusted Publishing. The binding uses `pyo3 0.29.2` with `extension-module` and
 `abi3-py311`; the obsolete pyo3 advisory exceptions have been removed.
 
@@ -95,13 +95,18 @@ cannot block the GitHub release. The host itself is specified in
 
 ## Supply-chain gates
 
-- **Pinning and lockfiles.** Every action is a full commit SHA. Executed tools are locked or exact:
+- **Pinning and lockfiles.** Every action is referenced by an exact `vX.Y.Z` release tag and locked
+  to its commit in `.github/workflows/actions.lock` (`gh actions-lock`); the only non-semver refs are
+  `dtolnay/rust-toolchain@stable` and the `github/gh-actions-lock@verify/vX.Y.Z` verify action, whose
+  commits are locked the same way. CI runs `gh actions-lock --verify` on every change, and workflow
+  policy rejects floating, branch, and raw-SHA refs and any `uses:` missing from the lockfile.
+  Executed tools are locked or exact:
   pnpm 12.25.1, cargo-deny 0.22.2, pip-audit 2.10.1, maturin 1.16.0, and cross 0.2.5. CI/release installs are frozen; publish-path
   installs use `--ignore-scripts`. `minimumReleaseAge` is explicit in `pnpm-workspace.yaml`.
 - **Signing identity.** The Sigstore certificate subject is
   `https://github.com/antstanley/oidc-exchange/.github/workflows/release.yml@refs/tags/v<version>`
   with issuer `https://token.actions.githubusercontent.com`. `cosign` is installed through a
-  SHA-pinned `sigstore/cosign-installer` with a literal exact stable `cosign-release`. Workflow
+  locked `sigstore/cosign-installer` with a literal exact stable `cosign-release`. Workflow
   policy rejects an unpinned or ranged cosign release, any `id-token: write` on
   `publish-downloads` beyond its allowlist entry, and a `create-release` that depends on
   `publish-downloads`.

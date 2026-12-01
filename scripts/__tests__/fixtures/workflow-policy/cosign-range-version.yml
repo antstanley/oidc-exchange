@@ -5,6 +5,6 @@ jobs:
       contents: read
     runs-on: ubuntu-latest
     steps:
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532
+      - uses: sigstore/cosign-installer@v4.1.4
         with:
           cosign-release: ">=v3.1.0"
