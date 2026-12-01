@@ -2,6 +2,7 @@ pub mod health;
 pub mod internal;
 pub mod keys;
 pub mod nonce;
+pub mod oauth21;
 pub mod revoke;
 pub mod token;
 pub mod well_known;
@@ -33,6 +34,26 @@ pub fn public_routes() -> Router<AppState> {
             get(well_known::openid_config_handler),
         )
         .merge(credential_routes)
+}
+
+/// The public OAuth 2.1 Authorization Server routes. Mounted by the public
+/// router builders only when `oauth21.enabled = true` (absent, so `404`,
+/// otherwise), joining the public group before the concurrency bound,
+/// access log, and per-IP throttle like every other public route.
+/// `/authorize` and `/callback` carry credentials in their redirects and
+/// cookie, so they sit inside `no_store_layer`; the RFC 8414 metadata
+/// document is cacheable and sets its own `Cache-Control`.
+pub fn oauth21_routes() -> Router<AppState> {
+    let browser_routes = Router::new()
+        .route("/authorize", get(oauth21::authorize_handler))
+        .route("/callback", get(oauth21::callback_handler))
+        .layer(middleware::from_fn(no_store_layer));
+    Router::new()
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth21::metadata_handler),
+        )
+        .merge(browser_routes)
 }
 
 /// The direct ID-token grant's nonce route. Mounted by `build_router` only

@@ -42,6 +42,7 @@ fn service(
         Box::new(MockUserSync::new()),
         Box::new(limiter),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config,
     )
 }

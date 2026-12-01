@@ -41,6 +41,7 @@ fn build_app() -> axum::Router {
         Box::new(MockUserSync::new()),
         Box::new(MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
 

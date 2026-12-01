@@ -1,6 +1,6 @@
 # Provider System
 
-**Status:** Implemented · **Date:** 2026-08-31 · **Owner:** Ant Stanley · **Scope:** crates/adapters/oidc, crates/providers
+**Status:** Implemented · **Date:** 2026-12-01 · **Owner:** Ant Stanley · **Scope:** crates/adapters/oidc, crates/providers
 
 Identity providers implement the [`IdentityProvider`](02-ports-and-adapters.md) port. The
 service keeps them in a `HashMap<String, Box<dyn IdentityProvider>>` keyed by the config
@@ -23,8 +23,8 @@ scopes = ["openid", "email", "profile"]
 endpoint_origins = ["https://oauth2.googleapis.com", "https://www.googleapis.com"]
 ```
 
-`from_config` discovers the `token_endpoint`, `jwks_uri`, and `revocation_endpoint` from the
-issuer's `.well-known/openid-configuration` when they are not given. Every endpoint —
+`from_config` discovers the `authorization_endpoint`, `token_endpoint`, `jwks_uri`, and
+`revocation_endpoint` from the issuer's `.well-known/openid-configuration` when they are not given. Every endpoint —
 configured or discovered — is an `https` URL; the config types make any other scheme
 unrepresentable, and discovery rejects a response whose HTTP status is not a success before
 it parses the body. Every endpoint a discovery document supplies must also have an origin in
@@ -79,6 +79,11 @@ provider; the generic OIDC provider leaves it `None`. The same `https` endpoint 
 applies to Apple's optional `token_endpoint`, `jwks_uri`, and `revocation_endpoint` overrides,
 which take the shared `HttpsUrl` type rather than repeating the check.
 
+`AppleProvider::authorization_url` returns `Error::ConfigError` because Apple Sign-In requires
+`response_mode=form_post` when requesting `email` or `name`, which is incompatible with the
+`GET /callback` browser redirect flow of the OAuth 2.1 Authorization Server mode, so Apple
+cannot be `oauth21.upstream_provider`.
+
 **Tier 3 — non-OIDC (e.g. atproto).** *Not implemented.* The `IdentityProvider` doc comment
 and several config/example files name `atproto`, but no `AtprotoProvider` exists in the
 codebase. Treat any atproto reference as aspirational until a change spec lands it.
@@ -119,6 +124,16 @@ codebase. Treat any atproto reference as aspirational until a change spec lands 
   shared transport. A non-2xx response is read under the shared ceiling and rendered through
   `shared::upstream::error_detail`, so an intermediary that echoes the submitted form cannot
   put the token being revoked into the error log.
+- `from_config` resolves `authorization_endpoint` from the explicit
+  `[providers.<name>].authorization_endpoint` override or from the issuer's discovery document
+  (running discovery when `authorization_endpoint` is absent alongside `token_endpoint` /
+  `jwks_uri`, and checking any discovered `authorization_endpoint` through `EndpointOrigins`).
+- `authorization_url(redirect_uri, state, nonce)` builds
+  `<authorization_endpoint>?response_type=code&client_id=<client_id>&redirect_uri=<redirect_uri>&scope=<scopes>&state=<state>&nonce=<nonce>`
+  plus any configured `additional_params`, preserving existing query parameters on
+  `authorization_endpoint` and percent-encoding all values. If `authorization_endpoint` was
+  neither configured nor discovered, it returns `Error::ConfigError`. It backs the upstream
+  leg of `GET /authorize` ([03-service-flows.md](03-service-flows.md)).
 
 ## Email-verification overrides
 

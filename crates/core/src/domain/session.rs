@@ -15,7 +15,7 @@ pub const ULID_CHAR_LEN: usize = 26;
 /// The lowercase Crockford-base32 alphabet ULIDs render in (`ulid`'s string
 /// form, lowercased). Digits plus `abcdefghjkmnpqrstvwxyz` — `i`, `l`, `o`,
 /// and `u` are excluded to avoid human-transcription ambiguity.
-const ULID_LOWERCASE_ALPHABET: &str = "0123456789abcdefghjkmnpqrstvwxyz";
+pub(crate) const ULID_LOWERCASE_ALPHABET: &str = "0123456789abcdefghjkmnpqrstvwxyz";
 
 /// Whether `id` is a well-formed session-family identifier:
 /// [`FAMILY_ID_PREFIX`] + exactly [`ULID_CHAR_LEN`] lowercase

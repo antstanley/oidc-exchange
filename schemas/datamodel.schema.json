@@ -98,7 +98,7 @@
         "id": { "type": "string", "description": "ULID" },
         "timestamp": { "type": "string", "format": "date-time" },
         "severity": { "enum": ["emergency", "alert", "critical", "error", "warning", "notice", "info", "debug"] },
-        "event_type": { "enum": ["token_exchange", "token_refresh", "token_revocation", "session_revoked", "all_sessions_revoked", "session_scopes_narrowed", "user_created", "user_updated", "user_suspended", "user_deleted", "validation_failed", "registration_denied", "provider_error", "unauthorized", "throttle_exceeded", "refresh_token_reuse", "missing_credential", "invalid_credential", "not_configured", "store_error"] },
+        "event_type": { "enum": ["token_exchange", "token_refresh", "token_revocation", "session_revoked", "all_sessions_revoked", "session_scopes_narrowed", "user_created", "user_updated", "user_suspended", "user_deleted", "validation_failed", "registration_denied", "provider_error", "unauthorized", "throttle_exceeded", "refresh_token_reuse", "missing_credential", "invalid_credential", "not_configured", "store_error", "oauth_authorize_started", "oauth_consent_approved", "oauth_consent_denied", "oauth_code_exchanged", "oauth_code_replay_detected"] },
         "actor": { "type": ["string", "null"], "description": "User ID if known" },
         "provider": { "type": ["string", "null"] },
         "operator": {
@@ -114,7 +114,7 @@
           "required": ["status"],
           "properties": {
             "status": { "enum": ["success", "failure"] },
-            "reason": { "enum": ["authentication_failed", "registration_denied", "principal_suspended", "provider_rejected", "throttle_exceeded", "refresh_token_reuse", "missing_credential", "invalid_credential", "not_configured", "store_error", null] }
+            "reason": { "enum": ["authentication_failed", "registration_denied", "principal_suspended", "provider_rejected", "throttle_exceeded", "refresh_token_reuse", "missing_credential", "invalid_credential", "not_configured", "store_error", "oauth_code_replay_detected", null] }
           }
         }
       }
@@ -140,6 +140,61 @@
       "properties": {
         "key": { "type": "string", "description": "Namespaced digest key ('nonce:<sha256hex>' or 'assertion:<provider>:[d:]<sha256hex>'); never a raw nonce or raw assertion." },
         "expires_at": { "type": "string", "format": "date-time", "description": "Instant after which both claim operations treat the record as absent." }
+      }
+    },
+    "AuthTransactionState": {
+      "type": "string",
+      "enum": ["pending_upstream", "exchanging", "awaiting_consent"],
+      "description": "OAuth 2.1 transaction state: PendingUpstream after GET /authorize, Exchanging while GET /callback redeems the upstream code, AwaitingConsent until the host app approves or denies."
+    },
+    "AuthTransaction": {
+      "type": "object",
+      "description": "In-flight OAuth 2.1 authorization from GET /authorize through host-app consent. Deleted on approve, deny, or callback failure; unreachable and reaped once expires_at passes.",
+      "required": ["tx_id", "state", "upstream_provider", "upstream_state_hash", "upstream_nonce_hash", "client_id", "client_name", "redirect_uri", "code_challenge", "resource", "requested_scopes", "created_at", "expires_at"],
+      "additionalProperties": false,
+      "properties": {
+        "tx_id": { "type": "string", "pattern": "^tx_[0-9a-z]{26}$", "description": "tx_<lowercase ulid>; embedded in the upstream state as <tx_id>.<secret>" },
+        "state": { "$ref": "#/definitions/AuthTransactionState" },
+        "upstream_provider": { "type": "string", "minLength": 1, "description": "Configured [providers.<name>] the login is federated to" },
+        "upstream_state_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 hex of the full upstream state string; never the raw state" },
+        "upstream_nonce_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 hex of the upstream OIDC nonce" },
+        "client_id": { "type": "string", "minLength": 1 },
+        "client_name": { "type": "string", "minLength": 1, "description": "Snapshotted from the resolved client at /authorize" },
+        "client_uri": { "type": ["string", "null"], "format": "uri" },
+        "logo_uri": { "type": ["string", "null"], "format": "uri" },
+        "redirect_uri": { "type": "string", "description": "Exact verified client redirect_uri" },
+        "code_challenge": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "PKCE S256 challenge" },
+        "resource": { "type": "string", "description": "Canonical RFC 8707 resource URI ([oauth21.resources.<name>].uri)" },
+        "requested_scopes": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "client_state": { "type": ["string", "null"], "maxLength": 1024, "description": "Client state echoed on every redirect" },
+        "user_id": { "type": ["string", "null"], "description": "Populated on AwaitingConsent" },
+        "email": { "type": ["string", "null"], "description": "Populated on AwaitingConsent" },
+        "display_name": { "type": ["string", "null"], "description": "Populated on AwaitingConsent" },
+        "nonce_hash": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 hex of the browser consent cookie value; populated on AwaitingConsent" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "expires_at": { "type": "string", "format": "date-time", "description": "now + oauth21.tx_ttl; reset on entering AwaitingConsent" }
+      }
+    },
+    "AuthorizationCode": {
+      "type": "object",
+      "description": "Single-use OAuth 2.1 authorization code, stored only as its digest and retained after redemption until retain_until so a replay can be detected and its session family revoked.",
+      "required": ["code_hash", "family_id", "user_id", "client_id", "client_name", "redirect_uri", "resource", "scopes", "code_challenge", "provider", "created_at", "expires_at", "retain_until"],
+      "additionalProperties": false,
+      "properties": {
+        "code_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 hex of the opaque code; never the raw code" },
+        "family_id": { "type": "string", "pattern": "^fam_[0-9a-z]{26}$", "description": "Pre-allocated at /approve; the redeemed session family uses it" },
+        "user_id": { "type": "string" },
+        "client_id": { "type": "string", "minLength": 1 },
+        "client_name": { "type": "string", "minLength": 1 },
+        "redirect_uri": { "type": "string" },
+        "resource": { "type": "string" },
+        "scopes": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Approved scopes, deduplicated and lexicographically sorted" },
+        "code_challenge": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "PKCE S256 challenge" },
+        "provider": { "type": "string", "minLength": 1, "description": "Upstream provider name" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "expires_at": { "type": "string", "format": "date-time", "description": "Redemption deadline (created_at + oauth21.auth_code_ttl)" },
+        "consumed_at": { "type": ["string", "null"], "format": "date-time", "description": "Null until first redemption" },
+        "retain_until": { "type": "string", "format": "date-time", "description": "Storage/reap deadline; extended on redemption for replay detection" }
       }
     }
   }

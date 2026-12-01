@@ -46,6 +46,11 @@ fn all_event_types() -> Vec<AuditEventType> {
         InvalidCredential,
         NotConfigured,
         StoreError,
+        OauthAuthorizeStarted,
+        OauthConsentApproved,
+        OauthConsentDenied,
+        OauthCodeExchanged,
+        OauthCodeReplayDetected,
     ];
     for variant in &all {
         match variant {
@@ -68,7 +73,12 @@ fn all_event_types() -> Vec<AuditEventType> {
             | MissingCredential
             | InvalidCredential
             | NotConfigured
-            | StoreError => {}
+            | StoreError
+            | OauthAuthorizeStarted
+            | OauthConsentApproved
+            | OauthConsentDenied
+            | OauthCodeExchanged
+            | OauthCodeReplayDetected => {}
         }
     }
     all
@@ -88,12 +98,21 @@ fn all_failures() -> Vec<AuditFailure> {
         InvalidCredential,
         NotConfigured,
         StoreError,
+        OauthCodeReplayDetected,
     ];
     for variant in &all {
         match variant {
-            AuthenticationFailed | RegistrationDenied | PrincipalSuspended | ProviderRejected
-            | ThrottleExceeded | RefreshTokenReuse | MissingCredential | InvalidCredential
-            | NotConfigured | StoreError => {}
+            AuthenticationFailed
+            | RegistrationDenied
+            | PrincipalSuspended
+            | ProviderRejected
+            | ThrottleExceeded
+            | RefreshTokenReuse
+            | MissingCredential
+            | InvalidCredential
+            | NotConfigured
+            | StoreError
+            | OauthCodeReplayDetected => {}
         }
     }
     all

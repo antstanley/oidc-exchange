@@ -5,7 +5,7 @@
 > **Read first:** [.specs/architecture-principles.md](../../architecture-principles.md) for
 > the inward-dependency rule and why ports are `Box<dyn Trait>`.
 
-The core declares seven port traits in `crates/core/src/ports/`. Adapters in
+The core declares eight port traits in `crates/core/src/ports/`. Adapters in
 `crates/adapters/`, `crates/providers/`, and — for the in-process rate limiter —
 `crates/server/` implement them. Every method returns the core's `Result<T>`; adapters
 convert native errors into the domain [`Error`](04-http-api.md) at the boundary.
@@ -122,6 +122,73 @@ User and session storage are separate traits so a deployment can back sessions w
 embedded or in-memory store while keeping users in a durable SQL/DynamoDB table. A single
 adapter (DynamoDB, Postgres, SQLite) may implement both.
 
+`SessionRepository` also carries the OAuth 2.1 transaction and authorization-code methods (see
+[01-domain-model.md](01-domain-model.md) → AuthTransaction, AuthorizationCode, and
+ResolvedClient):
+
+```rust
+async fn put_auth_transaction(&self, tx: &AuthTransaction) -> Result<()>;
+async fn claim_auth_transaction_for_callback(
+    &self,
+    tx_id: &str,
+    upstream_state_hash: &Secret<String>,
+    now: DateTime<Utc>,
+) -> Result<Option<AuthTransaction>>;
+async fn set_auth_transaction_awaiting_consent(
+    &self,
+    tx_id: &str,
+    user_id: &str,
+    email: Option<&str>,
+    display_name: Option<&str>,
+    nonce_hash: &Secret<String>,
+    expires_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<bool>;
+async fn get_auth_transaction(&self, tx_id: &str, now: DateTime<Utc>) -> Result<Option<AuthTransaction>>;
+async fn approve_auth_transaction(
+    &self,
+    tx_id: &str,
+    nonce_hash: &Secret<String>,
+    code: &AuthorizationCode,
+    now: DateTime<Utc>,
+) -> Result<AuthTxDecisionResult>;
+async fn deny_auth_transaction(
+    &self,
+    tx_id: &str,
+    nonce_hash: &Secret<String>,
+    now: DateTime<Utc>,
+) -> Result<AuthTxDecisionResult>;
+async fn delete_auth_transaction(&self, tx_id: &str) -> Result<()>;
+async fn consume_authorization_code(
+    &self,
+    code_hash: &Secret<String>,
+    now: DateTime<Utc>,
+    retain_until: DateTime<Utc>,
+) -> Result<AuthCodeConsumeResult>;
+```
+
+```rust
+pub enum AuthTxDecisionResult {
+    Applied(AuthTransaction),
+    NonceMismatch,
+    NotFoundOrExpired,
+}
+
+pub enum AuthCodeConsumeResult {
+    Consumed(AuthorizationCode),
+    AlreadyConsumed {
+        family_id: String,
+        user_id: String,
+        client_id: String,
+        resource: String,
+        scopes: Vec<String>,
+    },
+    NotFoundOrExpired,
+}
+```
+
+Every OAuth 2.1 transaction and authorization-code operation is strongly consistent with the most recent write and evaluates `expires_at` / `retain_until` against `now` directly, so correctness never depends on the reaper having swept expired rows. Digest parameters (`upstream_state_hash`, `nonce_hash`, `code_hash`) are `&Secret<String>`, preserving the compile-time span-redaction guarantee. `approve_auth_transaction` deletes `tx_id` and inserts `code` as one atomic unit; `consume_authorization_code` atomically transitions `consumed_at` from `None` to `Some(now)` and extends `retain_until`, returning `AlreadyConsumed` on any subsequent call until `retain_until`. `cleanup_expired_sessions` also reaps expired `AuthTransaction` rows (`expires_at < now`) and expired `AuthorizationCode` rows (`retain_until < now`), and its returned count includes them.
+
 ## Session-store conformance suite
 
 `crates/test-utils/src/session_contract.rs` exports the obligations above as generic
@@ -157,7 +224,16 @@ suite covers, at minimum:
 - `update_session_scopes` updates a live generation's scopes and returns `true`, returns `false` when the hash or `family_id` does not match a live generation or when the stored `scopes` differ from `expected_scopes`, and leaves the store unchanged on `false`; of two concurrent calls made with the same `expected_scopes` and different `new_scopes`, exactly one returns `true`;
 - `rotate_refresh_token` returns `false` and leaves the store byte-identical when
   `update_session_scopes` narrowed the live generation's scopes after the caller read it (SR2
-  scope-preservation race).
+  scope-preservation race);
+- `claim_auth_transaction_for_callback` succeeds once under concurrent calls with the matching `upstream_state_hash` and returns `None` on mismatch, expiry, or second call;
+- `put_auth_transaction` rejects a duplicate `tx_id` with `Error::StoreError` rather than overwriting, and `approve_auth_transaction` fails without consuming the transaction when `code.code_hash` already exists;
+- `set_auth_transaction_awaiting_consent` returns `true` exactly once for an unexpired `Exchanging` transaction and `false` — writing nothing — for a transaction that is absent, expired, or in any other state;
+- `get_auth_transaction` returns `Some` only in `AwaitingConsent` before `expires_at` (never in `PendingUpstream` or `Exchanging`);
+- `approve_auth_transaction` and `deny_auth_transaction` return `NonceMismatch` without mutating the transaction or writing a code when `nonce_hash` disagrees;
+- concurrent `approve_auth_transaction` calls on one transaction produce exactly one `Applied` and store one `AuthorizationCode`;
+- `consume_authorization_code` returns `Consumed` exactly once under concurrent calls, returns `AlreadyConsumed` with the code's `family_id` on subsequent calls before `retain_until`, and returns `NotFoundOrExpired` for unconsumed codes past `expires_at`;
+- `cleanup_expired_sessions` reclaims expired `AuthTransaction` rows and `AuthorizationCode`
+  rows past `retain_until` without removing live or replay-retained rows.
 
 Adapters needing a live backend keep their existing `#[ignore]` gating and environment-variable
 URLs; the suite runs against them in the integration job, and against SQLite, LMDB and
@@ -218,7 +294,10 @@ async fn validate_id_token(&self, id_token: &str) -> Result<IdentityClaims>;
 async fn revoke_token(&self, token: &str) -> Result<()>;
 fn provider_id(&self) -> &str;
 fn client_id(&self) -> &str;
+fn authorization_url(&self, redirect_uri: &str, state: &str, nonce: &str) -> Result<String>;
 ```
+
+Builds the upstream provider's authorization redirect URL with `response_type=code`, `client_id`, `redirect_uri`, configured `scopes`, `state`, `nonce`, and any provider `additional_params`. Returns `Error::ConfigError` for providers that do not support browser `GET /callback` redirects (such as Apple, which requires `response_mode=form_post` for email/name scopes).
 
 ### RateLimiter (`ports/rate_limit.rs`)
 
@@ -261,15 +340,28 @@ async fn notify_user_updated(&self, user: &User, changed_fields: &[&str]) -> Res
 async fn notify_user_deleted(&self, user_id: &str) -> Result<()>;
 ```
 
+### ClientResolver (`ports/client_resolver.rs`)
+
+The eighth port trait in `crates/core/src/ports/`. Resolves an OAuth 2.1 `client_id` to its verified client metadata:
+
+```rust
+#[async_trait]
+pub trait ClientResolver: Send + Sync {
+    async fn resolve(&self, client_id: &str) -> Result<Option<ResolvedClient>>;
+}
+```
+
+`Ok(Some(client))` reports a registered or verified client; `Ok(None)` reports an unknown `client_id`. `Err(_)` is reserved for dynamic resolvers whose remote metadata is malformed, refused, or unreachable; the static resolver never errors. The port does not enumerate the error variants: each dynamic resolver owns its own typed variant (change #83 adds `Error::CimdRejected` for its CIMD resolver, which `oauth_authorize` intercepts, audits, and returns as `InvalidClient`). `oauth_authorize` treats every resolver error as a non-redirecting failure. `StaticClientResolver` serves `[oauth21.clients.*]` in O(1) from a startup-validated map; `NoopClientResolver` always returns `Ok(None)` and is wired when `oauth21.enabled = false` or `server.role = "admin"`.
+
 ## Adapter inventory
 
 | Port | Adapter | Module | Notes |
 |---|---|---|---|
-| UserRepository + SessionRepository | DynamoDB | `adapters/dynamo` | single-table, GSI1; sessions, retirement items, single-use records, and a transactionally maintained per-user roster; see [08-persistence.md](08-persistence.md) |
-| UserRepository + SessionRepository | Postgres | `adapters/postgres` | `users` + `sessions` + `retired_refresh_tokens` + `single_use` tables, JSONB columns, `sqlx` |
-| UserRepository + SessionRepository | SQLite | `adapters/sqlite` | JSON-as-TEXT, WAL mode, `sqlx`; same four tables |
-| SessionRepository | LMDB | `adapters/lmdb` | embedded; `heed`; five DBs — `sessions`, `user_sessions`, `retired_tokens`, `family_index`, `single_use`; batched cleanup |
-| SessionRepository | Valkey/Redis | `adapters/valkey` | `fred`; `{prefix}session:{hash}`, `{prefix}retired:{hash}`, `{prefix}family:{family_id}` set, `{prefix}user_sessions:{user_id}` set (TTL bumped via `EXPIRE … GT`), `{prefix}active_sessions` counter, `{prefix}single_use:{digest}` (`SET NX EX` claim / `GETDEL` burn); Lua rotation and pipelined writes; cleanup prunes index sets and reconciles the counter |
+| UserRepository + SessionRepository | DynamoDB | `adapters/dynamo` | single-table, GSI1; sessions, retirement items, single-use records, OAuth 2.1 `AUTH_TX#` and `AUTH_CODE#` items, and a transactionally maintained per-user roster; see [08-persistence.md](08-persistence.md) |
+| UserRepository + SessionRepository | Postgres | `adapters/postgres` | `users` + `sessions` + `retired_refresh_tokens` + `single_use` + `oauth_auth_transactions` + `oauth_auth_codes` tables, JSONB columns, `sqlx` |
+| UserRepository + SessionRepository | SQLite | `adapters/sqlite` | JSON-as-TEXT, WAL mode, `sqlx`; same six tables |
+| SessionRepository | LMDB | `adapters/lmdb` | embedded; `heed`; seven DBs — `sessions`, `user_sessions`, `retired_tokens`, `family_index`, `single_use`, `oauth_auth_tx`, `oauth_auth_codes`; batched cleanup |
+| SessionRepository | Valkey/Redis | `adapters/valkey` | `fred`; `{prefix}session:{hash}`, `{prefix}retired:{hash}`, `{prefix}family:{family_id}` set, `{prefix}user_sessions:{user_id}` set (TTL bumped via `EXPIRE … GT`), `{prefix}active_sessions` counter, `{prefix}single_use:{digest}` (`SET NX EX` claim / `GETDEL` burn), `{prefix}oauth_tx:{tx_id}` and `{prefix}oauth_code:{code_hash}` JSON keys with Lua conditional transitions; Lua rotation and pipelined writes; cleanup prunes index sets and reconciles the counter |
 | KeyManager | AWS KMS | `adapters/kms` | RS/PS/ES 256/384/512; ECDSA DER→raw JWS conversion on sign; local verify against the cached public key; JWK cached on `OnceCell`; `Sign`/`GetPublicKey` |
 | KeyManager | Local Ed25519 | `adapters/local_keys` | EdDSA only; PKCS#8 PEM from file or bytes |
 | KeyManager | Noop | `adapters/noop` | every op errors; used in admin-only role |
@@ -282,6 +374,8 @@ async fn notify_user_deleted(&self, user_id: &str) -> Result<()>;
 | IdentityProvider | Apple | `providers/apple` | Tier 2; ES256 client JWT |
 | UserSync | Webhook | `adapters/webhook` | HMAC-SHA256 over timestamp + delivery id + body; one signature per delivery, reused across the retry burst |
 | UserSync | Noop | `adapters/noop` | always `Ok(())` |
+| ClientResolver | Static clients | `adapters/static_clients` | O(1) lookup over validated `[oauth21.clients.*]` config |
+| ClientResolver | Noop | `adapters/noop` | always `Ok(None)`; used when `oauth21.enabled = false` or in `admin`-only role |
 
 The KMS adapter's JWKs are strict RFC 7517/7518: RSA `n`/`e` are Base64urlUInt with no
 leading zero octets (`e = 65537` encodes as `AQAB`), and EC keys cover P-256, P-384, and
@@ -357,7 +451,10 @@ failure.
   at TTL expiry.
 - `discovery::discover(issuer, permitted)` — fetches and parses
   `.well-known/openid-configuration` into
-  `DiscoveryDocument { issuer, token_endpoint, jwks_uri, revocation_endpoint }`. A
+  `DiscoveryDocument { issuer, authorization_endpoint, token_endpoint, jwks_uri, revocation_endpoint }`
+  (`authorization_endpoint: Option<HttpsUrl>`; when present, it passes through the same
+  `check_pinned_origin` check and `parse_discovered_endpoint` validation as `token_endpoint`,
+  `jwks_uri`, and `revocation_endpoint`). A
   non-success HTTP status is rejected before the body is read, and the body is read through
   the transport's ceiling, so an oversized document is rejected before it is materialised.
   The parsed `issuer` must equal the configured issuer per RFC 8414 §3.3. Each endpoint the

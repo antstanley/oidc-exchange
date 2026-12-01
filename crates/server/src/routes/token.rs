@@ -7,7 +7,9 @@ use crate::error::ApiError;
 use crate::middleware::audit_context::AuditContext;
 use crate::state::AppState;
 use oidc_exchange_core::error::Error;
+use oidc_exchange_core::secret::Secret;
 use oidc_exchange_core::service::exchange::{ExchangeCredential, ExchangeRequest};
+use oidc_exchange_core::service::oauth21::OAuthCodeExchangeRequest;
 use oidc_exchange_core::service::refresh::RefreshRequest;
 
 /// The untrusted flattened wire shape of the `POST /token` body. It carries
@@ -36,6 +38,11 @@ pub struct TokenForm {
     pub client_id: Option<String>,
     /// Space-delimited requested scopes. Accepted only on `refresh_token`.
     pub scope: Option<String>,
+    /// OAuth 2.1 PKCE verifier (RFC 7636 §4.5). Recognised only when
+    /// `oauth21.enabled`, and then only on the OAuth 2.1
+    /// `authorization_code` grant; ignored like any unknown parameter
+    /// otherwise.
+    pub code_verifier: Option<String>,
 }
 
 /// All-optional mirror of `TokenForm` used only inside the extractor: a body
@@ -54,6 +61,7 @@ struct RawTokenForm {
     resource: Option<String>,
     client_id: Option<String>,
     scope: Option<String>,
+    code_verifier: Option<String>,
 }
 
 impl TryFrom<RawTokenForm> for TokenForm {
@@ -76,6 +84,7 @@ impl TryFrom<RawTokenForm> for TokenForm {
             resource: raw.resource,
             client_id: raw.client_id,
             scope: raw.scope,
+            code_verifier: raw.code_verifier,
         })
     }
 }
@@ -122,6 +131,16 @@ pub enum TokenGrant {
         /// it. Bearer credential: never logged, never persisted.
         provider_access_token: Option<String>,
     },
+    /// The OAuth 2.1 `authorization_code` grant (`provider` absent, only
+    /// when `oauth21.enabled`): a public PKCE client redeeming a code minted
+    /// by `/internal/oauth/transactions/{txId}/approve`.
+    OAuthAuthorizationCode {
+        code: String,
+        code_verifier: String,
+        redirect_uri: String,
+        client_id: String,
+        resource: String,
+    },
     RefreshToken {
         refresh_token: String,
         /// RFC 8707 resource indicator; must equal the family's audience.
@@ -151,7 +170,22 @@ pub enum TokenGrant {
 impl TryFrom<TokenForm> for TokenGrant {
     type Error = ApiError;
 
+    /// The table above with the OAuth 2.1 server disabled.
     fn try_from(form: TokenForm) -> Result<Self, Self::Error> {
+        Self::parse(form, false)
+    }
+}
+
+impl TokenGrant {
+    /// Apply the per-grant table. With `oauth21_enabled`, `authorization_code`
+    /// dispatches on `provider`: present → first-party (additionally
+    /// rejecting `code_verifier`); absent → OAuth 2.1, requiring `code`,
+    /// `code_verifier`, `redirect_uri`, `client_id`, and `resource` and
+    /// rejecting `id_token`, `refresh_token`, `provider_access_token`, and
+    /// `scope`. `code_verifier` is then also rejected on the `id_token` and
+    /// `refresh_token` grants. Disabled, `code_verifier` is not recognised
+    /// (ignored) and `authorization_code` always requires `provider`.
+    pub fn parse(form: TokenForm, oauth21_enabled: bool) -> Result<Self, ApiError> {
         const AUTHORIZATION_CODE: &str = "authorization_code";
         const ID_TOKEN: &str = "id_token";
         const REFRESH_TOKEN: &str = "refresh_token";
@@ -182,9 +216,46 @@ impl TryFrom<TokenForm> for TokenGrant {
             Ok(())
         };
 
+        // Disabled, the PKCE verifier is outside the recognised set.
+        let code_verifier = if oauth21_enabled {
+            form.code_verifier.clone()
+        } else {
+            None
+        };
+
         match form.grant_type.as_str() {
+            AUTHORIZATION_CODE if oauth21_enabled && form.provider.is_none() => {
+                for (present, name) in [
+                    (form.id_token.is_some(), "id_token"),
+                    (form.refresh_token.is_some(), "refresh_token"),
+                    (
+                        form.provider_access_token.is_some(),
+                        "provider_access_token",
+                    ),
+                    (form.scope.is_some(), "scope"),
+                ] {
+                    if present {
+                        return Err(cross_grant(name, AUTHORIZATION_CODE));
+                    }
+                }
+                let code = form.code.ok_or_else(|| missing("code"))?;
+                let code_verifier = code_verifier.ok_or_else(|| missing("code_verifier"))?;
+                let redirect_uri = form.redirect_uri.ok_or_else(|| missing("redirect_uri"))?;
+                let client_id = form.client_id.ok_or_else(|| missing("client_id"))?;
+                let resource = form.resource.ok_or_else(|| missing("resource"))?;
+                Ok(TokenGrant::OAuthAuthorizationCode {
+                    code,
+                    code_verifier,
+                    redirect_uri,
+                    client_id,
+                    resource,
+                })
+            }
             AUTHORIZATION_CODE => {
                 exchange_extras(&form, AUTHORIZATION_CODE)?;
+                if code_verifier.is_some() {
+                    return Err(cross_grant("code_verifier", AUTHORIZATION_CODE));
+                }
                 if form.id_token.is_some() {
                     return Err(cross_grant("id_token", AUTHORIZATION_CODE));
                 }
@@ -205,6 +276,9 @@ impl TryFrom<TokenForm> for TokenGrant {
             }
             ID_TOKEN => {
                 exchange_extras(&form, ID_TOKEN)?;
+                if code_verifier.is_some() {
+                    return Err(cross_grant("code_verifier", ID_TOKEN));
+                }
                 if form.code.is_some() {
                     return Err(cross_grant("code", ID_TOKEN));
                 }
@@ -237,6 +311,9 @@ impl TryFrom<TokenForm> for TokenGrant {
                 }
                 if form.provider_access_token.is_some() {
                     return Err(cross_grant("provider_access_token", REFRESH_TOKEN));
+                }
+                if code_verifier.is_some() {
+                    return Err(cross_grant("code_verifier", REFRESH_TOKEN));
                 }
                 let refresh_token = form.refresh_token.ok_or_else(|| missing("refresh_token"))?;
                 Ok(TokenGrant::RefreshToken {
@@ -272,7 +349,7 @@ pub async fn token_handler(
     // Parse/validate at the boundary: everything below this line sees a
     // coherent declared grant, so neither provider port is reachable for a
     // request whose fields disagree with its declared grant.
-    let grant = TokenGrant::try_from(form)?;
+    let grant = TokenGrant::parse(form, state.config.oauth21.enabled)?;
     match grant {
         TokenGrant::AuthorizationCode {
             provider,
@@ -304,6 +381,30 @@ pub async fn token_handler(
                     credential: ExchangeCredential::IdTokenAssertion { id_token },
                     provider,
                     provider_access_token,
+                    client_addr: audit_ctx.client_addr.clone(),
+                    user_agent: audit_ctx.user_agent.clone(),
+                    device_id: audit_ctx.device_id.clone(),
+                    location: audit_ctx.location.clone(),
+                })
+                .await?;
+            Ok(Json(result))
+        }
+        TokenGrant::OAuthAuthorizationCode {
+            code,
+            code_verifier,
+            redirect_uri,
+            client_id,
+            resource,
+        } => {
+            // Public clients only: any `Authorization` header is ignored.
+            let result = state
+                .service
+                .oauth_exchange_code(OAuthCodeExchangeRequest {
+                    code: Secret::new(code),
+                    code_verifier: Secret::new(code_verifier),
+                    redirect_uri,
+                    client_id,
+                    resource,
                     client_addr: audit_ctx.client_addr.clone(),
                     user_agent: audit_ctx.user_agent.clone(),
                     device_id: audit_ctx.device_id.clone(),
@@ -353,6 +454,7 @@ mod tests {
             resource: None,
             client_id: None,
             scope: None,
+            code_verifier: None,
         }
     }
 
@@ -577,6 +679,7 @@ mod tests {
             resource: None,
             client_id: None,
             scope: None,
+            code_verifier: None,
         };
         match TokenForm::try_from(raw) {
             Err(ApiError::Domain(Error::InvalidRequest { reason })) => assert_eq!(
@@ -584,6 +687,129 @@ mod tests {
                 "absent grant_type must classify as invalid_request, not 422 or unsupported"
             ),
             other => panic!("expected missing grant_type invalid_request, got {other:?}"),
+        }
+    }
+
+    fn oauth_form() -> TokenForm {
+        let mut form = form_with_grant("authorization_code");
+        form.code = Some("code-1".to_string());
+        form.code_verifier = Some("v".repeat(43));
+        form.redirect_uri = Some("http://127.0.0.1:8765/callback".to_string());
+        form.client_id = Some("claude-desktop".to_string());
+        form.resource = Some("https://mcp.example.com".to_string());
+        form
+    }
+
+    #[test]
+    fn oauth21_authorization_code_parses_only_when_enabled_and_provider_absent() {
+        assert_eq!(
+            TokenGrant::parse(oauth_form(), true).expect("parses"),
+            TokenGrant::OAuthAuthorizationCode {
+                code: "code-1".to_string(),
+                code_verifier: "v".repeat(43),
+                redirect_uri: "http://127.0.0.1:8765/callback".to_string(),
+                client_id: "claude-desktop".to_string(),
+                resource: "https://mcp.example.com".to_string(),
+            }
+        );
+        // Disabled: provider stays mandatory and the verifier is unrecognised.
+        match TokenGrant::parse(oauth_form(), false) {
+            Err(ApiError::Domain(Error::InvalidTarget { .. })) => {}
+            other => panic!("disabled oauth form must fail as first-party, got {other:?}"),
+        }
+        let mut first_party = form_with_grant("authorization_code");
+        first_party.provider = Some("google".to_string());
+        first_party.code = Some("abc".to_string());
+        first_party.redirect_uri = Some("https://app.example.com/cb".to_string());
+        first_party.code_verifier = Some("v".repeat(43));
+        assert!(matches!(
+            TokenGrant::parse(first_party, false),
+            Ok(TokenGrant::AuthorizationCode { .. })
+        ));
+    }
+
+    #[test]
+    fn oauth21_authorization_code_requires_and_rejects_its_closed_set() {
+        for name in [
+            "code",
+            "code_verifier",
+            "redirect_uri",
+            "client_id",
+            "resource",
+        ] {
+            let mut form = oauth_form();
+            match name {
+                "code" => form.code = None,
+                "code_verifier" => form.code_verifier = None,
+                "redirect_uri" => form.redirect_uri = None,
+                "client_id" => form.client_id = None,
+                _ => form.resource = None,
+            }
+            match TokenGrant::parse(form, true) {
+                Err(ApiError::Domain(Error::InvalidRequest { reason })) => {
+                    assert_eq!(reason, format!("missing required parameter: {name}"))
+                }
+                other => panic!("missing {name}: got {other:?}"),
+            }
+        }
+        for name in [
+            "id_token",
+            "refresh_token",
+            "provider_access_token",
+            "scope",
+        ] {
+            let mut form = oauth_form();
+            match name {
+                "id_token" => form.id_token = Some("x".to_string()),
+                "refresh_token" => form.refresh_token = Some("x".to_string()),
+                "provider_access_token" => form.provider_access_token = Some("x".to_string()),
+                _ => form.scope = Some("mcp:read".to_string()),
+            }
+            match TokenGrant::parse(form, true) {
+                Err(ApiError::Domain(Error::InvalidRequest { reason })) => assert_eq!(
+                    reason,
+                    format!("{name} is not a parameter of the authorization_code grant")
+                ),
+                other => panic!("cross-grant {name}: got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn enabled_rejects_code_verifier_on_every_other_grant() {
+        let mut first_party = form_with_grant("authorization_code");
+        first_party.provider = Some("google".to_string());
+        first_party.code_verifier = Some("v".repeat(43));
+        expect_cross_grant_enabled(first_party, "code_verifier", "authorization_code");
+
+        let mut id_token = form_with_grant("id_token");
+        id_token.provider = Some("google".to_string());
+        id_token.id_token = Some("x".to_string());
+        id_token.code_verifier = Some("v".repeat(43));
+        expect_cross_grant_enabled(id_token, "code_verifier", "id_token");
+
+        let mut refresh = form_with_grant("refresh_token");
+        refresh.refresh_token = Some("rt".to_string());
+        refresh.code_verifier = Some("v".repeat(43));
+        expect_cross_grant_enabled(refresh, "code_verifier", "refresh_token");
+
+        // First-party mode still refuses a resource as invalid_target first.
+        let mut first_party = form_with_grant("authorization_code");
+        first_party.provider = Some("google".to_string());
+        first_party.resource = Some("https://mcp.example.com".to_string());
+        assert!(matches!(
+            TokenGrant::parse(first_party, true),
+            Err(ApiError::Domain(Error::InvalidTarget { .. }))
+        ));
+    }
+
+    fn expect_cross_grant_enabled(form: TokenForm, name: &str, grant: &str) {
+        match TokenGrant::parse(form, true) {
+            Err(ApiError::Domain(Error::InvalidRequest { reason })) => assert_eq!(
+                reason,
+                format!("{name} is not a parameter of the {grant} grant")
+            ),
+            other => panic!("expected cross-grant {name}/{grant}, got {other:?}"),
         }
     }
 }

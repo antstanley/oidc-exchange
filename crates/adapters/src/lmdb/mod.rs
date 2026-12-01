@@ -3,7 +3,9 @@ use chrono::{DateTime, Utc};
 use heed::types::{Bytes, Str};
 use heed::{CommitOrAbort, Database, Env, EnvOpenOptions, RwTxn};
 use oidc_exchange_core::domain::{
-    is_valid_family_id, RefreshResolution, RetiredRefreshToken, Session, SessionKind,
+    is_valid_family_id, AuthCodeConsumeResult, AuthTransaction, AuthTransactionState,
+    AuthTxDecisionResult, AuthorizationCode, RefreshResolution, RetiredRefreshToken, Session,
+    SessionKind,
 };
 use oidc_exchange_core::error::Error;
 use oidc_exchange_core::ports::SessionRepository;
@@ -36,22 +38,34 @@ const FAMILY_INDEX_KIND_LIVE: &str = "live";
 /// retirement record.
 const FAMILY_INDEX_KIND_RETIRED: &str = "retired";
 
+/// Named databases the environment holds: the five session-store databases
+/// plus `oauth_auth_tx` and `oauth_auth_codes`.
+const LMDB_MAX_DBS: u32 = 7;
+
 /// An expired entry queued for deletion by the batched sweep, carrying
 /// everything needed to unhook its index filings.
 enum Expired {
     /// Boxed: a `Session` is several times larger than a retirement record.
     Live(Box<Session>),
     Retired(RetiredRefreshToken),
+    /// An OAuth 2.1 transaction (by `tx_id`) whose `expires_at` had passed
+    /// at read time; re-checked inside the delete transaction.
+    AuthTx(String),
+    /// An OAuth 2.1 authorization code (by `code_hash`) whose `retain_until`
+    /// had passed at read time; re-checked inside the delete transaction.
+    AuthCode(String),
 }
 
-/// The four named databases, cloned out for movement into a
-/// `spawn_blocking` closure (`heed::Database` is a cheap copyable handle).
+/// The named databases, cloned out for movement into a `spawn_blocking`
+/// closure (`heed::Database` is a cheap copyable handle).
 #[derive(Clone, Copy)]
 struct Dbs {
     sessions: Database<'static, Str, Bytes>,
     user_sessions: Database<'static, Str, Str>,
     retired_tokens: Database<'static, Str, Bytes>,
     family_index: Database<'static, Str, Str>,
+    oauth_auth_tx: Database<'static, Str, Bytes>,
+    oauth_auth_codes: Database<'static, Str, Bytes>,
 }
 
 impl Dbs {
@@ -118,11 +132,36 @@ fn remove_retired_entry_raw(
     Ok(existed)
 }
 
+/// Delete one OAuth 2.1 row from `db` iff it is still present, decodable,
+/// and `expired` by the sweep's `now` *inside this write transaction*. The
+/// read phase's snapshot may be stale: a transition driven by a caller whose
+/// `now` lags the sweeper's may have extended the row's deadline since.
+fn remove_expired_oauth_row_raw<T: serde::de::DeserializeOwned>(
+    db: Database<'static, Str, Bytes>,
+    wtxn: &mut RwTxn,
+    key: &str,
+    expired: impl FnOnce(&T) -> bool,
+) -> Result<bool, heed::Error> {
+    let still_expired = match db.get(wtxn, key)? {
+        Some(bytes) => serde_json::from_slice::<T>(bytes).is_ok_and(|row| expired(&row)),
+        None => false,
+    };
+    if !still_expired {
+        return Ok(false);
+    }
+    db.delete(wtxn, key)
+}
+
 /// Delete one slice of the sweep queue inside a single committed write
 /// transaction, returning the number of entries actually removed. The raw
 /// `heed::Error` is returned so the caller can distinguish a `MAP_FULL`
 /// condition (shrink and retry) from every other failure (surface it).
-fn commit_deletion_batch(env: &Env, dbs: &Dbs, batch: &[Expired]) -> Result<u64, heed::Error> {
+fn commit_deletion_batch(
+    env: &Env,
+    dbs: &Dbs,
+    batch: &[Expired],
+    now: DateTime<Utc>,
+) -> Result<u64, heed::Error> {
     let mut wtxn = env.write_txn()?;
     let mut removed: u64 = 0;
     for entry in batch {
@@ -131,6 +170,18 @@ fn commit_deletion_batch(env: &Env, dbs: &Dbs, batch: &[Expired]) -> Result<u64,
                 remove_live_entry_raw(dbs, &mut wtxn, session.refresh_token_hash.expose(), session)?
             }
             Expired::Retired(record) => remove_retired_entry_raw(dbs, &mut wtxn, record)?,
+            Expired::AuthTx(tx_id) => remove_expired_oauth_row_raw(
+                dbs.oauth_auth_tx,
+                &mut wtxn,
+                tx_id,
+                |tx: &AuthTransaction| oauth_tx_reapable(tx, now),
+            )?,
+            Expired::AuthCode(code_hash) => remove_expired_oauth_row_raw(
+                dbs.oauth_auth_codes,
+                &mut wtxn,
+                code_hash,
+                |code: &AuthorizationCode| oauth_code_reapable(code, now),
+            )?,
         };
         removed += u64::from(existed);
     }
@@ -174,9 +225,70 @@ fn retirement_record(
     }
 }
 
+/// Whether the sweep may reclaim `tx`: its `expires_at` is strictly before
+/// `now` (the port's `expires_at < now`).
+fn oauth_tx_reapable(tx: &AuthTransaction, now: DateTime<Utc>) -> bool {
+    tx.expires_at < now
+}
+
+/// Whether the sweep may reclaim `code`: its `retain_until` is strictly
+/// before `now`. Keyed on `retain_until`, never `expires_at`, so a consumed
+/// code inside its replay-retention window survives.
+fn oauth_code_reapable(code: &AuthorizationCode, now: DateTime<Utc>) -> bool {
+    code.retain_until < now
+}
+
+/// A store error for an OAuth 2.1 row that does not decode. The serde message
+/// is deliberately withheld (it can quote field values, digests included);
+/// only the position survives.
+fn oauth_decode_err(what: &str, e: &serde_json::Error) -> Error {
+    Error::StoreError {
+        detail: format!(
+            "undecodable {what} row (line {}, column {}; content withheld)",
+            e.line(),
+            e.column()
+        ),
+    }
+}
+
+fn decode_auth_tx(bytes: &[u8]) -> oidc_exchange_core::error::Result<AuthTransaction> {
+    serde_json::from_slice(bytes).map_err(|e| oauth_decode_err("oauth_auth_tx", &e))
+}
+
+fn decode_auth_code(bytes: &[u8]) -> oidc_exchange_core::error::Result<AuthorizationCode> {
+    serde_json::from_slice(bytes).map_err(|e| oauth_decode_err("oauth_auth_codes", &e))
+}
+
+fn encode_oauth_row<T: serde::Serialize>(row: &T) -> oidc_exchange_core::error::Result<Vec<u8>> {
+    serde_json::to_vec(row).map_err(Dbs::store_err)
+}
+
+/// The shared pre-check of `approve_auth_transaction` and
+/// `deny_auth_transaction` (port steps 1–2), evaluated against the row read
+/// inside the caller's write transaction: `Ok(tx)` to proceed, or the refusal
+/// to return without writing anything.
+fn decide_auth_transaction(
+    stored: Option<&[u8]>,
+    nonce_hash: &Secret<String>,
+    now: DateTime<Utc>,
+) -> oidc_exchange_core::error::Result<Result<AuthTransaction, AuthTxDecisionResult>> {
+    let Some(bytes) = stored else {
+        return Ok(Err(AuthTxDecisionResult::NotFoundOrExpired));
+    };
+    let tx = decode_auth_tx(bytes)?;
+    if tx.state != AuthTransactionState::AwaitingConsent || tx.expires_at <= now {
+        return Ok(Err(AuthTxDecisionResult::NotFoundOrExpired));
+    }
+    // `Secret<String>`'s equality is constant-time.
+    match &tx.nonce_hash {
+        Some(stored_nonce) if stored_nonce == nonce_hash => Ok(Ok(tx)),
+        _ => Ok(Err(AuthTxDecisionResult::NonceMismatch)),
+    }
+}
+
 /// LMDB-backed session repository using the `heed` crate.
 ///
-/// Five named databases are maintained:
+/// Seven named databases are maintained:
 /// - `sessions`: `token_hash -> JSON(Session)` (the live generations)
 /// - `user_sessions`: `"{user_id}:{token_hash}" -> ""` (revoke-all index)
 /// - `retired_tokens`: `token_hash -> JSON(RetiredRefreshToken)` (reuse
@@ -186,6 +298,10 @@ fn retirement_record(
 ///   family id or hash, so no key is a prefix of another family's keys)
 /// - `single_use`: `digest_key -> RFC3339(expires_at)` for single-use records
 ///   (nonces, assertion-replay markers)
+/// - `oauth_auth_tx`: `tx_id -> JSON(AuthTransaction)` (OAuth 2.1 in-flight
+///   authorizations)
+/// - `oauth_auth_codes`: `code_hash -> JSON(AuthorizationCode)` (OAuth 2.1
+///   single-use codes, retained until `retain_until` for replay detection)
 ///
 /// Every mutation touches all the databases its effect spans inside one write
 /// transaction, which is what makes rotation atomic (SR2) and revocation
@@ -206,6 +322,10 @@ pub struct LmdbSessionRepository {
     /// namespaced digest. A separate named database keeps their key space
     /// disjoint from session token hashes.
     single_use: Database<'static, Str, Str>,
+    /// OAuth 2.1 transactions keyed by `tx_id`.
+    oauth_auth_tx: Database<'static, Str, Bytes>,
+    /// OAuth 2.1 authorization codes keyed by `code_hash`.
+    oauth_auth_codes: Database<'static, Str, Bytes>,
 }
 
 /// Build the composite key used in the `user_sessions` index.
@@ -234,13 +354,21 @@ impl LmdbSessionRepository {
 
         let env = unsafe {
             EnvOpenOptions::new()
-                .max_dbs(5)
+                .max_dbs(LMDB_MAX_DBS)
                 .map_size((max_size_mb * 1024 * 1024) as usize)
                 .open(path)?
         };
 
         let wtxn = env.write_txn()?;
-        let (sessions, user_sessions, retired_tokens, family_index, single_use) = env
+        let (
+            sessions,
+            user_sessions,
+            retired_tokens,
+            family_index,
+            single_use,
+            oauth_auth_tx,
+            oauth_auth_codes,
+        ) = env
             .create_databases_and_commit(wtxn, |opener, wtxn| -> Result<_, heed::Error> {
                 Ok(CommitOrAbort::<_, ()>::Commit((
                     opener.create_database::<Str, Bytes>(wtxn, Some("sessions"))?,
@@ -248,6 +376,8 @@ impl LmdbSessionRepository {
                     opener.create_database::<Str, Bytes>(wtxn, Some("retired_tokens"))?,
                     opener.create_database::<Str, Str>(wtxn, Some("family_index"))?,
                     opener.create_database::<Str, Str>(wtxn, Some("single_use"))?,
+                    opener.create_database::<Str, Bytes>(wtxn, Some("oauth_auth_tx"))?,
+                    opener.create_database::<Str, Bytes>(wtxn, Some("oauth_auth_codes"))?,
                 )))
             })?
             .unwrap_commit();
@@ -260,6 +390,8 @@ impl LmdbSessionRepository {
             family_index,
             reuse_retention_secs,
             single_use,
+            oauth_auth_tx,
+            oauth_auth_codes,
         })
     }
 
@@ -269,7 +401,27 @@ impl LmdbSessionRepository {
             user_sessions: self.user_sessions,
             retired_tokens: self.retired_tokens,
             family_index: self.family_index,
+            oauth_auth_tx: self.oauth_auth_tx,
+            oauth_auth_codes: self.oauth_auth_codes,
         }
+    }
+
+    /// Run `op` on the blocking pool with the environment and database
+    /// handles. Every OAuth 2.1 method opens exactly one transaction inside
+    /// `op`; LMDB write transactions are exclusive, so each read-check-write
+    /// is one atomic unit (OA3/OA4) and readers see the latest commit (OA1).
+    async fn oauth_blocking<T, F>(&self, op: F) -> oidc_exchange_core::error::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Env, Dbs) -> oidc_exchange_core::error::Result<T> + Send + 'static,
+    {
+        let env = self.env.clone();
+        let dbs = self.databases();
+        tokio::task::spawn_blocking(move || op(&env, dbs))
+            .await
+            .map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })?
     }
 }
 
@@ -724,13 +876,16 @@ impl SessionRepository for LmdbSessionRepository {
         })?
     }
 
-    /// Delete every expired session and expired retirement record, committing
-    /// the deletes in fixed-size [`LMDB_CLEANUP_BATCH_SIZE`] batches rather
-    /// than one all-or-nothing transaction: each commit frees pages back to
-    /// the map, so the sweep stays effective on a map filled near capacity
-    /// where a single transaction would fail `MDB_MAP_FULL`. The count is the
-    /// number of entries actually removed (an entry concurrently revoked
-    /// between the read and its batch is simply no longer there).
+    /// Delete every expired session, expired retirement record, OAuth 2.1
+    /// transaction past `expires_at`, and OAuth 2.1 authorization code past
+    /// `retain_until`, committing the deletes in fixed-size
+    /// [`LMDB_CLEANUP_BATCH_SIZE`] batches rather than one all-or-nothing
+    /// transaction: each commit frees pages back to the map, so the sweep
+    /// stays effective on a map filled near capacity where a single
+    /// transaction would fail `MDB_MAP_FULL`. The count is the number of
+    /// entries actually removed (an entry concurrently revoked between the
+    /// read and its batch is simply no longer there, and an OAuth row whose
+    /// deadline moved since the read is re-checked and kept).
     #[instrument(skip(self))]
     async fn cleanup_expired_sessions(&self) -> oidc_exchange_core::error::Result<u64> {
         let env = self.env.clone();
@@ -763,6 +918,27 @@ impl SessionRepository for LmdbSessionRepository {
                         }
                     }
                 }
+                // OAuth 2.1 rows: transactions past `expires_at`, codes past
+                // `retain_until` (a consumed code inside its retention window
+                // is replay evidence and survives).
+                let iter = dbs.oauth_auth_tx.iter(&rtxn).map_err(Dbs::store_err)?;
+                for result in iter {
+                    let (key, bytes) = result.map_err(Dbs::store_err)?;
+                    if serde_json::from_slice::<AuthTransaction>(bytes)
+                        .is_ok_and(|tx| oauth_tx_reapable(&tx, now))
+                    {
+                        expired.push(Expired::AuthTx(key.to_owned()));
+                    }
+                }
+                let iter = dbs.oauth_auth_codes.iter(&rtxn).map_err(Dbs::store_err)?;
+                for result in iter {
+                    let (key, bytes) = result.map_err(Dbs::store_err)?;
+                    if serde_json::from_slice::<AuthorizationCode>(bytes)
+                        .is_ok_and(|code| oauth_code_reapable(&code, now))
+                    {
+                        expired.push(Expired::AuthCode(key.to_owned()));
+                    }
+                }
             }
 
             // Delete phase: one committed write transaction per batch, each
@@ -778,7 +954,7 @@ impl SessionRepository for LmdbSessionRepository {
                 let mut width = LMDB_CLEANUP_BATCH_SIZE.min(expired.len() - cursor);
                 let mut halvings: u32 = 0;
                 loop {
-                    match commit_deletion_batch(&env, &dbs, &expired[cursor..cursor + width]) {
+                    match commit_deletion_batch(&env, &dbs, &expired[cursor..cursor + width], now) {
                         Ok(removed) => {
                             deleted += removed;
                             break;
@@ -1176,6 +1352,287 @@ impl SessionRepository for LmdbSessionRepository {
         .map_err(|e| Error::StoreError {
             detail: e.to_string(),
         })?
+    }
+
+    // ------------------------------------------------------------------
+    // OAuth 2.1 transactions and authorization codes (contract: the
+    // `SessionRepository` OA1–OA6 docs; conformance:
+    // `oidc_exchange_test_utils::oauth21_contract`). Each method is one
+    // `heed` transaction on the blocking pool: a write transaction for every
+    // check-and-write (exclusive, so the check and the write are one atomic
+    // unit and a refusal aborts having written nothing), a read transaction
+    // for the read-only lookup. Expiry is evaluated against the caller's
+    // `now`, never against whether the sweep has run (OA2). Spans record no
+    // argument values beyond `tx_id`: digests never reach telemetry.
+    // ------------------------------------------------------------------
+
+    #[instrument(skip_all, fields(tx_id = %tx.tx_id))]
+    async fn put_auth_transaction(
+        &self,
+        tx: &AuthTransaction,
+    ) -> oidc_exchange_core::error::Result<()> {
+        assert!(!tx.tx_id.is_empty(), "transaction id must be non-empty");
+        let tx_id = tx.tx_id.clone();
+        let json = encode_oauth_row(tx)?;
+        self.oauth_blocking(move |env, dbs| {
+            let mut wtxn = env.write_txn().map_err(Dbs::store_err)?;
+            // Insert-only (OA6): any existing row, expired or not, blocks.
+            if dbs
+                .oauth_auth_tx
+                .get(&wtxn, &tx_id)
+                .map_err(Dbs::store_err)?
+                .is_some()
+            {
+                return Err(Error::StoreError {
+                    detail: "auth transaction already exists".to_string(),
+                });
+            }
+            dbs.oauth_auth_tx
+                .put(&mut wtxn, &tx_id, &json)
+                .map_err(Dbs::store_err)?;
+            wtxn.commit().map_err(Dbs::store_err)
+        })
+        .await
+    }
+
+    #[instrument(skip_all, fields(tx_id = %tx_id))]
+    async fn claim_auth_transaction_for_callback(
+        &self,
+        tx_id: &str,
+        upstream_state_hash: &Secret<String>,
+        now: DateTime<Utc>,
+    ) -> oidc_exchange_core::error::Result<Option<AuthTransaction>> {
+        let tx_id = tx_id.to_owned();
+        let upstream_state_hash = upstream_state_hash.clone();
+        self.oauth_blocking(move |env, dbs| {
+            let mut wtxn = env.write_txn().map_err(Dbs::store_err)?;
+            let Some(bytes) = dbs
+                .oauth_auth_tx
+                .get(&wtxn, &tx_id)
+                .map_err(Dbs::store_err)?
+            else {
+                return Ok(None);
+            };
+            let mut tx = decode_auth_tx(bytes)?;
+            // `Secret<String>`'s equality is constant-time.
+            if tx.state != AuthTransactionState::PendingUpstream
+                || tx.expires_at <= now
+                || tx.upstream_state_hash != upstream_state_hash
+            {
+                return Ok(None);
+            }
+            tx.state = AuthTransactionState::Exchanging;
+            let json = encode_oauth_row(&tx)?;
+            dbs.oauth_auth_tx
+                .put(&mut wtxn, &tx_id, &json)
+                .map_err(Dbs::store_err)?;
+            wtxn.commit().map_err(Dbs::store_err)?;
+            Ok(Some(tx))
+        })
+        .await
+    }
+
+    #[instrument(skip_all, fields(tx_id = %tx_id))]
+    async fn set_auth_transaction_awaiting_consent(
+        &self,
+        tx_id: &str,
+        user_id: &str,
+        email: Option<&str>,
+        display_name: Option<&str>,
+        nonce_hash: &Secret<String>,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> oidc_exchange_core::error::Result<bool> {
+        let tx_id = tx_id.to_owned();
+        let user_id = user_id.to_owned();
+        let email = email.map(str::to_owned);
+        let display_name = display_name.map(str::to_owned);
+        let nonce_hash = nonce_hash.clone();
+        self.oauth_blocking(move |env, dbs| {
+            let mut wtxn = env.write_txn().map_err(Dbs::store_err)?;
+            let Some(bytes) = dbs
+                .oauth_auth_tx
+                .get(&wtxn, &tx_id)
+                .map_err(Dbs::store_err)?
+            else {
+                return Ok(false);
+            };
+            let mut tx = decode_auth_tx(bytes)?;
+            if tx.state != AuthTransactionState::Exchanging || tx.expires_at <= now {
+                return Ok(false);
+            }
+            tx.state = AuthTransactionState::AwaitingConsent;
+            tx.user_id = Some(user_id);
+            tx.email = email;
+            tx.display_name = display_name;
+            tx.nonce_hash = Some(nonce_hash);
+            tx.expires_at = expires_at;
+            let json = encode_oauth_row(&tx)?;
+            dbs.oauth_auth_tx
+                .put(&mut wtxn, &tx_id, &json)
+                .map_err(Dbs::store_err)?;
+            wtxn.commit().map_err(Dbs::store_err)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    #[instrument(skip_all, fields(tx_id = %tx_id))]
+    async fn get_auth_transaction(
+        &self,
+        tx_id: &str,
+        now: DateTime<Utc>,
+    ) -> oidc_exchange_core::error::Result<Option<AuthTransaction>> {
+        let tx_id = tx_id.to_owned();
+        self.oauth_blocking(move |env, dbs| {
+            let rtxn = env.read_txn().map_err(Dbs::store_err)?;
+            let Some(bytes) = dbs
+                .oauth_auth_tx
+                .get(&rtxn, &tx_id)
+                .map_err(Dbs::store_err)?
+            else {
+                return Ok(None);
+            };
+            let tx = decode_auth_tx(bytes)?;
+            Ok(
+                (tx.state == AuthTransactionState::AwaitingConsent && tx.expires_at > now)
+                    .then_some(tx),
+            )
+        })
+        .await
+    }
+
+    #[instrument(skip_all, fields(tx_id = %tx_id))]
+    async fn approve_auth_transaction(
+        &self,
+        tx_id: &str,
+        nonce_hash: &Secret<String>,
+        code: &AuthorizationCode,
+        now: DateTime<Utc>,
+    ) -> oidc_exchange_core::error::Result<AuthTxDecisionResult> {
+        assert!(
+            !code.code_hash.expose().is_empty(),
+            "authorization code hash must be non-empty"
+        );
+        let tx_id = tx_id.to_owned();
+        let nonce_hash = nonce_hash.clone();
+        let code_hash = code.code_hash.clone();
+        let code_json = encode_oauth_row(code)?;
+        self.oauth_blocking(move |env, dbs| {
+            let mut wtxn = env.write_txn().map_err(Dbs::store_err)?;
+            let stored = dbs
+                .oauth_auth_tx
+                .get(&wtxn, &tx_id)
+                .map_err(Dbs::store_err)?;
+            let tx = match decide_auth_transaction(stored, &nonce_hash, now)? {
+                Ok(tx) => tx,
+                Err(refusal) => return Ok(refusal),
+            };
+            // Insert-only (OA6): an existing code under this hash aborts the
+            // whole transaction, so neither effect applies (OA4).
+            if dbs
+                .oauth_auth_codes
+                .get(&wtxn, code_hash.expose())
+                .map_err(Dbs::store_err)?
+                .is_some()
+            {
+                return Err(Error::StoreError {
+                    detail: "authorization code already exists".to_string(),
+                });
+            }
+            dbs.oauth_auth_tx
+                .delete(&mut wtxn, &tx_id)
+                .map_err(Dbs::store_err)?;
+            dbs.oauth_auth_codes
+                .put(&mut wtxn, code_hash.expose(), &code_json)
+                .map_err(Dbs::store_err)?;
+            wtxn.commit().map_err(Dbs::store_err)?;
+            Ok(AuthTxDecisionResult::Applied(tx))
+        })
+        .await
+    }
+
+    #[instrument(skip_all, fields(tx_id = %tx_id))]
+    async fn deny_auth_transaction(
+        &self,
+        tx_id: &str,
+        nonce_hash: &Secret<String>,
+        now: DateTime<Utc>,
+    ) -> oidc_exchange_core::error::Result<AuthTxDecisionResult> {
+        let tx_id = tx_id.to_owned();
+        let nonce_hash = nonce_hash.clone();
+        self.oauth_blocking(move |env, dbs| {
+            let mut wtxn = env.write_txn().map_err(Dbs::store_err)?;
+            let stored = dbs
+                .oauth_auth_tx
+                .get(&wtxn, &tx_id)
+                .map_err(Dbs::store_err)?;
+            let tx = match decide_auth_transaction(stored, &nonce_hash, now)? {
+                Ok(tx) => tx,
+                Err(refusal) => return Ok(refusal),
+            };
+            dbs.oauth_auth_tx
+                .delete(&mut wtxn, &tx_id)
+                .map_err(Dbs::store_err)?;
+            wtxn.commit().map_err(Dbs::store_err)?;
+            Ok(AuthTxDecisionResult::Applied(tx))
+        })
+        .await
+    }
+
+    #[instrument(skip_all, fields(tx_id = %tx_id))]
+    async fn delete_auth_transaction(&self, tx_id: &str) -> oidc_exchange_core::error::Result<()> {
+        let tx_id = tx_id.to_owned();
+        self.oauth_blocking(move |env, dbs| {
+            let mut wtxn = env.write_txn().map_err(Dbs::store_err)?;
+            dbs.oauth_auth_tx
+                .delete(&mut wtxn, &tx_id)
+                .map_err(Dbs::store_err)?;
+            wtxn.commit().map_err(Dbs::store_err)
+        })
+        .await
+    }
+
+    #[instrument(skip_all)]
+    async fn consume_authorization_code(
+        &self,
+        code_hash: &Secret<String>,
+        now: DateTime<Utc>,
+        retain_until: DateTime<Utc>,
+    ) -> oidc_exchange_core::error::Result<AuthCodeConsumeResult> {
+        let code_hash = code_hash.clone();
+        self.oauth_blocking(move |env, dbs| {
+            let mut wtxn = env.write_txn().map_err(Dbs::store_err)?;
+            let Some(bytes) = dbs
+                .oauth_auth_codes
+                .get(&wtxn, code_hash.expose())
+                .map_err(Dbs::store_err)?
+            else {
+                return Ok(AuthCodeConsumeResult::NotFoundOrExpired);
+            };
+            let mut code = decode_auth_code(bytes)?;
+            match code.consumed_at {
+                None if code.expires_at > now => {
+                    code.consumed_at = Some(now);
+                    code.retain_until = retain_until;
+                    let json = encode_oauth_row(&code)?;
+                    dbs.oauth_auth_codes
+                        .put(&mut wtxn, code_hash.expose(), &json)
+                        .map_err(Dbs::store_err)?;
+                    wtxn.commit().map_err(Dbs::store_err)?;
+                    Ok(AuthCodeConsumeResult::Consumed(code))
+                }
+                Some(_) if code.retain_until > now => Ok(AuthCodeConsumeResult::AlreadyConsumed {
+                    family_id: code.family_id,
+                    user_id: code.user_id,
+                    client_id: code.client_id,
+                    resource: code.resource,
+                    scopes: code.scopes,
+                }),
+                _ => Ok(AuthCodeConsumeResult::NotFoundOrExpired),
+            }
+        })
+        .await
     }
 }
 
@@ -1606,6 +2063,73 @@ mod single_use_tests {
     async fn lmdb_session_store_meets_sr1_through_sr5() {
         let test = create_test_repo().await;
         session_contract::assert_full_conformance(&test.repo, "lmdb-session-conformance").await;
+    }
+
+    /// The full OAuth 2.1 persistence suite (OA1–OA6) against the LMDB
+    /// store, including sweep reclamation by `cleanup_expired_sessions`.
+    #[tokio::test]
+    async fn lmdb_oauth21_store_meets_oa1_through_oa6() {
+        let test = create_test_repo().await;
+        oidc_exchange_test_utils::oauth21_contract::assert_full_oauth21_conformance(
+            &test.repo,
+            "lmdb-oauth21-conformance",
+        )
+        .await;
+    }
+
+    /// An environment written by the five-database layout (before the OAuth
+    /// 2.1 databases existed) reopens under the seven-database layout: the
+    /// two new databases are created on open and the existing ones are kept.
+    #[tokio::test]
+    async fn five_database_environment_reopens_with_oauth_databases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("legacy.lmdb");
+        std::fs::create_dir_all(&path).expect("create env dir");
+        {
+            let env = unsafe {
+                EnvOpenOptions::new()
+                    .max_dbs(5)
+                    .map_size(16 * 1024 * 1024)
+                    .open(&path)
+                    .expect("open legacy env")
+            };
+            let wtxn = env.write_txn().expect("write txn");
+            env.create_databases_and_commit(wtxn, |opener, wtxn| -> Result<_, heed::Error> {
+                for name in [
+                    "sessions",
+                    "user_sessions",
+                    "retired_tokens",
+                    "family_index",
+                    "single_use",
+                ] {
+                    opener.create_database::<Str, Bytes>(wtxn, Some(name))?;
+                }
+                Ok(CommitOrAbort::<_, ()>::Commit(()))
+            })
+            .expect("create legacy layout")
+            .unwrap_commit();
+        }
+
+        let repo = LmdbSessionRepository::new(
+            path.to_str().expect("utf8 path"),
+            16,
+            TEST_REUSE_RETENTION_SECS,
+        )
+        .expect("reopen under the seven-database layout");
+        let base = oidc_exchange_test_utils::oauth21_contract::oauth21_base_instant();
+        let tx = oidc_exchange_test_utils::oauth21_contract::pending_transaction(
+            "lmdb-legacy-env",
+            "reopen",
+            base,
+        );
+        repo.put_auth_transaction(&tx)
+            .await
+            .expect("the oauth_auth_tx database is usable after reopening");
+        assert!(repo
+            .claim_auth_transaction_for_callback(&tx.tx_id, &tx.upstream_state_hash, base)
+            .await
+            .expect("claim")
+            .is_some());
     }
 
     /// A legacy row's first redemption swaps atomically but writes no

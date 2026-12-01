@@ -64,6 +64,7 @@ fn build_e2e_planes_with_config(config: Config) -> Routers {
         Box::new(MockUserSync::new()),
         Box::new(MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
 
@@ -107,6 +108,7 @@ fn build_production_audit_router(
         Box::new(MockUserSync::new()),
         Box::new(oidc_exchange_adapters::noop::NoopRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
     let app = build_router_with_rate_limiter(&config, service, Arc::new(public_limiter));
@@ -147,6 +149,7 @@ fn build_throttled_router(
         Box::new(MockUserSync::new()),
         Box::new(service_limiter),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
     build_router_with_rate_limiter(&config, service, Arc::new(public_limiter))
@@ -572,6 +575,7 @@ async fn production_router_enforce_audit_failure_cleans_up_token_session() {
         Box::new(MockUserSync::new()),
         Box::new(oidc_exchange_adapters::noop::NoopRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
     let app = build_router_with_rate_limiter(
@@ -616,6 +620,7 @@ async fn production_router_enforce_revoke_audit_failure_is_status_indistinguisha
         Box::new(MockUserSync::new()),
         Box::new(oidc_exchange_adapters::noop::NoopRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
     let app = build_router_with_rate_limiter(
@@ -703,6 +708,7 @@ async fn public_router_emits_one_mandatory_authentication_failure_at_emergency_t
         Box::new(MockUserSync::new()),
         Box::new(oidc_exchange_adapters::noop::NoopRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
     let app = build_router_with_rate_limiter(
@@ -753,6 +759,7 @@ async fn public_router_uses_real_fixed_window_limiter_at_budget_and_after_rollov
         Box::new(MockUserSync::new()),
         Box::new(oidc_exchange_adapters::noop::NoopRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
     let window = Duration::from_secs(60);
@@ -828,6 +835,7 @@ async fn router_denies_sixty_first_request_before_provider_work_and_sets_retry_a
         Box::new(MockUserSync::new()),
         Box::new(MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
     let app = build_router_with_rate_limiter(&config, service, Arc::new(public_limiter.clone()));
@@ -915,6 +923,7 @@ async fn nonce_shares_the_public_per_ip_throttle_budget() {
         Box::new(MockUserSync::new()),
         Box::new(MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
     let app = build_router_with_rate_limiter(&config, service, Arc::new(public_limiter.clone()));

@@ -93,7 +93,7 @@ Writing token validation and JWT issuance from scratch is straightforward until 
 oidc-exchange is not a general-purpose authorization server. Choose a different tool if you need:
 
 - **Password-based authentication** — oidc-exchange delegates authentication entirely to upstream providers.
-- **OAuth 2.0 authorization server** — if you need to issue tokens to third-party clients with scopes and consent, use a full OIDC server.
+- **A full OAuth 2.0 authorization server** — oidc-exchange has an opt-in OAuth 2.1 Authorization Server mode for pre-registered public PKCE clients (such as MCP clients), but it renders no consent UI and has no Dynamic Client Registration. If you need hosted consent screens or dynamic third-party client onboarding, use a full OIDC server.
 - **Multi-tenant SaaS auth** — if you need organization management, RBAC, or SCIM provisioning, a hosted service like Auth0 or WorkOS is better suited.
 - **Federation between internal services** — if you need service-to-service authentication (mTLS, SPIFFE), oidc-exchange is the wrong layer.
 
@@ -108,6 +108,7 @@ oidc-exchange is not a general-purpose authorization server. Choose a different 
 - **OpenTelemetry** — pluggable exporters (OTLP, X-Ray, stdout) via `tracing` ecosystem
 - **Dual Runtime** — same binary runs as an axum server or AWS Lambda function
 - **Internal Admin API** — user CRUD and claims management with shared-secret authentication
+- **OAuth 2.1 Authorization Server (opt-in)** — `/authorize` and `/callback` with mandatory PKCE `S256`, RFC 8414 metadata, RFC 8707 resource indicators, and RFC 9207 `iss`; login is federated to a configured provider and consent is delegated to your app through the internal API
 
 ## Architecture
 
@@ -220,6 +221,11 @@ The server starts on the configured host/port. Set `AWS_LAMBDA_RUNTIME_API` to r
 | GET | `/keys` | JWKS endpoint |
 | GET | `/.well-known/openid-configuration` | OpenID Connect discovery |
 | GET | `/health` | Health check |
+| GET | `/.well-known/oauth-authorization-server` | RFC 8414 Authorization Server metadata (only when `oauth21.enabled = true`) |
+| GET | `/authorize` | OAuth 2.1 authorization request; redirects to the upstream provider (only when `oauth21.enabled = true`) |
+| GET | `/callback` | Upstream provider callback; sets the consent cookie and redirects to your `consent_url` (only when `oauth21.enabled = true`) |
+
+With `oauth21.enabled = true`, `POST /token` also serves the OAuth 2.1 `authorization_code` grant (no `provider`; `code`, `code_verifier`, `redirect_uri`, `client_id`, `resource`).
 
 ### Internal (requires `Authorization: Bearer <secret>`)
 
@@ -237,12 +243,21 @@ The server starts on the configured host/port. Set `AWS_LAMBDA_RUNTIME_API` to r
 | DELETE | `/internal/users/{id}/sessions` | Revoke all of the user's live sessions, or only one kind with `?session_kind=first_party\|oauth_client`; returns `{ "sessions_revoked": <n> }` (the user stays active) |
 | DELETE | `/internal/users/{id}/sessions/{sessionId}` | Revoke one live session by the `ses_…` id the list returned; `204` |
 | PATCH | `/internal/users/{id}/sessions/{sessionId}/scopes` | Permanently narrow an OAuth client session's granted scopes (`{ "scopes": [...] }`, a subset of the current ones) |
+| GET | `/internal/oauth/transactions/{txId}` | Consent details for a pending OAuth 2.1 authorization (only when `oauth21.enabled = true`) |
+| POST | `/internal/oauth/transactions/{txId}/approve` | Approve with the browser's consent-cookie `nonce` and `approved_scopes`; returns `{ "session_id", "redirect_to" }` |
+| POST | `/internal/oauth/transactions/{txId}/deny` | Deny with the consent-cookie `nonce`; returns `{ "redirect_to" }` |
 
 Every session is bound for life to one audience: first-party sessions to `[token].audience`,
 OAuth 2.1 client sessions to a named `[oauth21.resources.<name>]` profile. A refresh can never
 switch audience (`invalid_target`), and `scope` on refresh may only narrow the granted scopes
 (`invalid_scope`). First-party callers that send `resource`, `client_id`, or `scope` to `/token`,
 which were previously ignored, are now rejected.
+
+In OAuth 2.1 mode your application owns the consent screen: `/callback` redirects the browser to
+`consent_url?tx=<txId>` with an `HttpOnly` consent cookie, and your backend reads the transaction
+and calls `/approve` or `/deny` with the cookie's value before redirecting the browser to the
+returned `redirect_to`. See the [API reference](https://oidc-exchange.iamstan.dev/guides/api-reference/)
+for the full flow.
 
 ## Token Exchange Flow
 

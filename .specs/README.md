@@ -32,6 +32,7 @@ Proposed deltas to the canonical spec live under `changes/` as single documents
 
 | Change spec | Status | Targets |
 |---|---|---|
+| [changes/merged/2026-12-01-oauth21_authorization_server.md](changes/merged/2026-12-01-oauth21_authorization_server.md) | Merged | service: opt-in OAuth 2.1 Authorization Server (`/authorize`, `/callback`, RFC 8414/8707/9207, PKCE `S256`, `ClientResolver` port, host-app consent seam `/internal/oauth/transactions/*`) (issue #82) |
 | [changes/merged/2026-12-01-multi_audience_session_isolation.md](changes/merged/2026-12-01-multi_audience_session_isolation.md) | Merged | service: named `[oauth21.resources.*]` profiles, strict per-audience session isolation (`session_kind`, `audience`, `client_id`, `client_name`, `scopes`), scope-conditioned rotation, `PATCH /internal/users/{id}/sessions/{sessionId}/scopes`, filtered `DELETE /internal/users/{id}/sessions?session_kind=<kind>` (issue #81) |
 | [changes/merged/2026-11-06-revoke_user_sessions_via_internal_api.md](changes/merged/2026-11-06-revoke_user_sessions_via_internal_api.md) | Merged | service, schemas, docs: `DELETE /internal/users/{id}/sessions/{sessionId}` and `DELETE /internal/users/{id}/sessions`, operator-audited, `revoke_all_user_sessions` returns a count (issue #76) |
 | [changes/merged/2026-11-05-self_host_signed_binaries.md](changes/merged/2026-11-05-self_host_signed_binaries.md) | Merged | distribution: self-hosted binaries at `dl.oidc-exchange.iamstan.dev` (CDK: S3 + CloudFront), Sigstore keyless signatures, `install.sh` cosign verification (PR 2 of 3) |

@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod oauth21;
 pub mod operator;
 pub mod provider;
 pub mod session;
@@ -11,6 +12,14 @@ pub use audit::{
     AuditOutcome, AuditSeverity, AuthenticationKind, ClientAddr, ClientAddrSource,
     RateLimitDecision, RateLimitKey, SecurityEvent, MAX_ASSERTED_CLIENT_ADDR_LEN,
     MAX_RATE_LIMIT_PROVIDER_LEN, SUBJECT_HASH_HEX_LEN,
+};
+pub use oauth21::{
+    is_valid_s256_code_challenge, is_valid_tx_id, new_tx_id, oauth21_digest, AuthCodeConsumeResult,
+    AuthTransaction, AuthTransactionState, AuthTxDecisionResult, AuthorizationCode,
+    OAuthApproveRequest, OAuthApproveResponse, OAuthDenyError, OAuthDenyRequest, OAuthDenyResponse,
+    OAuthServerMetadata, OAuthTransactionDetailsResponse, ResolvedClient, TokenEndpointAuthMethod,
+    MAX_APPROVED_SCOPES, MAX_DENY_ERROR_DESCRIPTION_LEN, OAUTH21_DIGEST_HEX_LEN,
+    S256_CODE_CHALLENGE_LEN, TX_ID_PREFIX,
 };
 pub use operator::{
     OperatorAuthFailureReason, OperatorAuthMechanism, OperatorPrincipal, UNATTRIBUTED_OPERATOR_ID,

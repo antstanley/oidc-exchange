@@ -51,6 +51,7 @@ fn build_planes(role: &str, internal_enabled: bool) -> Routers {
         Box::new(MockUserSync::new()),
         Box::new(MockRateLimiter::new()),
         providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
         config.clone(),
     );
 

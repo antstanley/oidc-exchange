@@ -15,6 +15,8 @@ this page.
 | Session family | `Session.family_id` | `fam_` + lowercase ULID | core (`exchange`) |
 | Session generation | `Session.refresh_token_hash` | SHA-256 hex of the opaque refresh token | core (`exchange`, `refresh`) |
 | AuditEvent | `AuditEvent.id` | bare ULID | core (`create_audit_event`) |
+| AuthTransaction | `AuthTransaction.tx_id` | `tx_` + lowercase ULID | core (`oauth_authorize`) |
+| AuthorizationCode | `AuthorizationCode.code_hash` | SHA-256 hex of the 256-bit opaque authorization code | core (`oauth_approve_transaction`) |
 
 User IDs are minted by each repository adapter (`dynamo`, `postgres`, `sqlite`), not by the
 core service — every adapter independently formats `usr_{ulid}` in its `create_user`. The
@@ -102,7 +104,7 @@ this field existed and whenever the caller supplied none). It is set at exchange
 `ExchangeRequest.location` and copied unchanged into every replacement generation at rotation,
 exactly as `device_id`, `user_agent`, and `ip_address` are.
 
-Every session family is bound at creation to a `session_kind` (`first_party` or `oauth_client`), a single `audience`, optional `client_id` and `client_name`, and a granted `scopes` list. Rows persisted before these fields existed read as `session_kind = FirstParty`, `audience = ""`, `client_id = None`, `client_name = None`, and `scopes = []`. `Session::effective_audience(&self, default_audience: &str) -> &str` is the only way core reads the binding: for `SessionKind::FirstParty` it returns `default_audience` (the current `[token].audience`) whatever is stored, so a first-party family is bound to the first-party *profile* and follows an operator's change of `[token].audience` exactly as it does today (and a legacy `""` row needs no special case); for `SessionKind::OauthClient` it returns the stored `audience`, which is the resource URI fixed at creation and never re-resolved. An `oauth_client` row whose stored `audience` is empty is malformed and fails closed wherever it is refreshed, minted for, or revoked by access token (no configured profile can match `""`). Every newly created or rotated generation writes the concrete non-empty effective audience. `session_kind`, `client_id`, and `client_name` are immutable for the life of the family and copied unchanged into every replacement generation, as is an `oauth_client` family's `audience`; a `first_party` generation's stored `audience` is the `[token].audience` in force when that generation was written. `client_id` and `client_name` are stored as supplied by the flow that creates the session (#82), which owns their validation and length bounds; this change adds no flow that creates an `oauth_client` session. `scopes` is stored in deduplicated lexicographical order (each entry a valid RFC 6749 §3.3 `scope-token`, 1–128 ASCII characters, at most 64 entries) and is copied into every replacement generation; only `PATCH /internal/users/{id}/sessions/{sessionId}/scopes` narrows the family's stored `scopes`.
+Every session family is bound at creation to a `session_kind` (`first_party` or `oauth_client`), a single `audience`, optional `client_id` and `client_name`, and a granted `scopes` list. Rows persisted before these fields existed read as `session_kind = FirstParty`, `audience = ""`, `client_id = None`, `client_name = None`, and `scopes = []`. `Session::effective_audience(&self, default_audience: &str) -> &str` is the only way core reads the binding: for `SessionKind::FirstParty` it returns `default_audience` (the current `[token].audience`) whatever is stored, so a first-party family is bound to the first-party *profile* and follows an operator's change of `[token].audience` exactly as it does today (and a legacy `""` row needs no special case); for `SessionKind::OauthClient` it returns the stored `audience`, which is the resource URI fixed at creation and never re-resolved. An `oauth_client` row whose stored `audience` is empty is malformed and fails closed wherever it is refreshed, minted for, or revoked by access token (no configured profile can match `""`). Every newly created or rotated generation writes the concrete non-empty effective audience. `session_kind`, `client_id`, and `client_name` are immutable for the life of the family and copied unchanged into every replacement generation, as is an `oauth_client` family's `audience`; a `first_party` generation's stored `audience` is the `[token].audience` in force when that generation was written. `client_id` and `client_name` are stored as supplied by the flow that creates the session — the OAuth 2.1 code-exchange flow (`oauth_exchange_code`, [03-service-flows.md](03-service-flows.md)), which copies them from the `AuthorizationCode` and owns their validation and length bounds; it is the only flow that creates an `oauth_client` session. `scopes` is stored in deduplicated lexicographical order (each entry a valid RFC 6749 §3.3 `scope-token`, 1–128 ASCII characters, at most 64 entries) and is copied into every replacement generation; only `PATCH /internal/users/{id}/sessions/{sessionId}/scopes` narrows the family's stored `scopes`.
 
 Every session family — both `first_party` and `oauth_client` — uses a `fam_` + lowercase ULID `family_id` as its internal key in storage. External surfaces derive its opaque `ses_` identifier deterministically through `session_id_for_family(&family_id)`. Callers that pre-allocate a session identity before persisting generation 0 mint `family_id = new_family_id()`, derive the opaque `ses_` identifier through `session_id_for_family(&family_id)`, and pass that `family_id` when constructing the generation-0 `Session`.
 
@@ -194,7 +196,9 @@ captures them at the HTTP edge and the exchange flow threads them into the store
   (present on exchange and on refresh; absent on refresh only when
   `token.refresh_rotation = false`), `token_type` (always `"Bearer"`), `expires_in` seconds,
   and optional `scope` (space-delimited granted scopes; omitted on `first_party` responses and
-  whenever an `oauth_client` token carries no scopes).
+  whenever an `oauth_client` token carries no scopes). `scope` is also populated on OAuth 2.1
+  `authorization_code` responses when the approved scope set is non-empty; it stays omitted on
+  `first_party` exchange and refresh responses so existing wire bodies are unchanged.
 - **`AccessTokenClaims`** — JWT payload: `sub` (internal user id), `iss`, `aud` (always a
   single string, never an array: `[token].audience` for `first_party` sessions or
   `[oauth21.resources.<name>].uri` for `oauth_client` sessions), `sid` (`family_id` `fam_…`
@@ -204,7 +208,11 @@ captures them at the HTTP edge and the exchange flow threads them into the store
   tokens when non-empty; omitted on `first_party` tokens and when an `oauth_client` session has
   no granted scopes), plus a flattened `custom: HashMap<String, Value>` of resolved claims. All
   six core registered fields (`sub`, `iss`, `aud`, `sid`, `iat`, `exp`) remain required on
-  serialization and deserialization.
+  serialization and deserialization. For OAuth 2.1 `oauth_client` sessions, minted access JWTs
+  set `iss` to the effective OAuth 2.1 issuer (`oauth21.issuer` when configured, else
+  `server.issuer`, trailing slash trimmed), `aud` to the bound RFC 8707 `resource` URI, `sid` to
+  `session_id_for_family(&session.family_id)` (`ses_…`), and include the protocol-owned
+  `client_id` and optional `scope` claims alongside resolved custom claims.
 - **`ProviderTokens`** — what a provider returns from code exchange: `id_token`, optional
   `refresh_token`, optional `access_token`.
 - **`IdentityClaims`** — verified claims from a provider ID token: `subject`, optional
@@ -270,7 +278,11 @@ struct AuditEvent {
 `SessionRevoked`, `AllSessionsRevoked`, `SessionScopesNarrowed`, `UserCreated`, `UserUpdated`,
 `UserSuspended`, `UserDeleted`, `ValidationFailed`, `RegistrationDenied`, `ProviderError`,
 `Unauthorized`, `ThrottleExceeded`, `RefreshTokenReuse`, `MissingCredential`,
-`InvalidCredential`, `NotConfigured`, `StoreError`. `ip_address_source` records whether the optional address was server-observed
+`InvalidCredential`, `NotConfigured`, `StoreError`, `OauthAuthorizeStarted`
+(`oauth_authorize_started`), `OauthConsentApproved` (`oauth_consent_approved`),
+`OauthConsentDenied` (`oauth_consent_denied`), `OauthCodeExchanged` (`oauth_code_exchanged`),
+and `OauthCodeReplayDetected` (`oauth_code_replay_detected`). `AuditFailure` includes
+`OauthCodeReplayDetected` (`oauth_code_replay_detected`). `ip_address_source` records whether the optional address was server-observed
 (`peer`), established by a trusted proxy (`forwarded`), read from a configured header behind a trusted proxy (`reported`), client-asserted (`asserted`), or unavailable
 (`unknown`). `AuditOutcome` serializes to `{ "status": "success" }` or
 `{ "status": "failure", "reason": … }`.
@@ -302,15 +314,100 @@ variants themselves already exist. `AdminMutationKind` also includes `SessionSco
 which renders as `AuditEventType::SessionScopesNarrowed` at `Notice` severity on the mandatory
 operator-attributed channel.
 
+`SecurityEvent` includes three public-plane OAuth 2.1 variants:
+- `OauthAuthorizeStarted` → `AuditEventType::OauthAuthorizeStarted`, `AuditSeverity::Info`.
+- `OauthCodeExchanged` → `AuditEventType::OauthCodeExchanged`, `AuditSeverity::Info`.
+- `OauthCodeReplayDetected` → `AuditEventType::OauthCodeReplayDetected`, `AuditSeverity::Warning`
+  (`AuditOutcome::Failure(AuditFailure::OauthCodeReplayDetected)`).
+
+`AdminMutationKind` includes `OauthConsentApproved` (renders as
+`AuditEventType::OauthConsentApproved`, `AuditSeverity::Notice`) and `OauthConsentDenied` (renders
+as `AuditEventType::OauthConsentDenied`, `AuditSeverity::Notice`). Both carry the authenticated
+`OperatorPrincipal` on `/internal/oauth/transactions/{txId}/{approve,deny}` and the subject
+`user_id` as `actor`.
+
 ### OidcProviderConfig (`domain/provider.rs`)
 
 The normalized config the standard OIDC adapter consumes: `provider_id`, `issuer`,
 `client_id`, optional `client_secret` (a `Secret<String>` — unprintable by type), optional
-`jwks_uri` / `token_endpoint` / `revocation_endpoint` (discovered from the issuer if
-absent), optional `endpoint_origins` (extra origins a discovery document may name; see
+`authorization_endpoint` / `jwks_uri` / `token_endpoint` / `revocation_endpoint` (discovered
+from the issuer's `.well-known/openid-configuration` if absent, and pinned against
+`endpoint_origins`), optional `endpoint_origins` (extra origins a discovery document may name; see
 [05-provider-system.md](05-provider-system.md)), `scopes`, `additional_params`, and
 `email_verification` — the per-provider email-verification derivation mode, default
 `Standard` ([05-provider-system.md](05-provider-system.md#email-verification-overrides)).
+
+### AuthTransaction, AuthorizationCode, and ResolvedClient (`domain/oauth21.rs`)
+
+```rust
+enum TokenEndpointAuthMethod {
+    None,
+}
+
+struct ResolvedClient {
+    client_id: String,
+    client_name: String,
+    client_uri: Option<String>,
+    logo_uri: Option<String>,
+    redirect_uris: Vec<String>,
+    token_endpoint_auth_method: TokenEndpointAuthMethod,
+}
+
+enum AuthTransactionState {
+    PendingUpstream,
+    Exchanging,
+    AwaitingConsent,
+}
+
+struct AuthTransaction {
+    tx_id: String,                          // "tx_" + lowercase ULID
+    state: AuthTransactionState,
+    upstream_provider: String,
+    upstream_state_hash: Secret<String>,    // SHA-256 hex of "<tx_id>.<random>"
+    upstream_nonce_hash: Secret<String>,    // SHA-256 hex of 256-bit upstream OIDC nonce
+    client_id: String,
+    client_name: String,
+    client_uri: Option<String>,
+    logo_uri: Option<String>,
+    redirect_uri: String,                   // exact verified client redirect_uri
+    code_challenge: String,                 // PKCE S256 challenge: 43 base64url characters
+    resource: String,                       // canonical RFC 8707 target URI
+    requested_scopes: Vec<String>,
+    client_state: Option<String>,
+    user_id: Option<String>,                // populated on AwaitingConsent
+    email: Option<String>,                  // populated on AwaitingConsent
+    display_name: Option<String>,           // populated on AwaitingConsent
+    nonce_hash: Option<Secret<String>>,     // SHA-256 hex of browser consent cookie; populated on AwaitingConsent
+    created_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+}
+
+struct AuthorizationCode {
+    code_hash: Secret<String>,              // SHA-256 hex of 256-bit opaque code
+    family_id: String,                      // "fam_..." pre-allocated at /approve
+    user_id: String,
+    client_id: String,
+    client_name: String,                    // snapshotted from AuthTransaction for Session.client_name
+    redirect_uri: String,
+    resource: String,
+    scopes: Vec<String>,                    // approved scopes, deduplicated and lexicographically sorted
+    code_challenge: String,                 // PKCE S256 challenge
+    provider: String,                       // upstream provider name
+    created_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,              // redemption deadline (created_at + auth_code_ttl)
+    consumed_at: Option<DateTime<Utc>>,     // None until first redemption
+    retain_until: DateTime<Utc>,            // storage/reap deadline; extended on consume for replay detection
+}
+```
+
+`ResolvedClient` is the normalized client record returned by `ClientResolver`. Static `[oauth21.clients.*]` entries produce it directly; external resolvers implement the same port without altering the authorization flow.
+
+`AuthTransaction` tracks one in-flight browser authorization from `GET /authorize` through `GET /callback` to the host application's consent decision. It snapshots client display metadata (`client_name`, `client_uri`, `logo_uri`) and the verified `redirect_uri` at `/authorize` so the admin plane serving `/internal/oauth/transactions/*` needs no `ClientResolver` or outbound network access. All digest-bearing fields (`upstream_state_hash`, `upstream_nonce_hash`, `nonce_hash`) are `Secret<String>`; `AuthTransaction` hand-implements `Debug` to redact them.
+
+Every OAuth 2.1 digest (`upstream_state_hash`, `upstream_nonce_hash`, `nonce_hash`, `code_hash`) is the lowercase hex SHA-256 of the ASCII bytes of the value's presented string form — the full `<tx_id>.<state_secret>` string, the base64url-no-pad nonce string, and the base64url-no-pad code string — never of the decoded random bytes, so the service hashes exactly what a caller sends back without a decode step that could fail or be malleable.
+
+`AuthorizationCode` represents one single-use OAuth 2.1 authorization code. The raw 256-bit code exists only in memory when `/approve` builds `redirect_to`; storage holds only `code_hash` as `Secret<String>`. `family_id` (`fam_` + lowercase ULID) is pre-allocated at `/approve`, so `session_id_for_family(&family_id)` yields the exact opaque `ses_…` identifier returned by `/approve`, stamped as `sid` on `oauth_client` access JWTs, listed by `GET /internal/users/{id}/sessions`, and accepted by `DELETE /internal/users/{id}/sessions/{sessionId}`. After first redemption, the record is retained with `consumed_at = Some(now)` until `retain_until` so a replay can be detected and the session family named by `family_id` revoked.
+
 
 ### AdminStats (`service/user_admin.rs`)
 
@@ -329,7 +426,7 @@ struct ResourceProfileConfig {
 }
 ```
 
-A named OAuth 2.1 resource/audience profile declared under `[oauth21.resources.<name>]`. `effective_access_token_ttl(&token_config)` and `effective_refresh_token_ttl(&token_config)` resolve optional overrides against `[token]`. `refresh_token_ttl` sets the absolute family expiry of an `oauth_client` session at creation, which is #82's code-exchange flow; nothing in this change reads it, and changing it never moves the `expires_at` of an existing family. `scopes` is the ceiling on what any family bound to this resource may be granted or minted: a scope removed from the profile stops appearing in access tokens at the next refresh (see *Token refresh*, step 5, in [03-service-flows.md](03-service-flows.md)). Every configured resource `uri` is unique across `[oauth21.resources.*]`, distinct from `[token].audience`, and — when `operator_token` internal auth is enabled — distinct from `[internal_api].token_audience`.
+A named OAuth 2.1 resource/audience profile declared under `[oauth21.resources.<name>]`. `effective_access_token_ttl(&token_config)` and `effective_refresh_token_ttl(&token_config)` resolve optional overrides against `[token]`. `refresh_token_ttl` sets the absolute family expiry of an `oauth_client` session at creation, which is the OAuth 2.1 code-exchange flow (`oauth_exchange_code`); changing it never moves the `expires_at` of an existing family. `scopes` is the ceiling on what any family bound to this resource may be granted or minted: a scope removed from the profile stops appearing in access tokens at the next refresh (see *Token refresh*, step 5, in [03-service-flows.md](03-service-flows.md)). Every configured resource `uri` is unique across `[oauth21.resources.*]`, distinct from `[token].audience`, and — when `operator_token` internal auth is enabled — distinct from `[internal_api].token_audience`.
 
 ## Relationships
 
@@ -337,6 +434,9 @@ A named OAuth 2.1 resource/audience profile declared under `[oauth21.resources.<
 User 1 ──────< Session        (Session.user_id → User.id; revoke-all walks them)
 User 1 ──────< AuditEvent      (AuditEvent.actor → User.id, when known)
 User.provider / external_id ── upstream provider subject
+AuthTransaction (AwaitingConsent) ──► User          (AuthTransaction.user_id → User.id)
+AuthTransaction ──approve (atomic)──► AuthorizationCode (pre-allocates Session.family_id)
+AuthorizationCode ──redeem (atomic)─► Session       (oauth_client family with code.family_id)
 ```
 
 ## Lifecycles
@@ -403,6 +503,38 @@ the place a sign-in was created from is stable for the life of the family. A fam
 delete-user, revoke-all-user-sessions, or a status change to `Suspended` or `Deleted`), or
 on reuse detection. A rotated generation also inherits the family's `session_kind`, `audience`, `client_id`, `client_name`, and stored `scopes` unchanged, and its `audience` is written as `Session::effective_audience` (the stored resource URI for `oauth_client`; the current `[token].audience` for `first_party`, which also materializes a legacy empty value). Down-scoping a `refresh_token` request narrows only the minted access token; narrowing the family's stored `scopes` happens solely through `PATCH /internal/users/{id}/sessions/{sessionId}/scopes` and takes effect on the next refresh immediately.
 
+### OAuth 2.1 transaction and authorization code
+
+```
+  GET /authorize             GET /callback (CAS)         upstream verified (CAS)
+       │                            │                              │
+       ▼                            ▼                              ▼
+┌─────────────────┐         ┌────────────┐                ┌─────────────────┐
+│ PendingUpstream │ ──────► │ Exchanging │ ─────────────► │ AwaitingConsent │
+└────────┬────────┘         └─────┬──────┘                └────┬───────┬────┘
+         │ TTL                    │ error / policy deny        │       │
+         ▼                        ▼                            │       │
+      (reaped)                 (deleted)                       │       │
+                                                               │       │
+                                       POST /deny (CAS)        │       │ POST /approve (atomic)
+                                   ┌───────────────────────────┘       │
+                                   ▼                                   ▼
+                               (deleted)                      ┌───────────────────┐
+                                                              │ AuthorizationCode │
+                                                              │ consumed_at=None  │
+                                                              └─────────┬─────────┘
+                                                                        │ POST /token (CAS)
+                                                                        ▼
+                                                              ┌───────────────────┐
+                                                              │ AuthorizationCode │  replay before retain_until:
+                                                              │ consumed_at=Some  │  revoke_family(family_id) +
+                                                              │ (until retain)    │  oauth_code_replay_detected
+                                                              └───────────────────┘
+```
+
+Every state transition is a strongly consistent compare-and-swap conditioned on the expected state, digest match, and `expires_at > now`. A nonce mismatch on `/approve` or `/deny` leaves the `AwaitingConsent` transaction intact so a forged submission cannot cancel a victim's legitimate consent flow. A transaction abandoned in any state — including one left in `Exchanging` by a process that died mid-callback, and an `AwaitingConsent` transaction the user never decides — is unreachable once `expires_at` passes and is removed by the reaper; no state has an unbounded lifetime. An unredeemed `AuthorizationCode` likewise becomes unredeemable at `expires_at` and is reaped at `retain_until`.
+
+
 ## Required query patterns
 
 | Pattern | Port method |
@@ -421,6 +553,15 @@ on reuse detection. A rotated generation also inherits the family's `session_kin
 | Reap expired sessions | `SessionRepository::cleanup_expired_sessions` |
 | Claim a single-use key | `SessionRepository::put_single_use(key, expires_at)` |
 | Burn a single-use key | `SessionRepository::take_single_use(key)` |
+| Resolve an OAuth 2.1 client by `client_id` | `ClientResolver::resolve(client_id)` |
+| Persist a new OAuth 2.1 transaction | `SessionRepository::put_auth_transaction` |
+| Atomically claim a `PendingUpstream` transaction for callback | `SessionRepository::claim_auth_transaction_for_callback` |
+| Transition an `Exchanging` transaction to `AwaitingConsent` | `SessionRepository::set_auth_transaction_awaiting_consent` |
+| Read an `AwaitingConsent` transaction for consent UI | `SessionRepository::get_auth_transaction` |
+| Atomically consume a transaction and store an `AuthorizationCode` | `SessionRepository::approve_auth_transaction` |
+| Atomically consume a transaction on denial | `SessionRepository::deny_auth_transaction` |
+| Remove an aborted `Exchanging` transaction | `SessionRepository::delete_auth_transaction` |
+| Atomically consume or detect replay of an `AuthorizationCode` | `SessionRepository::consume_authorization_code` |
 
 ## Assumptions and open questions
 

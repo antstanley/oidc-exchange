@@ -27,6 +27,19 @@ pub const OIDC_ADMITTED_ALGORITHMS: &[Algorithm] = &[
     Algorithm::EdDSA,
 ];
 
+/// Query parameters [`OidcProvider::authorization_url`] always sets itself. A
+/// provider's `additional_params`, or a query already on its
+/// `authorization_endpoint`, naming one of these would send the parameter
+/// twice (RFC 6749 §3.1 forbids repeats), so both are refused at construction.
+pub const RESERVED_AUTHORIZATION_PARAMS: &[&str] = &[
+    "response_type",
+    "client_id",
+    "redirect_uri",
+    "scope",
+    "state",
+    "nonce",
+];
+
 /// Standard OIDC identity provider adapter (Tier 1 — e.g., Google).
 ///
 /// Uses OIDC discovery, JWKS caching, and JWT validation to implement the
@@ -42,6 +55,15 @@ pub struct OidcProvider {
     /// How this provider's `email_verified` fact is established; copied from
     /// config at construction and fixed for the provider's life.
     email_verification: EmailVerification,
+    /// The upstream authorization endpoint (configured override, else
+    /// discovered), pre-parsed so `authorization_url` cannot fail on it.
+    /// `None` when neither source supplied a usable endpoint.
+    authorization_endpoint: Option<url::Url>,
+    /// Scopes requested on the upstream authorization redirect.
+    scopes: Vec<String>,
+    /// Extra upstream authorization-request parameters, sorted by key so the
+    /// redirect URL is deterministic; never names a reserved parameter.
+    additional_params: Vec<(String, String)>,
 }
 
 impl OidcProvider {
@@ -68,7 +90,21 @@ impl OidcProvider {
             })?;
         }
 
+        if let Some(reserved) = config
+            .additional_params
+            .keys()
+            .find(|key| RESERVED_AUTHORIZATION_PARAMS.contains(&key.as_str()))
+        {
+            return Err(Error::ConfigError {
+                detail: format!(
+                    "provider '{provider_id}': additional_params may not set the reserved \
+                     authorization parameter '{reserved}'"
+                ),
+            });
+        }
+
         let configured_endpoints: Vec<&str> = [
+            config.authorization_endpoint.as_ref(),
             config.token_endpoint.as_ref(),
             config.jwks_uri.as_ref(),
             config.revocation_endpoint.as_ref(),
@@ -109,10 +145,50 @@ impl OidcProvider {
                 detail: "jwks_uri not configured and discovery failed".into(),
             })?;
 
+        // An explicitly configured endpoint is an operator statement and must
+        // be usable: a malformed one fails construction. A discovered one only
+        // matters to the opt-in OAuth 2.1 flow, so an unusable value is logged
+        // and dropped rather than failing every deployment that never
+        // redirects upstream; bootstrap refuses to enable OAuth 2.1 against a
+        // provider without one (see `authorization_endpoint()`).
+        let authorization_endpoint = match &config.authorization_endpoint {
+            Some(configured) => {
+                Some(
+                    parse_authorization_endpoint(configured).map_err(|e| Error::ConfigError {
+                        detail: format!("provider '{provider_id}': {e}"),
+                    })?,
+                )
+            }
+            None => discovery
+                .as_ref()
+                .and_then(|d| d.authorization_endpoint.as_ref())
+                .and_then(
+                    |discovered| match parse_authorization_endpoint(discovered) {
+                        Ok(parsed) => Some(parsed),
+                        Err(e) => {
+                            tracing::warn!(
+                                provider = provider_id,
+                                error = %e,
+                                "discovered authorization_endpoint is unusable; upstream \
+                                 authorization redirects are unavailable for this provider"
+                            );
+                            None
+                        }
+                    },
+                ),
+        };
+
         let revocation_endpoint = config
             .revocation_endpoint
             .clone()
             .or_else(|| discovery.and_then(|d| d.revocation_endpoint));
+
+        let mut additional_params: Vec<(String, String)> = config
+            .additional_params
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        additional_params.sort();
 
         Ok(Self {
             provider_id: provider_id.to_string(),
@@ -123,8 +199,45 @@ impl OidcProvider {
             revocation_endpoint,
             issuer: config.issuer.clone(),
             email_verification: config.email_verification.clone(),
+            authorization_endpoint,
+            scopes: config.scopes.clone(),
+            additional_params,
         })
     }
+
+    /// The resolved upstream authorization endpoint, if one was configured or
+    /// discovered. Bootstrap checks this before enabling the OAuth 2.1
+    /// Authorization Server against this provider.
+    pub fn authorization_endpoint(&self) -> Option<&str> {
+        self.authorization_endpoint.as_ref().map(url::Url::as_str)
+    }
+}
+
+/// Parse an authorization endpoint into the base URL `authorization_url`
+/// extends. Rejects a fragment (RFC 6749 §3.1) and an existing query that
+/// already names a reserved parameter, which would otherwise be sent twice.
+fn parse_authorization_endpoint(
+    endpoint: &oidc_exchange_core::config::HttpsUrl,
+) -> Result<url::Url> {
+    let parsed = url::Url::parse(endpoint.as_str()).map_err(|e| Error::ConfigError {
+        detail: format!("authorization_endpoint is not a valid URL: {e}"),
+    })?;
+    if parsed.fragment().is_some() {
+        return Err(Error::ConfigError {
+            detail: "authorization_endpoint must not carry a fragment (RFC 6749 §3.1)".into(),
+        });
+    }
+    if let Some((reserved, _)) = parsed
+        .query_pairs()
+        .find(|(key, _)| RESERVED_AUTHORIZATION_PARAMS.contains(&key.as_ref()))
+    {
+        return Err(Error::ConfigError {
+            detail: format!(
+                "authorization_endpoint query may not set the reserved parameter '{reserved}'"
+            ),
+        });
+    }
+    Ok(parsed)
 }
 
 /// Derive the `email_verified` fact from the token claims under the provider's
@@ -275,6 +388,40 @@ impl IdentityProvider for OidcProvider {
         Ok(())
     }
 
+    fn authorization_url(&self, redirect_uri: &str, state: &str, nonce: &str) -> Result<String> {
+        let endpoint = self
+            .authorization_endpoint
+            .as_ref()
+            .ok_or_else(|| Error::ConfigError {
+                detail: format!(
+                    "provider '{}': authorization_endpoint was neither configured nor \
+                     discovered; set [providers.{}].authorization_endpoint",
+                    self.provider_id, self.provider_id
+                ),
+            })?;
+
+        // `query_pairs_mut` appends after any query the endpoint already
+        // carries (kept byte-for-byte) and form-encodes every name and value
+        // (RFC 6749 Appendix B), so caller-supplied text can never inject or
+        // split a parameter. `state` and `nonce` are credentials: the
+        // returned URL is never logged.
+        let mut url = endpoint.clone();
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("response_type", "code")
+                .append_pair("client_id", &self.client_id)
+                .append_pair("redirect_uri", redirect_uri)
+                .append_pair("scope", &self.scopes.join(" "))
+                .append_pair("state", state)
+                .append_pair("nonce", nonce);
+            for (key, value) in &self.additional_params {
+                query.append_pair(key, value);
+            }
+        }
+        Ok(url.into())
+    }
+
     fn provider_id(&self) -> &str {
         &self.provider_id
     }
@@ -420,6 +567,7 @@ mod tests {
             issuer: test_endpoint(server_uri),
             client_id: "test-client-id".into(),
             client_secret: Some(Secret::new("test-client-secret".to_string())),
+            authorization_endpoint: None,
             jwks_uri: jwks_uri.map(test_endpoint),
             token_endpoint: token_endpoint.map(test_endpoint),
             revocation_endpoint: revocation_endpoint.map(test_endpoint),
@@ -1919,5 +2067,351 @@ mod tests {
             Some(&json!(0)),
             "the non-coercible value really was in the token, and was refused as a signal"
         );
+    }
+
+    // ---------------------------------------------------------------
+    // Upstream authorization URL (OAuth 2.1 Authorization Server leg)
+    // ---------------------------------------------------------------
+
+    /// A provider with every endpoint configured, so discovery never runs.
+    async fn provider_with_authorization_endpoint(
+        authorization_endpoint: &str,
+        scopes: &[&str],
+        additional_params: &[(&str, &str)],
+    ) -> Result<OidcProvider> {
+        let uri = "https://issuer.example.com";
+        let mut config = make_config(
+            uri,
+            Some(format!("{uri}/token")),
+            Some(format!("{uri}/jwks")),
+            None,
+        );
+        config.authorization_endpoint = Some(test_endpoint(authorization_endpoint));
+        config.scopes = scopes.iter().map(|s| s.to_string()).collect();
+        config.additional_params = additional_params
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        OidcProvider::from_config("upstream", &config).await
+    }
+
+    fn query_of(url: &str) -> Vec<(String, String)> {
+        url::Url::parse(url)
+            .expect("authorization_url returns a valid URL")
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn authorization_url_carries_every_required_parameter_in_order() {
+        let provider = provider_with_authorization_endpoint(
+            "https://accounts.example.com/o/oauth2/v2/auth",
+            &["openid", "email", "profile"],
+            &[],
+        )
+        .await
+        .expect("from_config should succeed");
+
+        let url = provider
+            .authorization_url(
+                "https://as.example.com/callback",
+                "tx_01jabc.c3RhdGUtc2VjcmV0",
+                "bm9uY2UtdmFsdWU",
+            )
+            .expect("authorization_url should succeed");
+
+        assert!(
+            url.starts_with("https://accounts.example.com/o/oauth2/v2/auth?"),
+            "{url}"
+        );
+        assert_eq!(
+            query_of(&url),
+            pairs(&[
+                ("response_type", "code"),
+                ("client_id", "test-client-id"),
+                ("redirect_uri", "https://as.example.com/callback"),
+                ("scope", "openid email profile"),
+                ("state", "tx_01jabc.c3RhdGUtc2VjcmV0"),
+                ("nonce", "bm9uY2UtdmFsdWU"),
+            ])
+        );
+        // Values are form-encoded on the wire, never raw.
+        assert!(
+            url.contains("redirect_uri=https%3A%2F%2Fas.example.com%2Fcallback"),
+            "{url}"
+        );
+        assert!(url.contains("scope=openid+email+profile"), "{url}");
+    }
+
+    #[tokio::test]
+    async fn authorization_url_encoding_prevents_parameter_injection() {
+        let provider = provider_with_authorization_endpoint(
+            "https://accounts.example.com/authorize",
+            &["openid"],
+            &[],
+        )
+        .await
+        .expect("from_config should succeed");
+
+        let url = provider
+            .authorization_url(
+                "https://as.example.com/cb?x=1&y=2#frag",
+                "s&client_id=evil",
+                "n=1 2%",
+            )
+            .expect("authorization_url should succeed");
+
+        let query = query_of(&url);
+        assert_eq!(
+            query.iter().filter(|(k, _)| k == "client_id").count(),
+            1,
+            "{url}"
+        );
+        assert!(query.contains(&(
+            "redirect_uri".to_string(),
+            "https://as.example.com/cb?x=1&y=2#frag".to_string()
+        )));
+        assert!(query.contains(&("state".to_string(), "s&client_id=evil".to_string())));
+        assert!(query.contains(&("nonce".to_string(), "n=1 2%".to_string())));
+        assert!(
+            url::Url::parse(&url).unwrap().fragment().is_none(),
+            "a '#' in a value must be encoded, never start a fragment: {url}"
+        );
+    }
+
+    #[tokio::test]
+    async fn authorization_url_preserves_existing_endpoint_query() {
+        let provider = provider_with_authorization_endpoint(
+            "https://login.example.com/tenant/authorize?p=b2c_1_signin&hd=example.com",
+            &["openid"],
+            &[],
+        )
+        .await
+        .expect("from_config should succeed");
+
+        let url = provider
+            .authorization_url("https://as.example.com/callback", "st", "no")
+            .expect("authorization_url should succeed");
+
+        assert!(
+            url.starts_with(
+                "https://login.example.com/tenant/authorize?p=b2c_1_signin&hd=example.com&response_type=code&"
+            ),
+            "{url}"
+        );
+        let query = query_of(&url);
+        assert_eq!(query[0], ("p".to_string(), "b2c_1_signin".to_string()));
+        assert_eq!(query[1], ("hd".to_string(), "example.com".to_string()));
+        assert_eq!(query.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn authorization_url_appends_additional_params_sorted_by_key() {
+        let provider = provider_with_authorization_endpoint(
+            "https://accounts.example.com/authorize",
+            &["openid"],
+            &[
+                ("prompt", "select_account"),
+                ("access_type", "offline"),
+                ("login_hint", "a b&c"),
+            ],
+        )
+        .await
+        .expect("from_config should succeed");
+
+        let url = provider
+            .authorization_url("https://as.example.com/callback", "st", "no")
+            .expect("authorization_url should succeed");
+
+        let query = query_of(&url);
+        assert_eq!(
+            query[6..].to_vec(),
+            pairs(&[
+                ("access_type", "offline"),
+                ("login_hint", "a b&c"),
+                ("prompt", "select_account"),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn additional_params_naming_a_reserved_parameter_are_rejected() {
+        for reserved in RESERVED_AUTHORIZATION_PARAMS {
+            let err = provider_with_authorization_endpoint(
+                "https://accounts.example.com/authorize",
+                &["openid"],
+                &[(reserved, "x")],
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("reserved additional param {reserved:?} must be refused"));
+            match err {
+                Error::ConfigError { detail } => {
+                    assert!(detail.contains(reserved), "{detail}");
+                    assert!(detail.contains("upstream"), "names the provider: {detail}");
+                }
+                other => panic!("expected ConfigError, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_authorization_endpoint_with_fragment_or_reserved_query_is_rejected() {
+        for endpoint in [
+            "https://accounts.example.com/authorize#frag",
+            "https://accounts.example.com/authorize?client_id=other",
+            "https://accounts.example.com/authorize?state=fixed",
+        ] {
+            let result = provider_with_authorization_endpoint(endpoint, &["openid"], &[]).await;
+            assert!(
+                matches!(result, Err(Error::ConfigError { .. })),
+                "{endpoint} must be refused at construction"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn authorization_url_without_endpoint_is_config_error() {
+        // token_endpoint + jwks_uri configured: discovery is skipped, so no
+        // authorization endpoint can be learned and none was configured.
+        let uri = "https://issuer.example.com";
+        let config = make_config(
+            uri,
+            Some(format!("{uri}/token")),
+            Some(format!("{uri}/jwks")),
+            None,
+        );
+        let provider = OidcProvider::from_config("upstream", &config)
+            .await
+            .expect("from_config should succeed without an authorization endpoint");
+        assert_eq!(provider.authorization_endpoint(), None);
+
+        let err = provider
+            .authorization_url(
+                "https://as.example.com/callback",
+                "STATE-SENTINEL",
+                "NONCE-SENTINEL",
+            )
+            .expect_err("no endpoint means no upstream redirect");
+        match err {
+            Error::ConfigError { detail } => {
+                assert!(
+                    detail.contains("[providers.upstream].authorization_endpoint"),
+                    "{detail}"
+                );
+                assert!(
+                    !detail.contains("STATE-SENTINEL") && !detail.contains("NONCE-SENTINEL"),
+                    "credentials never reach the error detail: {detail}"
+                );
+            }
+            other => panic!("expected ConfigError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn authorization_endpoint_is_discovered_when_not_configured() {
+        let server = MockServer::start().await;
+        let uri = server.uri();
+        let body = json!({
+            "issuer": &uri,
+            "authorization_endpoint": format!("{uri}/oauth/authorize"),
+            "token_endpoint": format!("{uri}/oauth/token"),
+            "jwks_uri": format!("{uri}/.well-known/jwks.json"),
+        });
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = OidcProvider::from_config("upstream", &make_config(&uri, None, None, None))
+            .await
+            .expect("from_config with discovery should succeed");
+        let expected = format!("{uri}/oauth/authorize");
+        assert_eq!(provider.authorization_endpoint(), Some(expected.as_str()));
+
+        let url = provider
+            .authorization_url("https://as.example.com/callback", "st", "no")
+            .expect("authorization_url should succeed");
+        assert!(
+            url.starts_with(&format!("{expected}?response_type=code&")),
+            "{url}"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_authorization_endpoint_overrides_discovery() {
+        let server = MockServer::start().await;
+        let uri = server.uri();
+        let body = json!({
+            "issuer": &uri,
+            "authorization_endpoint": format!("{uri}/discovered/authorize"),
+            "token_endpoint": format!("{uri}/oauth/token"),
+            "jwks_uri": format!("{uri}/.well-known/jwks.json"),
+        });
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let mut config = make_config(&uri, None, None, None);
+        config.authorization_endpoint = Some(test_endpoint(format!("{uri}/configured/authorize")));
+        let provider = OidcProvider::from_config("upstream", &config)
+            .await
+            .expect("from_config should succeed");
+        assert_eq!(
+            provider.authorization_endpoint(),
+            Some(format!("{uri}/configured/authorize").as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_without_authorization_endpoint_leaves_it_unset() {
+        let server = MockServer::start().await;
+        let uri = server.uri();
+        mount_discovery(&server, &uri).await;
+
+        let provider = OidcProvider::from_config("upstream", &make_config(&uri, None, None, None))
+            .await
+            .expect("absence of an authorization endpoint must not fail construction");
+        assert_eq!(provider.authorization_endpoint(), None);
+        assert!(matches!(
+            provider.authorization_url("https://as.example.com/callback", "st", "no"),
+            Err(Error::ConfigError { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn unusable_discovered_authorization_endpoint_is_dropped_not_fatal() {
+        // A discovered endpoint only matters to the opt-in OAuth 2.1 flow, so
+        // an unusable one must not break providers that never redirect.
+        let server = MockServer::start().await;
+        let uri = server.uri();
+        let body = json!({
+            "issuer": &uri,
+            "authorization_endpoint": format!("{uri}/authorize?client_id=pinned"),
+            "token_endpoint": format!("{uri}/oauth/token"),
+            "jwks_uri": format!("{uri}/.well-known/jwks.json"),
+        });
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let provider = OidcProvider::from_config("upstream", &make_config(&uri, None, None, None))
+            .await
+            .expect("from_config should still succeed");
+        assert_eq!(provider.authorization_endpoint(), None);
     }
 }

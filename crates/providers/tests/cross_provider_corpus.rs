@@ -195,6 +195,7 @@ fn oidc_config(server_uri: &str) -> OidcProviderConfig {
         issuer: HttpsUrl::parse_for_test(server_uri).expect("wiremock url"),
         client_id: OIDC_CLIENT_ID.into(),
         client_secret: None,
+        authorization_endpoint: None,
         jwks_uri: Some(
             HttpsUrl::parse_for_test(format!("{server_uri}/jwks.json")).expect("wiremock url"),
         ),

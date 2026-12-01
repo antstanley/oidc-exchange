@@ -14,6 +14,22 @@ pub trait IdentityProvider: Send + Sync {
     /// Revoke a token at the provider (if supported)
     async fn revoke_token(&self, token: &str) -> Result<()>;
 
+    /// Build the upstream authorization redirect URL for the OAuth 2.1
+    /// Authorization Server's browser leg: the provider's
+    /// `authorization_endpoint` with `response_type=code`, `client_id`,
+    /// `redirect_uri`, the configured `scopes`, `state`, `nonce`, and any
+    /// provider `additional_params` (existing query parameters on the
+    /// endpoint preserved, every value percent-encoded).
+    ///
+    /// `state` and `nonce` are credentials (`<tx_id>.<secret>` and the raw
+    /// upstream nonce): never log them or the returned URL.
+    ///
+    /// Returns `Error::ConfigError` for providers that cannot serve a browser
+    /// `GET /callback` redirect (Apple, which requires
+    /// `response_mode=form_post` for email/name scopes) and for a provider
+    /// whose `authorization_endpoint` was neither configured nor discovered.
+    fn authorization_url(&self, redirect_uri: &str, state: &str, nonce: &str) -> Result<String>;
+
     /// Provider identifier (e.g., "google", "apple", "atproto")
     fn provider_id(&self) -> &str;
 

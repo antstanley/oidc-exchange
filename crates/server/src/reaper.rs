@@ -282,6 +282,7 @@ mod tests {
             Box::new(MockUserSync::new()),
             Box::new(oidc_exchange_test_utils::MockRateLimiter::new()),
             providers_map(),
+            Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
             Config::test_default(),
         ));
         (service, sessions)
@@ -525,6 +526,75 @@ mod tests {
                 detail: "failing fixture store".into(),
             })
         }
+        async fn put_auth_transaction(
+            &self,
+            _tx: &oidc_exchange_core::domain::AuthTransaction,
+        ) -> oidc_exchange_core::error::Result<()> {
+            unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
+        }
+        async fn claim_auth_transaction_for_callback(
+            &self,
+            _tx_id: &str,
+            _upstream_state_hash: &oidc_exchange_core::secret::Secret<String>,
+            _now: chrono::DateTime<chrono::Utc>,
+        ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
+        {
+            unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
+        }
+        async fn set_auth_transaction_awaiting_consent(
+            &self,
+            _tx_id: &str,
+            _user_id: &str,
+            _email: Option<&str>,
+            _display_name: Option<&str>,
+            _nonce_hash: &oidc_exchange_core::secret::Secret<String>,
+            _expires_at: chrono::DateTime<chrono::Utc>,
+            _now: chrono::DateTime<chrono::Utc>,
+        ) -> oidc_exchange_core::error::Result<bool> {
+            unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
+        }
+        async fn get_auth_transaction(
+            &self,
+            _tx_id: &str,
+            _now: chrono::DateTime<chrono::Utc>,
+        ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
+        {
+            unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
+        }
+        async fn approve_auth_transaction(
+            &self,
+            _tx_id: &str,
+            _nonce_hash: &oidc_exchange_core::secret::Secret<String>,
+            _code: &oidc_exchange_core::domain::AuthorizationCode,
+            _now: chrono::DateTime<chrono::Utc>,
+        ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult>
+        {
+            unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
+        }
+        async fn deny_auth_transaction(
+            &self,
+            _tx_id: &str,
+            _nonce_hash: &oidc_exchange_core::secret::Secret<String>,
+            _now: chrono::DateTime<chrono::Utc>,
+        ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult>
+        {
+            unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
+        }
+        async fn delete_auth_transaction(
+            &self,
+            _tx_id: &str,
+        ) -> oidc_exchange_core::error::Result<()> {
+            unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
+        }
+        async fn consume_authorization_code(
+            &self,
+            _code_hash: &oidc_exchange_core::secret::Secret<String>,
+            _now: chrono::DateTime<chrono::Utc>,
+            _retain_until: chrono::DateTime<chrono::Utc>,
+        ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthCodeConsumeResult>
+        {
+            unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
+        }
     }
 
     /// Negative space for the failure path: a sweep that errors is reported
@@ -541,6 +611,7 @@ mod tests {
             Box::new(MockUserSync::new()),
             Box::new(oidc_exchange_test_utils::MockRateLimiter::new()),
             providers_map(),
+            Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
             Config::test_default(),
         ));
 

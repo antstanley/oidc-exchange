@@ -2,7 +2,10 @@ use async_trait::async_trait;
 
 use std::collections::HashMap;
 
-use crate::domain::{NewUser, RefreshResolution, Session, SessionKind, User, UserPage, UserPatch};
+use crate::domain::{
+    AuthCodeConsumeResult, AuthTransaction, AuthTxDecisionResult, AuthorizationCode, NewUser,
+    RefreshResolution, Session, SessionKind, User, UserPage, UserPatch,
+};
 use chrono::{DateTime, Utc};
 
 use crate::error::Result;
@@ -58,6 +61,29 @@ pub trait UserRepository: Send + Sync {
 /// | **SR3** | **Single live generation.** At most one generation of a family is live at any instant, under concurrent redemption. Two callers redeeming the same hash produce exactly one `true` return. |
 /// | **SR4** | **Retirement durability.** By the time a rotation is observable, the retirement record it wrote is readable. A rotation whose replacement is visible before its retirement record leaves a window in which reuse reads as unknown. |
 /// | **SR5** | **Revocation completeness.** [`revoke_family`](Self::revoke_family) removes the family's live generation and every retained retirement record, and returns the count removed, or it errors. [`revoke_all_user_sessions`](Self::revoke_all_user_sessions) gives the same removal guarantee across all of a user's families and returns the number of live sessions (families with a live generation) removed. [`revoke_user_sessions_by_kind`](Self::revoke_user_sessions_by_kind) gives the same removal guarantee across every family of a user matching the given `SessionKind`, leaves families of the other kind and their retirement records untouched, and returns the number of matching live sessions removed. None reports success for work it did not do. |
+///
+/// # OAuth 2.1 transactions and authorization codes
+///
+/// The port also persists the OAuth 2.1 Authorization Server's
+/// [`AuthTransaction`]s (keyed by `tx_id`) and [`AuthorizationCode`]s (keyed
+/// by `code_hash`). These methods carry their own obligations, asserted by
+/// `oidc_exchange_test_utils::oauth21_contract`:
+///
+/// | | Obligation |
+/// |---|---|
+/// | **OA1** | **Consistency.** Every transaction and code operation is strongly consistent with the most recent write. |
+/// | **OA2** | **Clock-explicit expiry.** Operations evaluate `expires_at` / `retain_until` against the caller's `now` directly; correctness never depends on [`cleanup_expired_sessions`](Self::cleanup_expired_sessions) having swept expired rows. |
+/// | **OA3** | **Compare-and-swap transitions.** Each transition is one atomic conditional write on the expected state, the digest, and `expires_at > now`; exactly one of N concurrent callers wins and a losing or non-matching call writes nothing. |
+/// | **OA4** | **Atomic approval.** [`approve_auth_transaction`](Self::approve_auth_transaction) deletes the transaction and inserts the code as one unit, or applies neither. |
+/// | **OA5** | **Single-use codes with replay retention.** [`consume_authorization_code`](Self::consume_authorization_code) returns `Consumed` at most once per code, then `AlreadyConsumed` until `retain_until`. |
+/// | **OA6** | **No overwrite.** [`put_auth_transaction`](Self::put_auth_transaction) and the code insert inside approval never overwrite an existing row. |
+///
+/// Digest parameters (`upstream_state_hash`, `nonce_hash`, `code_hash`) are
+/// `&Secret<String>` so an adapter that leaves one out of its span
+/// `skip(...)` fails to compile. Digest comparisons that an adapter performs
+/// in process (rather than inside a store-side condition) use constant-time
+/// equality (`Secret<String>`'s `PartialEq`). Adapters never log, audit, or
+/// embed digests, raw codes, or nonces.
 ///
 /// Identifiers passed to this port are minted by core: refresh-token hashes
 /// are SHA-256 hex digests of opaque tokens (never the raw tokens), and family
@@ -180,9 +206,15 @@ pub trait SessionRepository: Send + Sync {
     /// Count live sessions whose `expires_at` is in the future.
     async fn count_active_sessions(&self) -> Result<u64>;
 
-    /// Delete all expired rows — sessions past their `expires_at` and
-    /// retirement records past their retention deadline alike — returning the
-    /// combined number deleted. On stores without native record expiry
+    /// Delete all expired rows — sessions past their `expires_at`,
+    /// retirement records past their retention deadline, OAuth 2.1
+    /// [`AuthTransaction`]s with `expires_at < now`, and
+    /// [`AuthorizationCode`]s with `retain_until < now` — returning the
+    /// combined number deleted. Live transactions, unexpired codes, and
+    /// consumed codes still inside `retain_until` (replay-retained) are never
+    /// removed. Stores whose OAuth 2.1 rows expire natively (Valkey key TTLs)
+    /// need not sweep them; DynamoDB sweeps what its TTL has not yet reaped.
+    /// On stores without native record expiry
     /// (Postgres, SQLite, LMDB) the sweep also reclaims expired single-use
     /// records written by [`Self::put_single_use`], and the returned count
     /// covers those too; on stores with native expiry (DynamoDB TTL, Valkey
@@ -213,4 +245,129 @@ pub trait SessionRepository: Send + Sync {
     /// check-and-remove is one atomic operation, so exactly one of N concurrent calls
     /// for one live key observes `true`.
     async fn take_single_use(&self, key: &str) -> Result<bool>;
+
+    // ------------------------------------------------------------------
+    // OAuth 2.1 transactions and authorization codes (OA1–OA6)
+    // ------------------------------------------------------------------
+
+    /// Insert a new transaction (normally in `PendingUpstream`) keyed by
+    /// `tx.tx_id`. Insert-only (OA6): an existing row under the same `tx_id`
+    /// is never overwritten and the call fails with `Error::StoreError`.
+    /// Writing a transaction whose `expires_at` has already passed is legal
+    /// storage state — it simply reads as absent everywhere (stores with
+    /// native TTL apply their usual `>= 1s` floor). Adapters set any native
+    /// expiry from `tx.expires_at`.
+    async fn put_auth_transaction(&self, tx: &AuthTransaction) -> Result<()>;
+
+    /// Atomically claim a transaction for `GET /callback` (OA3): iff the row
+    /// is in `PendingUpstream`, its `upstream_state_hash` equals
+    /// `upstream_state_hash`, and `expires_at > now`, move it to `Exchanging`
+    /// (no other field changes) and return `Some(tx)` as it now stands.
+    ///
+    /// Returns `None` — writing nothing, so a mismatched callback leaves the
+    /// transaction claimable by the genuine one — when the row is absent,
+    /// expired, in any other state (including already claimed), or the hash
+    /// differs. The four cases are indistinguishable to the caller. Exactly
+    /// one of N concurrent matching calls returns `Some`.
+    async fn claim_auth_transaction_for_callback(
+        &self,
+        tx_id: &str,
+        upstream_state_hash: &Secret<String>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AuthTransaction>>;
+
+    /// Atomically move an `Exchanging` transaction to `AwaitingConsent`
+    /// (OA3): iff the row is in `Exchanging` and `expires_at > now`, set
+    /// `state = AwaitingConsent`, `user_id = Some(user_id)`, `email`,
+    /// `display_name`, `nonce_hash = Some(nonce_hash)`, and the new
+    /// `expires_at` (the consent window, `now + tx_ttl`; native expiry moves
+    /// with it), and return `true`. Returns `false` and writes nothing when
+    /// the row is absent, expired, or in any other state. At most one call
+    /// returns `true` per transaction.
+    #[allow(clippy::too_many_arguments)]
+    async fn set_auth_transaction_awaiting_consent(
+        &self,
+        tx_id: &str,
+        user_id: &str,
+        email: Option<&str>,
+        display_name: Option<&str>,
+        nonce_hash: &Secret<String>,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool>;
+
+    /// Strongly consistent read of a transaction for the consent UI: `Some`
+    /// only when the row is in `AwaitingConsent` and `expires_at > now`;
+    /// `None` when absent, expired, `PendingUpstream`, or `Exchanging`.
+    /// Read-only.
+    async fn get_auth_transaction(
+        &self,
+        tx_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AuthTransaction>>;
+
+    /// Approve a consent transaction (OA3, OA4, OA6). Evaluated in order:
+    ///
+    /// 1. Absent, expired (`expires_at <= now`), or not in `AwaitingConsent`
+    ///    → `NotFoundOrExpired`; nothing written.
+    /// 2. Stored `nonce_hash` differs from `nonce_hash` (constant-time) →
+    ///    `NonceMismatch`; the transaction is left intact and no code is
+    ///    written, so a forged submission cannot cancel a legitimate flow.
+    /// 3. Otherwise delete the transaction **and** insert `code` (keyed by
+    ///    `code.code_hash`, insert-only, native expiry from
+    ///    `code.retain_until`) as one atomic unit, returning `Applied(tx)`
+    ///    with the transaction as it stood before deletion.
+    ///
+    /// If a row already exists under `code.code_hash`, the call fails with
+    /// `Error::StoreError` and applies neither effect — the transaction stays
+    /// in `AwaitingConsent` and the existing code is untouched. Concurrent
+    /// calls on one transaction yield exactly one `Applied` and store exactly
+    /// one code; the losers observe `NotFoundOrExpired`.
+    async fn approve_auth_transaction(
+        &self,
+        tx_id: &str,
+        nonce_hash: &Secret<String>,
+        code: &AuthorizationCode,
+        now: DateTime<Utc>,
+    ) -> Result<AuthTxDecisionResult>;
+
+    /// Deny a consent transaction (OA3): the same checks, in the same order
+    /// and with the same no-write outcomes, as
+    /// [`approve_auth_transaction`](Self::approve_auth_transaction) steps 1–2;
+    /// on success atomically delete the transaction and return
+    /// `Applied(tx)` with the transaction as it stood before deletion.
+    /// Exactly one of N concurrent calls observes `Applied`.
+    async fn deny_auth_transaction(
+        &self,
+        tx_id: &str,
+        nonce_hash: &Secret<String>,
+        now: DateTime<Utc>,
+    ) -> Result<AuthTxDecisionResult>;
+
+    /// Unconditionally delete a transaction in any state (used to abort an
+    /// `Exchanging` transaction on an upstream, policy, or audit failure).
+    /// Idempotent: deleting an absent `tx_id` succeeds without effect. Never
+    /// touches authorization codes.
+    async fn delete_auth_transaction(&self, tx_id: &str) -> Result<()>;
+
+    /// Redeem an authorization code (OA3, OA5). Atomically:
+    ///
+    /// - unconsumed and `expires_at > now` → set `consumed_at = Some(now)` and
+    ///   `retain_until = retain_until` (native expiry moves with it), return
+    ///   `Consumed(code)` as it now stands. Callers pass a `retain_until` no
+    ///   earlier than the code's `expires_at`.
+    /// - already consumed and stored `retain_until > now` → `AlreadyConsumed`
+    ///   carrying the code's `family_id`, `user_id`, `client_id`, `resource`,
+    ///   and `scopes`; nothing written.
+    /// - absent, unconsumed with `expires_at <= now`, or consumed with
+    ///   `retain_until <= now` → `NotFoundOrExpired`; nothing written.
+    ///
+    /// Exactly one of N concurrent calls for one live code observes
+    /// `Consumed`; every other observes `AlreadyConsumed`.
+    async fn consume_authorization_code(
+        &self,
+        code_hash: &Secret<String>,
+        now: DateTime<Utc>,
+        retain_until: DateTime<Utc>,
+    ) -> Result<AuthCodeConsumeResult>;
 }

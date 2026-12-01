@@ -157,6 +157,12 @@ max_entries = 10000
 [telemetry]
 enabled = false
 exporter = "none"
+
+[oauth21]
+enabled = false
+tx_ttl = "10m"
+auth_code_ttl = "60s"
+consent_cookie_name = "oidc_exchange_oauth_tx"
 ```
 
 The default is deliberately minimal — no key manager, no repository, no providers — but it
@@ -217,7 +223,45 @@ re-presentation raises an alarm; it is capped per record at the family's own `ex
 Both durations are narrowed at load, so an unparseable or zero value fails config
 resolution.
 
-### `[oauth21]` and `[oauth21.resources.<name>]`
+### `[oauth21]`
+
+Opt-in OAuth 2.1 Authorization Server configuration:
+
+```toml
+[oauth21]
+enabled = true
+issuer = "https://auth.example.com"                      # optional; defaults to server.issuer
+upstream_provider = "microsoft"                          # required when enabled; configured [providers.<name>]
+upstream_redirect_uri = "https://auth.example.com/callback" # required when enabled
+consent_url = "https://auth.example.com/oauth/consent"   # required when enabled
+tx_ttl = "10m"                                           # default "10m", max "1h"
+auth_code_ttl = "60s"                                    # default "60s", max "10m"
+consent_cookie_name = "oidc_exchange_oauth_tx"           # default "oidc_exchange_oauth_tx"
+consent_cookie_path = "/oauth/consent"                   # optional; defaults to the URL path of consent_url
+
+[oauth21.clients.claude_desktop]
+client_id = "claude-desktop"
+client_name = "Claude Desktop"
+client_uri = "https://claude.ai"                         # optional https URL
+logo_uri = "https://claude.ai/icon.png"                  # optional https URL
+redirect_uris = ["http://127.0.0.1:8765/callback"]       # non-empty
+token_endpoint_auth_method = "none"                      # default "none"
+```
+
+Target resource servers and their allowed scopes are declared under `[oauth21.resources.<name>]` (below).
+
+- `enabled` (`bool`, default `false`): when `false`, no OAuth 2.1 public or internal routes are mounted and no cross-field `[oauth21]` requirements run.
+- `issuer` (optional `HttpsUrl`, no query or fragment per RFC 8414 §2): public OAuth 2.1 issuer used in RFC 8414 metadata, RFC 9207 `iss` redirect parameters, and `oauth_client` access JWT `iss` claims. The **effective issuer** (`OAuth21Config::effective_issuer`, written `oauth21.effective_issuer` throughout) is `oauth21.issuer` when configured, otherwise `server.issuer`, in either case with trailing `/` characters removed; it is computed once at config resolve and used byte-identically everywhere. `first_party` tokens and `GET /.well-known/openid-configuration` keep using `server.issuer` verbatim. The public router must be reachable under the effective issuer, because the metadata advertises `<effective_issuer>/authorize`, `/token`, `/revoke`, and `/keys`.
+- `upstream_provider` (`String`): name of an existing `[providers.<name>]` block with `adapter = "oidc"`.
+- `upstream_redirect_uri` (`HttpsUrl`, no fragment): static callback URL registered with the upstream provider; it must route to this service's `GET /callback` (typically `<effective_issuer>/callback`).
+- `consent_url` (`HttpsUrl`, no query or fragment): host application consent page URL; its URL path component is the default `Path` attribute for the consent cookie when `consent_cookie_path` is omitted (and must itself satisfy `CookiePath` in that case).
+- `tx_ttl` (`Duration`, default `"10m"`): lifetime of `PendingUpstream` / `AwaitingConsent` transactions and `Max-Age` of the consent cookie; strictly positive, at most `"1h"`.
+- `auth_code_ttl` (`Duration`, default `"60s"`): redemption lifetime of issued authorization codes; strictly positive, at most `"10m"`.
+- `consent_cookie_name` (`CookieName`, default `"oidc_exchange_oauth_tx"`): HTTP cookie name token (RFC 6265 §4.1.1, 1–64 ASCII token bytes).
+- `consent_cookie_path` (optional `CookiePath`, default: URL path of `consent_url`): explicit `Path` attribute for the browser-binding consent cookie set by `GET /callback`, emitted verbatim without percent-decoding or trailing-slash trimming (preserving RFC 6265 §5.1.4 path-matching semantics). Must be non-empty, start with `/`, be at most 256 printable ASCII bytes (`0x21..=0x7E`) excluding `;`, `?`, `#`, and `\`, and contain no `.` or `..` path segments. Omitting it defaults to `consent_url`'s URL path component (covering the consent page and sub-path APIs such as `/oauth/consent/api/*`), which is validated through `CookiePath` at config load; setting it explicitly lets deployments whose consent API sits on a sibling or parent path receive the cookie without scoping it to `/`.
+- `[oauth21.clients.<name>]`: static pre-registered public PKCE clients. Each entry requires non-empty `client_id` (unique across all entries), non-empty `client_name`, non-empty `redirect_uris`, and `token_endpoint_auth_method = "none"` (default `"none"`), plus optional `client_uri` and `logo_uri` (`HttpsUrl`). Each `redirect_uri` must be a valid absolute URI of at most 2048 bytes with no fragment and no userinfo, in one of three forms: `https://` with a non-empty host; loopback `http://localhost` / `http://127.0.0.1` / `http://[::1]` with any port and path (RFC 8252 §7.3); or a private-use URI scheme (RFC 8252 §7.1, such as `com.example.app:/callback`). Non-loopback `http://` and the schemes `javascript:`, `data:`, `vbscript:`, `blob:`, and `file:` are rejected at load (scheme compared ASCII case-insensitively) — the same admitted set change #83 applies to CIMD `redirect_uris`. No wildcard or pattern syntax exists; entries are compared verbatim (see `oauth_authorize` step 1). Duplicate entries within one client are rejected.
+
+#### `[oauth21.resources.<name>]`
 
 Optional named resource/audience profiles for OAuth 2.1 downstream resource servers (such as a
 remote MCP server). `[oauth21].resources` defaults to an empty map; when empty, only the
@@ -317,8 +361,10 @@ non-empty when the internal API is served, and internal auth compares it in cons
 ### `[providers.<name>]`
 
 `adapter` (`oidc` | `apple`) plus adapter-specific fields captured via a flattened
-`extra: HashMap<String, toml::Value>`. Every endpoint field (`issuer`, `jwks_uri`,
-`token_endpoint`, `revocation_endpoint`) must be `https`. `endpoint_origins` is an optional
+`extra: HashMap<String, toml::Value>`. Every endpoint field (`issuer`, `authorization_endpoint`,
+`jwks_uri`, `token_endpoint`, `revocation_endpoint`) must be `https`. `authorization_endpoint`
+is optional and discovered from the issuer when absent; the OAuth 2.1 Authorization Server
+mode redirects browsers to it from `GET /authorize`. `endpoint_origins` is an optional
 array of `scheme "://" host [":" port]` origins that a discovery document is permitted to
 name in addition to the issuer's own origin and the origins of any explicitly configured
 endpoint; each entry must parse as an `https` origin with no path, query, or fragment (the
@@ -370,14 +416,22 @@ The closed domains:
 | `telemetry.exporter` | `TelemetryExporter` | `none` \| `stdout` \| `otlp` \| `xray` \| `prometheus` |
 | `internal_api.auth_method` | `InternalAuthMethod` | `shared_secret` |
 | `user_sync.webhook.url` | `HttpsUrl` | `https` only |
-| `providers.<name>.{issuer,jwks_uri,token_endpoint,revocation_endpoint}` | `HttpsUrl` | `https` only |
+| `providers.<name>.{issuer,authorization_endpoint,jwks_uri,token_endpoint,revocation_endpoint}` | `HttpsUrl` | `https` only |
 | `providers.<name>.adapter` | `ProviderAdapter` | `oidc` \| `apple` |
 | `oauth21.resources.<name>` key | `ResourceName` | non-empty ASCII `[A-Za-z0-9_-]`, at most 64 characters |
 | `oauth21.resources.<name>.uri` | `CanonicalResourceUri` | required, absolute `https` URI with host, no userinfo, no query, no fragment; ASCII, at most 2048 bytes, lowercase scheme and host, no explicit `:443`, no dot segments; stored and compared verbatim |
 | `oauth21.resources.<name>.{access_token_ttl,refresh_token_ttl}` | `Option<Duration>` | strictly positive when set; inherits `[token]` value when omitted |
 | `oauth21.resources.<name>.scopes[]` | `String` | RFC 6749 §3.3 `scope-token` (1–128 chars), unique per resource, at most 64 entries |
+| `oauth21.issuer`, `oauth21.consent_url` | `HttpsUrl` | `https` only, no query or fragment |
+| `oauth21.upstream_redirect_uri` | `HttpsUrl` | `https` only, no fragment |
+| `oauth21.tx_ttl` | `Duration` | strictly positive, at most `1h` |
+| `oauth21.auth_code_ttl` | `Duration` | strictly positive, at most `10m` |
+| `oauth21.consent_cookie_name` | `CookieName` | RFC 6265 token, 1–64 ASCII bytes |
+| `oauth21.consent_cookie_path` | `Option<CookiePath>` | when set: non-empty, starts with `/`, 1–256 printable ASCII bytes (`0x21..=0x7E`) excluding `;`, `?`, `#`, `\`, no `.` or `..` path segments |
+| `oauth21.clients.<name>.token_endpoint_auth_method` | `TokenEndpointAuthMethod` | `none` |
+| `oauth21.clients.<name>.{client_uri,logo_uri}` | `HttpsUrl` | `https` only |
 
-Four cross-field checks run in the same pass:
+Five cross-field checks run in the same pass:
 
 - **Internal-API secret.** When the internal API will be served (`server.role` is `admin` or
   `all` and `internal_api.enabled = true`), `internal_api.shared_secret` must be present and
@@ -392,6 +446,7 @@ Four cross-field checks run in the same pass:
 - **Resource audience uniqueness.** Every `[oauth21.resources.<name>].uri` must be distinct
   from every other resource's `uri`, distinct from `token.audience`, and — whenever
   `internal_api` serves `operator_token` — distinct from `internal_api.token_audience`.
+- **OAuth 2.1 server completeness** (only when `oauth21.enabled = true`). `upstream_provider`, `upstream_redirect_uri`, and `consent_url` must be present; `upstream_provider` must name a configured `[providers.<name>]` with `adapter = "oidc"`; the effective issuer (`oauth21.issuer` or fallback `server.issuer`) must carry no query or fragment (RFC 8414 §2); when `consent_cookie_path` is omitted, `consent_url`'s URL path component must satisfy the `CookiePath` domain (rejecting `;`, paths longer than 256 bytes, or any other `CookiePath` violation before emitting `Set-Cookie`); at least one `[oauth21.resources.<name>]` entry must be configured; all `[oauth21.clients.*].client_id` values must be distinct; each client's `redirect_uris` must be non-empty, valid, and free of duplicates. At bootstrap on exchange-serving roles, `upstream_provider` must resolve an `authorization_endpoint` (configured or discovered). If `oauth21.clients` is empty when no dynamic client resolver is configured, bootstrap logs a structured startup warning; if `server.role` is `admin` or `all` with `internal_api.enabled = false`, bootstrap logs a structured startup warning that `/internal/oauth/transactions/*` is unmounted.
 
 Validation is a step of the shared resolve, so it runs identically on every entry point in
 [Configuration entry points](#configuration-entry-points) — including config supplied as a
@@ -417,6 +472,8 @@ string through the FFI bindings (`bootstrap::parse_config`).
 | `telemetry.enabled` / `exporter` / `sample_rate` | `false` / `none` / `1.0` |
 | `user_sync.enabled`, `internal_api.enabled` | `false`, `false` |
 | `oauth21.resources` | `{}` (empty; per-resource TTLs inherit `token.access_token_ttl` / `token.refresh_token_ttl`) |
+| `oauth21.enabled` / `tx_ttl` / `auth_code_ttl` / `consent_cookie_name` | `false` / `"10m"` / `"60s"` / `"oidc_exchange_oauth_tx"` |
+| `oauth21.consent_cookie_path` | unset (resolves to the URL path component of `oauth21.consent_url`) |
 
 ## Assumptions and open questions
 

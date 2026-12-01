@@ -60,8 +60,15 @@ pub async fn public_throttle_layer(
 ) -> Response {
     // `/nonce` is unauthenticated and writes single-use state (`mint_nonce`), so
     // it shares the server-established per-IP budget with the credential-handling
-    // routes before any handler work runs.
-    if !matches!(request.uri().path(), "/token" | "/revoke" | "/nonce") {
+    // routes before any handler work runs. The OAuth 2.1 browser routes
+    // (mounted only when `oauth21.enabled`) are unauthenticated and write a
+    // transaction plus a mandatory audit event per request, so a throttled
+    // `/authorize` or `/callback` answers `429` before any resolver call or
+    // store write.
+    if !matches!(
+        request.uri().path(),
+        "/token" | "/revoke" | "/nonce" | "/authorize" | "/callback"
+    ) {
         return next.run(request).await;
     }
     let Some(context) = request.extensions().get::<AuditContext>().cloned() else {

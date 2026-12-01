@@ -86,6 +86,21 @@ pub enum AuditEventType {
     /// a caller or credential — so it is deliberately not a [`SecurityEvent`]
     /// and never joins the closed security-outcome set.
     StoreError,
+    /// `GET /authorize` persisted an OAuth 2.1 transaction and redirected
+    /// upstream. Mandatory channel, `Info`.
+    OauthAuthorizeStarted,
+    /// An operator approved an OAuth 2.1 consent transaction. Mandatory
+    /// channel, operator-attributed, `Notice`.
+    OauthConsentApproved,
+    /// An operator denied an OAuth 2.1 consent transaction. Mandatory
+    /// channel, operator-attributed, `Notice`.
+    OauthConsentDenied,
+    /// An OAuth 2.1 authorization code was redeemed for a new `oauth_client`
+    /// session family. Mandatory channel, `Info`.
+    OauthCodeExchanged,
+    /// An already-redeemed OAuth 2.1 authorization code was presented again;
+    /// its session family was revoked. Mandatory channel, `Warning`.
+    OauthCodeReplayDetected,
 }
 
 /// The server's confidence in the address recorded on an audit event.
@@ -207,6 +222,17 @@ pub enum SecurityEvent {
     /// signal no configured `emit_threshold` may drop.
     RefreshTokenReuse,
     ThrottleExceeded,
+    /// `GET /authorize` started an OAuth 2.1 transaction. Renders as
+    /// [`AuditEventType::OauthAuthorizeStarted`] at `Info`.
+    OauthAuthorizeStarted,
+    /// An OAuth 2.1 authorization code was redeemed. Renders as
+    /// [`AuditEventType::OauthCodeExchanged`] at `Info`.
+    OauthCodeExchanged,
+    /// A consumed OAuth 2.1 authorization code was replayed and its family
+    /// revoked. Renders as [`AuditEventType::OauthCodeReplayDetected`] at
+    /// `Warning`, with outcome
+    /// `AuditOutcome::Failure(AuditFailure::OauthCodeReplayDetected)`.
+    OauthCodeReplayDetected,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,19 +257,29 @@ pub enum AdminMutationKind {
     /// An operator narrowed an `oauth_client` session's granted scopes.
     /// Renders as [`AuditEventType::SessionScopesNarrowed`].
     SessionScopesNarrowed,
+    /// An operator approved an OAuth 2.1 consent transaction on the host
+    /// application's behalf. Renders as [`AuditEventType::OauthConsentApproved`].
+    OauthConsentApproved,
+    /// An operator denied an OAuth 2.1 consent transaction on the host
+    /// application's behalf. Renders as [`AuditEventType::OauthConsentDenied`].
+    OauthConsentDenied,
 }
 
 impl SecurityEvent {
     pub fn severity(self) -> AuditSeverity {
         match self {
-            Self::AuthenticationSucceeded { .. } | Self::SessionRevoked => AuditSeverity::Info,
+            Self::AuthenticationSucceeded { .. }
+            | Self::SessionRevoked
+            | Self::OauthAuthorizeStarted
+            | Self::OauthCodeExchanged => AuditSeverity::Info,
             Self::AuthenticationFailed
             | Self::RegistrationDenied
             | Self::PrincipalSuspended
             | Self::ProviderRejected
             | Self::OperatorAuthenticationFailed { .. }
             | Self::RefreshTokenReuse
-            | Self::ThrottleExceeded => AuditSeverity::Warning,
+            | Self::ThrottleExceeded
+            | Self::OauthCodeReplayDetected => AuditSeverity::Warning,
             Self::PrincipalCreated | Self::SessionsRevoked | Self::AdminMutation { .. } => {
                 AuditSeverity::Notice
             }
@@ -286,9 +322,18 @@ impl SecurityEvent {
             Self::AdminMutation {
                 kind: AdminMutationKind::SessionScopesNarrowed,
             } => AuditEventType::SessionScopesNarrowed,
+            Self::AdminMutation {
+                kind: AdminMutationKind::OauthConsentApproved,
+            } => AuditEventType::OauthConsentApproved,
+            Self::AdminMutation {
+                kind: AdminMutationKind::OauthConsentDenied,
+            } => AuditEventType::OauthConsentDenied,
             Self::OperatorAuthenticationFailed { .. } => AuditEventType::Unauthorized,
             Self::RefreshTokenReuse => AuditEventType::RefreshTokenReuse,
             Self::ThrottleExceeded => AuditEventType::ThrottleExceeded,
+            Self::OauthAuthorizeStarted => AuditEventType::OauthAuthorizeStarted,
+            Self::OauthCodeExchanged => AuditEventType::OauthCodeExchanged,
+            Self::OauthCodeReplayDetected => AuditEventType::OauthCodeReplayDetected,
         }
     }
 
@@ -415,6 +460,9 @@ pub enum AuditFailure {
     /// An infrastructure store fault: the backing store failed, so the
     /// operation's outcome names the fault rather than a caller's error.
     StoreError,
+    /// An already-redeemed OAuth 2.1 authorization code was presented again;
+    /// the session family it created was revoked.
+    OauthCodeReplayDetected,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2,6 +2,7 @@ pub mod assertion;
 pub mod claims;
 pub mod exchange;
 pub mod maintenance;
+pub mod oauth21;
 pub mod refresh;
 pub mod revoke;
 pub mod user_admin;
@@ -53,8 +54,8 @@ pub(crate) fn record_mandatory_audit_failure() {
 }
 use crate::error::{Error, Result};
 use crate::ports::{
-    AuditLog, IdentityProvider, KeyManager, RateLimiter, SessionRepository, UserRepository,
-    UserSync,
+    AuditLog, ClientResolver, IdentityProvider, KeyManager, RateLimiter, SessionRepository,
+    UserRepository, UserSync,
 };
 
 pub struct AppService {
@@ -68,12 +69,17 @@ pub struct AppService {
     /// through it.
     pub(crate) rate_limiter: Box<dyn RateLimiter>,
     pub(crate) providers: HashMap<String, Box<dyn IdentityProvider>>,
+    /// Resolves OAuth 2.1 `client_id`s at `GET /authorize`. A resolver that
+    /// knows no clients is wired when `oauth21.enabled = false` or on the
+    /// `admin` role.
+    pub(crate) client_resolver: Box<dyn ClientResolver>,
     pub(crate) config: Config,
 }
 
 /// What [`AppService::build_access_token`] stamps for one session: chosen
 /// once from the session's kind so mint-time policy lives in one place.
 struct TokenBinding {
+    issuer: String,
     audience: String,
     ttl: std::time::Duration,
     sid: String,
@@ -91,6 +97,7 @@ impl AppService {
         user_sync: Box<dyn UserSync>,
         rate_limiter: Box<dyn RateLimiter>,
         providers: HashMap<String, Box<dyn IdentityProvider>>,
+        client_resolver: Box<dyn ClientResolver>,
         config: Config,
     ) -> Self {
         Self {
@@ -101,6 +108,7 @@ impl AppService {
             user_sync,
             rate_limiter,
             providers,
+            client_resolver,
             config,
         }
     }
@@ -122,6 +130,12 @@ impl AppService {
     /// process-wide instance, never a per-consumer copy.
     pub fn rate_limiter(&self) -> &dyn RateLimiter {
         self.rate_limiter.as_ref()
+    }
+
+    /// The [`ClientResolver`] port instance `GET /authorize` resolves OAuth
+    /// 2.1 clients through.
+    pub fn client_resolver(&self) -> &dyn ClientResolver {
+        self.client_resolver.as_ref()
     }
 
     /// Build and sign an access token JWT for `user` and the session family
@@ -155,7 +169,7 @@ impl AppService {
 
         let access_claims = AccessTokenClaims {
             sub: user.id.clone(),
-            iss: self.config.server.issuer.as_ref().to_string(),
+            iss: selection.issuer,
             aud: selection.audience,
             sid: selection.sid,
             iat: now.timestamp() as u64,
@@ -217,6 +231,7 @@ impl AppService {
                     return Err(refuse("first-party tokens carry no scopes"));
                 }
                 Ok(TokenBinding {
+                    issuer: self.config.server.issuer.as_ref().to_string(),
                     audience: self.config.token.audience.as_ref().to_string(),
                     ttl: self.config.token.access_token_ttl,
                     sid: session.family_id.clone(),
@@ -244,7 +259,10 @@ impl AppService {
                 if !mintable {
                     return Err(refuse("requested scopes exceed the mintable scopes"));
                 }
+                // `oauth21.effective_issuer`: byte-identical to the RFC 8414
+                // metadata `issuer` and the RFC 9207 `iss` redirect parameter.
                 Ok(TokenBinding {
+                    issuer: self.config.oauth21.effective_issuer.clone(),
                     audience: resource.uri.as_str().to_string(),
                     ttl: resource.effective_access_token_ttl(&self.config.token),
                     sid: session_id_for_family(&session.family_id),
@@ -555,17 +573,25 @@ fn check_claims(
         "server.issuer must be configured before tokens can be validated"
     );
     let skew = CLOCK_SKEW_SECS as u64;
-    // `token.audience` and every configured resource `uri` are exactly the
-    // audiences `build_access_token` stamps, so mint and validate agree by
-    // construction.
-    let audience_known = claims.aud == config.token.audience.as_str()
-        || config.oauth21.find_resource_by_uri(&claims.aud).is_some();
+    // Exactly the two `(iss, aud)` pairs `build_access_token` stamps, so mint
+    // and validate agree by construction: a first-party token
+    // (`server.issuer`, `token.audience`), or — only while the OAuth 2.1
+    // server is enabled — an `oauth_client` token
+    // (`oauth21.effective_issuer`, a configured resource `uri`). A mixed
+    // pair matches neither.
+    let first_party = claims.iss == expected_issuer && claims.aud == config.token.audience.as_str();
+    let oauth_client = config.oauth21.enabled
+        && claims.iss == config.oauth21.effective_issuer
+        && config.oauth21.find_resource_by_uri(&claims.aud).is_some();
 
-    if claims.iss != expected_issuer {
-        return Err(REASON_WRONG_ISSUER);
-    }
-    if !audience_known {
-        return Err(REASON_WRONG_AUDIENCE);
+    if !first_party && !oauth_client {
+        let issuer_known = claims.iss == expected_issuer
+            || (config.oauth21.enabled && claims.iss == config.oauth21.effective_issuer);
+        return Err(if issuer_known {
+            REASON_WRONG_AUDIENCE
+        } else {
+            REASON_WRONG_ISSUER
+        });
     }
 
     // `nbf` is optional and parsed only after the typed required claims
@@ -919,6 +945,73 @@ mod validate_access_token_tests {
         async fn cleanup_expired_sessions(&self) -> Result<u64> {
             unreachable!("validate_access_token must not reap sessions")
         }
+        async fn put_auth_transaction(&self, _: &crate::domain::AuthTransaction) -> Result<()> {
+            unreachable!("validate_access_token must not write OAuth transactions")
+        }
+        async fn claim_auth_transaction_for_callback(
+            &self,
+            _: &str,
+            _: &crate::secret::Secret<String>,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<Option<crate::domain::AuthTransaction>> {
+            unreachable!("validate_access_token must not claim OAuth transactions")
+        }
+        async fn set_auth_transaction_awaiting_consent(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: &crate::secret::Secret<String>,
+            _: chrono::DateTime<Utc>,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<bool> {
+            unreachable!("validate_access_token must not transition OAuth transactions")
+        }
+        async fn get_auth_transaction(
+            &self,
+            _: &str,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<Option<crate::domain::AuthTransaction>> {
+            unreachable!("validate_access_token must not read OAuth transactions")
+        }
+        async fn approve_auth_transaction(
+            &self,
+            _: &str,
+            _: &crate::secret::Secret<String>,
+            _: &crate::domain::AuthorizationCode,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<crate::domain::AuthTxDecisionResult> {
+            unreachable!("validate_access_token must not approve OAuth transactions")
+        }
+        async fn deny_auth_transaction(
+            &self,
+            _: &str,
+            _: &crate::secret::Secret<String>,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<crate::domain::AuthTxDecisionResult> {
+            unreachable!("validate_access_token must not deny OAuth transactions")
+        }
+        async fn delete_auth_transaction(&self, _: &str) -> Result<()> {
+            unreachable!("validate_access_token must not delete OAuth transactions")
+        }
+        async fn consume_authorization_code(
+            &self,
+            _: &crate::secret::Secret<String>,
+            _: chrono::DateTime<Utc>,
+            _: chrono::DateTime<Utc>,
+        ) -> Result<crate::domain::AuthCodeConsumeResult> {
+            unreachable!("validate_access_token must not consume authorization codes")
+        }
+    }
+
+    struct NeverTouchedClientResolver;
+
+    #[async_trait]
+    impl crate::ports::ClientResolver for NeverTouchedClientResolver {
+        async fn resolve(&self, _: &str) -> Result<Option<crate::domain::ResolvedClient>> {
+            unreachable!("validate_access_token must not resolve OAuth clients")
+        }
     }
 
     /// Deterministic toy signer shared by the service under test and the
@@ -1011,6 +1104,9 @@ mod validate_access_token_tests {
         fn client_id(&self) -> &str {
             unreachable!("validate_access_token must not read provider client ids")
         }
+        fn authorization_url(&self, _: &str, _: &str, _: &str) -> Result<String> {
+            unreachable!("validate_access_token must not build upstream redirects")
+        }
         fn provider_id(&self) -> &str {
             "never"
         }
@@ -1033,6 +1129,7 @@ mod validate_access_token_tests {
             Box::new(NeverTouchedUserSync),
             Box::new(NeverTouchedRateLimiter),
             HashMap::from([("never".to_string(), Box::new(NeverTouchedProvider) as _)]),
+            Box::new(NeverTouchedClientResolver),
             test_config(),
         )
     }

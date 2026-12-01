@@ -4,8 +4,9 @@ use std::future::Future;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use oidc_exchange_core::domain::{
-    is_valid_family_id, NewUser, RefreshResolution, RetiredRefreshToken, Session, SessionKind,
-    User, UserPatch, UserStatus, INITIAL_USER_VERSION,
+    is_valid_family_id, AuthCodeConsumeResult, AuthTransaction, AuthTransactionState,
+    AuthTxDecisionResult, AuthorizationCode, NewUser, RefreshResolution, RetiredRefreshToken,
+    Session, SessionKind, User, UserPatch, UserStatus, INITIAL_USER_VERSION,
 };
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -85,6 +86,56 @@ CREATE TABLE IF NOT EXISTS single_use (
 );
 
 CREATE INDEX IF NOT EXISTS idx_single_use_expires_at ON single_use(expires_at);
+
+-- OAuth 2.1 authorization-server state. `oauth_auth_transactions` holds one in-flight
+-- browser authorization keyed by `tx_id`, and `oauth_auth_codes` one single-use
+-- authorization code keyed by its SHA-256 digest (never the raw code). Timestamps are
+-- RFC 3339 text and scope lists compact JSON array text, as for `sessions`. The two
+-- expiry indexes serve only the cleanup sweep: every port operation is a keyed lookup
+-- that evaluates expiry against the caller's clock itself.
+CREATE TABLE IF NOT EXISTS oauth_auth_transactions (
+    tx_id               TEXT PRIMARY KEY,
+    state               TEXT NOT NULL,
+    upstream_provider   TEXT NOT NULL,
+    upstream_state_hash TEXT NOT NULL,
+    upstream_nonce_hash TEXT NOT NULL,
+    client_id           TEXT NOT NULL,
+    client_name         TEXT NOT NULL,
+    client_uri          TEXT,
+    logo_uri            TEXT,
+    redirect_uri        TEXT NOT NULL,
+    code_challenge      TEXT NOT NULL,
+    resource            TEXT NOT NULL,
+    requested_scopes    TEXT NOT NULL DEFAULT '[]',
+    client_state        TEXT,
+    user_id             TEXT,
+    email               TEXT,
+    display_name        TEXT,
+    nonce_hash          TEXT,
+    created_at          TEXT NOT NULL,
+    expires_at          TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_auth_tx_expires_at ON oauth_auth_transactions(expires_at);
+
+CREATE TABLE IF NOT EXISTS oauth_auth_codes (
+    code_hash           TEXT PRIMARY KEY,
+    family_id           TEXT NOT NULL,
+    user_id             TEXT NOT NULL,
+    client_id           TEXT NOT NULL,
+    client_name         TEXT NOT NULL,
+    redirect_uri        TEXT NOT NULL,
+    resource            TEXT NOT NULL,
+    scopes              TEXT NOT NULL DEFAULT '[]',
+    code_challenge      TEXT NOT NULL,
+    provider            TEXT NOT NULL,
+    created_at          TEXT NOT NULL,
+    expires_at          TEXT NOT NULL,
+    consumed_at         TEXT,
+    retain_until        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_retain_until ON oauth_auth_codes(retain_until);
 "#;
 
 pub struct SqliteRepository {
@@ -487,6 +538,124 @@ fn parse_rfc3339(value: &str, field: &str) -> Result<DateTime<Utc>> {
         .map_err(|e: chrono::ParseError| Error::StoreError {
             detail: format!("failed to parse {field}: {e}"),
         })
+}
+
+fn store_err(e: impl std::fmt::Display) -> Error {
+    Error::StoreError {
+        detail: e.to_string(),
+    }
+}
+
+/// Encode an OAuth 2.1 scope list as compact JSON array text (`"[]"` when
+/// empty), the same representation [`encode_scopes`] writes for sessions.
+fn encode_scope_list(scopes: &[String], field: &str) -> Result<String> {
+    serde_json::to_string(scopes).map_err(|e| Error::StoreError {
+        detail: format!("failed to encode {field}: {e}"),
+    })
+}
+
+/// Parse a stored OAuth 2.1 scope list; anything but a JSON array of strings
+/// is corruption.
+fn decode_scope_list(text: &str, field: &str) -> Result<Vec<String>> {
+    serde_json::from_str(text).map_err(|e| Error::StoreError {
+        detail: format!("failed to parse {field}: {e}"),
+    })
+}
+
+fn parse_optional_rfc3339(value: Option<String>, field: &str) -> Result<Option<DateTime<Utc>>> {
+    value.map(|v| parse_rfc3339(&v, field)).transpose()
+}
+
+/// Decode one `oauth_auth_transactions` row. Every malformed value — an
+/// unknown `state`, an unparseable timestamp, non-array scope text, a missing
+/// column — is corruption and surfaces as `Error::StoreError`.
+fn row_to_auth_transaction(row: &sqlx::sqlite::SqliteRow) -> Result<AuthTransaction> {
+    let state: String = try_column(row, "state")?;
+    let state = AuthTransactionState::parse(&state).ok_or_else(|| Error::StoreError {
+        detail: format!("unknown auth transaction state: {state:?}"),
+    })?;
+    Ok(AuthTransaction {
+        tx_id: try_column(row, "tx_id")?,
+        state,
+        upstream_provider: try_column(row, "upstream_provider")?,
+        upstream_state_hash: Secret::new(try_column(row, "upstream_state_hash")?),
+        upstream_nonce_hash: Secret::new(try_column(row, "upstream_nonce_hash")?),
+        client_id: try_column(row, "client_id")?,
+        client_name: try_column(row, "client_name")?,
+        client_uri: try_column(row, "client_uri")?,
+        logo_uri: try_column(row, "logo_uri")?,
+        redirect_uri: try_column(row, "redirect_uri")?,
+        code_challenge: try_column(row, "code_challenge")?,
+        resource: try_column(row, "resource")?,
+        requested_scopes: decode_scope_list(
+            &try_column::<String>(row, "requested_scopes")?,
+            "requested_scopes",
+        )?,
+        client_state: try_column(row, "client_state")?,
+        user_id: try_column(row, "user_id")?,
+        email: try_column(row, "email")?,
+        display_name: try_column(row, "display_name")?,
+        nonce_hash: try_column::<Option<String>>(row, "nonce_hash")?.map(Secret::new),
+        created_at: parse_rfc3339(&try_column::<String>(row, "created_at")?, "created_at")?,
+        expires_at: parse_rfc3339(&try_column::<String>(row, "expires_at")?, "expires_at")?,
+    })
+}
+
+/// Decode one `oauth_auth_codes` row, with the same corruption rules as
+/// [`row_to_auth_transaction`].
+fn row_to_auth_code(row: &sqlx::sqlite::SqliteRow) -> Result<AuthorizationCode> {
+    Ok(AuthorizationCode {
+        code_hash: Secret::new(try_column(row, "code_hash")?),
+        family_id: try_column(row, "family_id")?,
+        user_id: try_column(row, "user_id")?,
+        client_id: try_column(row, "client_id")?,
+        client_name: try_column(row, "client_name")?,
+        redirect_uri: try_column(row, "redirect_uri")?,
+        resource: try_column(row, "resource")?,
+        scopes: decode_scope_list(&try_column::<String>(row, "scopes")?, "scopes")?,
+        code_challenge: try_column(row, "code_challenge")?,
+        provider: try_column(row, "provider")?,
+        created_at: parse_rfc3339(&try_column::<String>(row, "created_at")?, "created_at")?,
+        expires_at: parse_rfc3339(&try_column::<String>(row, "expires_at")?, "expires_at")?,
+        consumed_at: parse_optional_rfc3339(try_column(row, "consumed_at")?, "consumed_at")?,
+        retain_until: parse_rfc3339(&try_column::<String>(row, "retain_until")?, "retain_until")?,
+    })
+}
+
+/// Inside an open consent-decision transaction, take the `AwaitingConsent`,
+/// unexpired row for `tx_id` and check its `nonce_hash`.
+///
+/// The conditional `DELETE … RETURNING` is the transaction's first statement,
+/// so it acquires SQLite's write lock up front (no deferred read-to-write
+/// upgrade that a concurrent writer could invalidate) and concurrent
+/// decisions on one transaction serialize behind it: exactly one sees the
+/// row. The nonce is then compared in constant time (`Secret<String>`'s
+/// `PartialEq`); on mismatch the caller rolls back, so the row survives
+/// untouched. `Err(refusal)` is the outcome to return after rolling back.
+async fn take_consent_transaction(
+    conn: &mut sqlx::SqliteConnection,
+    tx_id: &str,
+    nonce_hash: &Secret<String>,
+    now: DateTime<Utc>,
+) -> Result<std::result::Result<AuthTransaction, AuthTxDecisionResult>> {
+    let row = sqlx::query(
+        "DELETE FROM oauth_auth_transactions \
+         WHERE tx_id = ?1 AND state = ?2 AND expires_at > ?3 RETURNING *",
+    )
+    .bind(tx_id)
+    .bind(AuthTransactionState::AwaitingConsent.as_str())
+    .bind(now.to_rfc3339())
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(store_err)?;
+    let Some(row) = row else {
+        return Ok(Err(AuthTxDecisionResult::NotFoundOrExpired));
+    };
+    let tx = row_to_auth_transaction(&row)?;
+    if tx.nonce_hash.as_ref() != Some(nonce_hash) {
+        return Ok(Err(AuthTxDecisionResult::NonceMismatch));
+    }
+    Ok(Ok(tx))
 }
 
 fn row_to_retired(row: &sqlx::sqlite::SqliteRow) -> Result<RetiredRefreshToken> {
@@ -1285,9 +1454,9 @@ impl SessionRepository for SqliteRepository {
     async fn cleanup_expired_sessions(&self) -> Result<u64> {
         let now_str = Utc::now().to_rfc3339();
 
-        // The sweep covers sessions, retirement records, and expired
-        // single-use records alike, and its count is the combined number
-        // deleted (the port contract).
+        // The sweep covers sessions, retirement records, expired single-use
+        // records, and expired OAuth 2.1 transactions and codes alike, and
+        // its count is the combined number deleted (the port contract).
         let mut tx = self.pool.begin().await.map_err(|e| Error::StoreError {
             detail: e.to_string(),
         })?;
@@ -1312,11 +1481,29 @@ impl SessionRepository for SqliteRepository {
             .map_err(|e| Error::StoreError {
                 detail: e.to_string(),
             })?;
+        // A transaction is dead once `expires_at` passes in any state. A code
+        // is kept until `retain_until`, not `expires_at`: a consumed code
+        // inside its retention window is replay evidence.
+        let auth_transactions =
+            sqlx::query("DELETE FROM oauth_auth_transactions WHERE expires_at < ?1")
+                .bind(&now_str)
+                .execute(&mut *tx)
+                .await
+                .map_err(store_err)?;
+        let auth_codes = sqlx::query("DELETE FROM oauth_auth_codes WHERE retain_until < ?1")
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await
+            .map_err(store_err)?;
         tx.commit().await.map_err(|e| Error::StoreError {
             detail: e.to_string(),
         })?;
 
-        Ok(sessions.rows_affected() + retired.rows_affected() + single_use.rows_affected())
+        Ok(sessions.rows_affected()
+            + retired.rows_affected()
+            + single_use.rows_affected()
+            + auth_transactions.rows_affected()
+            + auth_codes.rows_affected())
     }
 
     #[instrument(skip(self, key))]
@@ -1361,6 +1548,283 @@ impl SessionRepository for SqliteRepository {
                 })?;
 
         Ok(row.is_some())
+    }
+
+    // ------------------------------------------------------------------
+    // OAuth 2.1 transactions and authorization codes (contract: the
+    // `SessionRepository` OA1–OA6 docs; conformance:
+    // `oidc_exchange_test_utils::oauth21_contract`). Every expiry check is
+    // evaluated against the caller's `now` (OA2); RFC 3339 text written by
+    // `to_rfc3339` orders lexicographically like the instants it encodes, so
+    // the `expires_at > ?` conditions compare like with like.
+    // ------------------------------------------------------------------
+
+    /// Plain `INSERT` (OA6): the `tx_id` primary key turns a duplicate into a
+    /// constraint violation, reported as `Error::StoreError`, and the
+    /// existing row is never overwritten.
+    #[instrument(skip(self, tx), fields(tx_id = %tx.tx_id))]
+    async fn put_auth_transaction(&self, tx: &AuthTransaction) -> Result<()> {
+        let requested_scopes = encode_scope_list(&tx.requested_scopes, "requested_scopes")?;
+        sqlx::query(
+            "INSERT INTO oauth_auth_transactions (tx_id, state, upstream_provider, \
+             upstream_state_hash, upstream_nonce_hash, client_id, client_name, client_uri, \
+             logo_uri, redirect_uri, code_challenge, resource, requested_scopes, client_state, \
+             user_id, email, display_name, nonce_hash, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
+             ?17, ?18, ?19, ?20)",
+        )
+        .bind(&tx.tx_id)
+        .bind(tx.state.as_str())
+        .bind(&tx.upstream_provider)
+        .bind(tx.upstream_state_hash.expose())
+        .bind(tx.upstream_nonce_hash.expose())
+        .bind(&tx.client_id)
+        .bind(&tx.client_name)
+        .bind(&tx.client_uri)
+        .bind(&tx.logo_uri)
+        .bind(&tx.redirect_uri)
+        .bind(&tx.code_challenge)
+        .bind(&tx.resource)
+        .bind(&requested_scopes)
+        .bind(&tx.client_state)
+        .bind(&tx.user_id)
+        .bind(&tx.email)
+        .bind(&tx.display_name)
+        .bind(tx.nonce_hash.as_ref().map(|hash| hash.expose().as_str()))
+        .bind(tx.created_at.to_rfc3339())
+        .bind(tx.expires_at.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::StoreError {
+            detail: if is_unique_violation(&e) {
+                "auth transaction already exists".to_string()
+            } else {
+                e.to_string()
+            },
+        })?;
+        Ok(())
+    }
+
+    /// One conditional `UPDATE … RETURNING` (OA3): SQLite serializes writers,
+    /// so of N concurrent matching claims exactly one moves the row out of
+    /// `PendingUpstream`; a mismatched hash matches nothing and writes nothing.
+    #[instrument(skip(self, upstream_state_hash))]
+    async fn claim_auth_transaction_for_callback(
+        &self,
+        tx_id: &str,
+        upstream_state_hash: &Secret<String>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AuthTransaction>> {
+        let row = sqlx::query(
+            "UPDATE oauth_auth_transactions SET state = ?1 \
+             WHERE tx_id = ?2 AND state = ?3 AND upstream_state_hash = ?4 AND expires_at > ?5 \
+             RETURNING *",
+        )
+        .bind(AuthTransactionState::Exchanging.as_str())
+        .bind(tx_id)
+        .bind(AuthTransactionState::PendingUpstream.as_str())
+        .bind(upstream_state_hash.expose())
+        .bind(now.to_rfc3339())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(store_err)?;
+        row.as_ref().map(row_to_auth_transaction).transpose()
+    }
+
+    /// One conditional `UPDATE` (OA3) from `Exchanging` to `AwaitingConsent`.
+    #[instrument(skip(self, email, display_name, nonce_hash))]
+    async fn set_auth_transaction_awaiting_consent(
+        &self,
+        tx_id: &str,
+        user_id: &str,
+        email: Option<&str>,
+        display_name: Option<&str>,
+        nonce_hash: &Secret<String>,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE oauth_auth_transactions SET state = ?1, user_id = ?2, email = ?3, \
+             display_name = ?4, nonce_hash = ?5, expires_at = ?6 \
+             WHERE tx_id = ?7 AND state = ?8 AND expires_at > ?9",
+        )
+        .bind(AuthTransactionState::AwaitingConsent.as_str())
+        .bind(user_id)
+        .bind(email)
+        .bind(display_name)
+        .bind(nonce_hash.expose())
+        .bind(expires_at.to_rfc3339())
+        .bind(tx_id)
+        .bind(AuthTransactionState::Exchanging.as_str())
+        .bind(now.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(store_err)?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    #[instrument(skip(self))]
+    async fn get_auth_transaction(
+        &self,
+        tx_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AuthTransaction>> {
+        let row = sqlx::query(
+            "SELECT * FROM oauth_auth_transactions \
+             WHERE tx_id = ?1 AND state = ?2 AND expires_at > ?3",
+        )
+        .bind(tx_id)
+        .bind(AuthTransactionState::AwaitingConsent.as_str())
+        .bind(now.to_rfc3339())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(store_err)?;
+        row.as_ref().map(row_to_auth_transaction).transpose()
+    }
+
+    /// One `BEGIN … COMMIT` (OA3/OA4/OA6): take the transaction (see
+    /// [`take_consent_transaction`]) and insert the code. A refusal, or a
+    /// `code_hash` primary-key collision, rolls back, so neither effect
+    /// applies.
+    #[instrument(skip(self, nonce_hash, code))]
+    async fn approve_auth_transaction(
+        &self,
+        tx_id: &str,
+        nonce_hash: &Secret<String>,
+        code: &AuthorizationCode,
+        now: DateTime<Utc>,
+    ) -> Result<AuthTxDecisionResult> {
+        let scopes = encode_scope_list(&code.scopes, "scopes")?;
+        let mut db_tx = self.pool.begin().await.map_err(store_err)?;
+        let taken = match take_consent_transaction(&mut db_tx, tx_id, nonce_hash, now).await? {
+            Ok(taken) => taken,
+            Err(refusal) => {
+                db_tx.rollback().await.map_err(store_err)?;
+                return Ok(refusal);
+            }
+        };
+
+        let inserted = sqlx::query(
+            "INSERT INTO oauth_auth_codes (code_hash, family_id, user_id, client_id, \
+             client_name, redirect_uri, resource, scopes, code_challenge, provider, created_at, \
+             expires_at, consumed_at, retain_until) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        )
+        .bind(code.code_hash.expose())
+        .bind(&code.family_id)
+        .bind(&code.user_id)
+        .bind(&code.client_id)
+        .bind(&code.client_name)
+        .bind(&code.redirect_uri)
+        .bind(&code.resource)
+        .bind(&scopes)
+        .bind(&code.code_challenge)
+        .bind(&code.provider)
+        .bind(code.created_at.to_rfc3339())
+        .bind(code.expires_at.to_rfc3339())
+        .bind(code.consumed_at.map(|ts| ts.to_rfc3339()))
+        .bind(code.retain_until.to_rfc3339())
+        .execute(&mut *db_tx)
+        .await;
+        if let Err(e) = inserted {
+            // Neither effect applies: the transaction stays in
+            // `AwaitingConsent` and an existing code is untouched.
+            db_tx.rollback().await.map_err(store_err)?;
+            return Err(Error::StoreError {
+                detail: if is_unique_violation(&e) {
+                    "authorization code already exists".to_string()
+                } else {
+                    e.to_string()
+                },
+            });
+        }
+
+        db_tx.commit().await.map_err(store_err)?;
+        Ok(AuthTxDecisionResult::Applied(taken))
+    }
+
+    /// One `BEGIN … COMMIT` (OA3): approval's checks without the code insert.
+    #[instrument(skip(self, nonce_hash))]
+    async fn deny_auth_transaction(
+        &self,
+        tx_id: &str,
+        nonce_hash: &Secret<String>,
+        now: DateTime<Utc>,
+    ) -> Result<AuthTxDecisionResult> {
+        let mut db_tx = self.pool.begin().await.map_err(store_err)?;
+        match take_consent_transaction(&mut db_tx, tx_id, nonce_hash, now).await? {
+            Ok(taken) => {
+                db_tx.commit().await.map_err(store_err)?;
+                Ok(AuthTxDecisionResult::Applied(taken))
+            }
+            Err(refusal) => {
+                db_tx.rollback().await.map_err(store_err)?;
+                Ok(refusal)
+            }
+        }
+    }
+
+    #[instrument(skip(self))]
+    async fn delete_auth_transaction(&self, tx_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM oauth_auth_transactions WHERE tx_id = ?1")
+            .bind(tx_id)
+            .execute(&self.pool)
+            .await
+            .map_err(store_err)?;
+        Ok(())
+    }
+
+    /// One `BEGIN … COMMIT` (OA3/OA5) opened by the conditional consuming
+    /// `UPDATE … RETURNING`, so it holds the write lock from its first
+    /// statement and concurrent redemptions serialize: exactly one moves
+    /// `consumed_at` off NULL. Every other caller then reads the consumed row
+    /// and reports `AlreadyConsumed` while `retain_until > now`.
+    #[instrument(skip(self, code_hash))]
+    async fn consume_authorization_code(
+        &self,
+        code_hash: &Secret<String>,
+        now: DateTime<Utc>,
+        retain_until: DateTime<Utc>,
+    ) -> Result<AuthCodeConsumeResult> {
+        let now_str = now.to_rfc3339();
+        let mut db_tx = self.pool.begin().await.map_err(store_err)?;
+        let consumed = sqlx::query(
+            "UPDATE oauth_auth_codes SET consumed_at = ?1, retain_until = ?2 \
+             WHERE code_hash = ?3 AND consumed_at IS NULL AND expires_at > ?4 RETURNING *",
+        )
+        .bind(&now_str)
+        .bind(retain_until.to_rfc3339())
+        .bind(code_hash.expose())
+        .bind(&now_str)
+        .fetch_optional(&mut *db_tx)
+        .await
+        .map_err(store_err)?;
+        if let Some(row) = consumed {
+            let code = row_to_auth_code(&row)?;
+            db_tx.commit().await.map_err(store_err)?;
+            return Ok(AuthCodeConsumeResult::Consumed(code));
+        }
+
+        let existing = sqlx::query("SELECT * FROM oauth_auth_codes WHERE code_hash = ?1")
+            .bind(code_hash.expose())
+            .fetch_optional(&mut *db_tx)
+            .await
+            .map_err(store_err)?;
+        let existing = existing.as_ref().map(row_to_auth_code).transpose()?;
+        db_tx.commit().await.map_err(store_err)?;
+
+        Ok(match existing {
+            Some(code) if code.consumed_at.is_some() && code.retain_until > now => {
+                AuthCodeConsumeResult::AlreadyConsumed {
+                    family_id: code.family_id,
+                    user_id: code.user_id,
+                    client_id: code.client_id,
+                    resource: code.resource,
+                    scopes: code.scopes,
+                }
+            }
+            _ => AuthCodeConsumeResult::NotFoundOrExpired,
+        })
     }
 }
 
@@ -2171,6 +2635,39 @@ mod tests {
         oidc_exchange_test_utils::session_contract::assert_full_conformance(
             &repo,
             "sqlite-session-conformance",
+        )
+        .await;
+    }
+
+    /// The full OA1–OA6 shared OAuth 2.1 suite against the SQLite store,
+    /// including sweep reclamation by `cleanup_expired_sessions`.
+    #[tokio::test]
+    async fn sqlite_oauth21_store_meets_oa1_through_oa6() {
+        let repo = create_test_repo().await;
+        oidc_exchange_test_utils::oauth21_contract::assert_full_oauth21_conformance(
+            &repo,
+            "sqlite-oauth21-conformance",
+        )
+        .await;
+    }
+
+    /// The same suite against a file-backed WAL database opened through the
+    /// production [`create_pool`] (multi-connection), on a multi-threaded
+    /// runtime: the concurrent-claim, approval, denial, and redemption races
+    /// then run on separate connections, exercising SQLite's real writer
+    /// locking rather than the single-connection in-memory pool, and the
+    /// startup migration path creates both OAuth tables.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sqlite_oauth21_contract_holds_on_multi_connection_file_pool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("oauth21.sqlite3");
+        let pool = create_pool(path.to_str().expect("utf8 path"))
+            .await
+            .expect("create_pool");
+        let repo = SqliteRepository::new(pool, TEST_REUSE_RETENTION_SECS);
+        oidc_exchange_test_utils::oauth21_contract::assert_full_oauth21_conformance(
+            &repo,
+            "sqlite-oauth21-file-pool",
         )
         .await;
     }

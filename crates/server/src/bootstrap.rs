@@ -441,6 +441,21 @@ pub async fn build_service(config: &AppConfig) -> Result<AppService, Box<dyn std
         admin: admin_rate_limiter,
     });
 
+    if config.oauth21.enabled {
+        verify_oauth21_startup(config, &providers)?;
+    }
+
+    // Static `[oauth21.clients.*]` on exchange-serving roles with OAuth 2.1
+    // enabled; a resolver that knows no clients wherever `GET /authorize` is
+    // not served (split-role admin, or the feature disabled).
+    let client_resolver: Box<dyn oidc_exchange_core::ports::ClientResolver> = if role != "admin"
+        && config.oauth21.enabled
+    {
+        Box::new(oidc_exchange_adapters::static_clients::StaticClientResolver::new(&config.oauth21))
+    } else {
+        Box::new(oidc_exchange_adapters::noop::NoopClientResolver::new())
+    };
+
     Ok(AppService::new(
         user_repo,
         session_repo,
@@ -449,8 +464,68 @@ pub async fn build_service(config: &AppConfig) -> Result<AppService, Box<dyn std
         user_sync,
         rate_limiter,
         providers,
+        client_resolver,
         config.clone(),
     ))
+}
+
+/// Startup checks for an enabled OAuth 2.1 Authorization Server
+/// (`06-configuration.md` → OAuth 2.1 server completeness): on
+/// exchange-serving roles the upstream provider must be built and able to
+/// produce a browser authorization redirect (its `authorization_endpoint`
+/// configured or discovered); structured warnings flag a deployment with no
+/// static clients and one whose admin plane leaves the consent seam
+/// unmounted.
+fn verify_oauth21_startup(
+    config: &AppConfig,
+    providers: &HashMap<String, Box<dyn oidc_exchange_core::ports::IdentityProvider>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let oauth21 = &config.oauth21;
+    let role = config.server.role.as_str();
+    if role != "admin" {
+        let name = oauth21
+            .upstream_provider
+            .as_deref()
+            .ok_or_else(|| Error::ConfigError {
+                detail: "oauth21.upstream_provider is required when oauth21.enabled".to_string(),
+            })?;
+        let redirect_uri =
+            oauth21
+                .upstream_redirect_uri
+                .as_ref()
+                .ok_or_else(|| Error::ConfigError {
+                    detail: "oauth21.upstream_redirect_uri is required when oauth21.enabled"
+                        .to_string(),
+                })?;
+        let provider = providers.get(name).ok_or_else(|| Error::ConfigError {
+            detail: format!("oauth21.upstream_provider {name:?} was not built"),
+        })?;
+        // A probe with placeholder state/nonce: the URL is discarded, only
+        // the provider's ability to build one is checked.
+        provider
+            .authorization_url(redirect_uri.as_str(), "startup-probe", "startup-probe")
+            .map_err(|error| Error::ConfigError {
+                detail: format!(
+                    "oauth21.upstream_provider {name:?} cannot serve browser authorization \
+                     redirects (no authorization_endpoint configured or discovered): {error}"
+                ),
+            })?;
+        if oauth21.clients.is_empty() {
+            tracing::warn!(
+                oauth21_clients = 0,
+                "oauth21 is enabled with no [oauth21.clients.*] and no dynamic client resolver; \
+                 every GET /authorize will fail with invalid_client"
+            );
+        }
+    }
+    if matches!(role, "admin" | "all") && !config.internal_api.enabled {
+        tracing::warn!(
+            unmounted = "/internal/oauth/transactions/*",
+            "oauth21 is enabled but internal_api.enabled = false; the consent routes are \
+             unmounted and no authorization can complete on this process"
+        );
+    }
+    Ok(())
 }
 
 /// Routes each [`RateLimitKey`] family to the limiter that owns its budget:
@@ -773,6 +848,9 @@ fn build_router_shared_with_rate_limiter(
         if config.grants.id_token {
             public = public.merge(routes::nonce_routes());
         }
+        if config.oauth21.enabled {
+            public = public.merge(routes::oauth21_routes());
+        }
         app = app.merge(
             public
                 // This semaphore is shared by every public route and checked before handler
@@ -999,6 +1077,9 @@ pub fn build_public_router(config: &AppConfig, state: AppState) -> Router {
     let mut public = routes::public_routes();
     if config.grants.id_token {
         public = public.merge(routes::nonce_routes());
+    }
+    if config.oauth21.enabled {
+        public = public.merge(routes::oauth21_routes());
     }
     let app: Router<AppState> = Router::new().merge(
         public
@@ -1816,6 +1897,7 @@ fn provider_config_to_oidc(
         issuer,
         client_id,
         client_secret: get_str("client_secret").map(oidc_exchange_core::secret::Secret::new),
+        authorization_endpoint: config.authorization_endpoint.clone(),
         jwks_uri: config.jwks_uri.clone(),
         token_endpoint: config.token_endpoint.clone(),
         revocation_endpoint: config.revocation_endpoint.clone(),
@@ -1858,6 +1940,7 @@ mod provider_config_to_oidc_tests {
             provider_id: "google".to_string(),
             adapter: IdentityProviderAdapter::Oidc,
             issuer: Some(HttpsUrl::parse("https://accounts.google.com").expect("fixture issuer")),
+            authorization_endpoint: None,
             jwks_uri: None,
             token_endpoint: None,
             revocation_endpoint: None,
@@ -3395,6 +3478,7 @@ enabled = {internal_enabled}
             Box::new(MockUserSync::new()),
             Box::new(MockRateLimiter::new()),
             providers,
+            Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
             config.clone(),
         )
     }

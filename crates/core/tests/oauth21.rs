@@ -1,0 +1,1718 @@
+//! OAuth 2.1 Authorization Server flows (`2026-12-01-oauth21_authorization_server.md`):
+//! `oauth_authorize`, `oauth_callback`, the consent seam, `oauth_exchange_code`,
+//! the `oauth21.enabled` refresh gate, and issuer/audience validation — all
+//! over the shared mocks.
+
+use std::collections::{BTreeSet, HashMap};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use oidc_exchange_core::config::{Config, RawConfig};
+use oidc_exchange_core::domain::{
+    is_valid_session_id, oauth21_digest, session_id_for_family, AccessTokenClaims, AuditEvent,
+    AuditEventType, AuditFailure, AuditOutcome, AuditSeverity, AuthTransactionState,
+    IdentityClaims, NewUser, OAuthApproveRequest, OAuthApproveResponse, OAuthDenyError,
+    OAuthDenyRequest, OperatorAuthMechanism, OperatorPrincipal, SessionKind, UserPatch, UserStatus,
+};
+use oidc_exchange_core::error::Error;
+use oidc_exchange_core::ports::{IdentityProvider, UserRepository};
+use oidc_exchange_core::secret::Secret;
+use oidc_exchange_core::service::oauth21::{
+    parse_query, AuthorizeOutcome, AuthorizeRequest, CallbackOutcome, CallbackRequest,
+    ConsentRedirect, OAuthCodeExchangeRequest,
+};
+use oidc_exchange_core::service::refresh::RefreshRequest;
+use oidc_exchange_core::service::revoke::RevokeRequest;
+use oidc_exchange_core::service::AppService;
+use oidc_exchange_test_utils::telemetry::{
+    assert_absent_plain_and_encoded, install_span_capture, SharedBuffer,
+};
+use oidc_exchange_test_utils::{
+    mock_resolved_client, MockAuditLog, MockClientResolver, MockIdentityProvider, MockKeyManager,
+    MockRateLimiter, MockRepository, MockUserSync,
+};
+
+const ISSUER: &str = "https://auth.example.com";
+const MCP: &str = "https://mcp.example.com";
+const FILES: &str = "https://files.example.com";
+const CLIENT_ID: &str = "claude-desktop";
+const REDIRECT_URI: &str = "http://127.0.0.1:8765/callback";
+const CLIENT_STATE: &str = "client-state-1";
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-verifier";
+const PROVIDER: &str = "corp";
+
+fn challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+fn raw_config() -> RawConfig {
+    let mut raw: RawConfig = toml::from_str(include_str!("../../../config/default.toml"))
+        .expect("default config parses");
+    raw.server.issuer = ISSUER.to_string();
+    raw.server.role = "all".to_string();
+    raw.audit.emit_threshold = "debug".to_string();
+    raw.oauth21 = toml::from_str(&format!(
+        r#"
+enabled = true
+upstream_provider = "{PROVIDER}"
+upstream_redirect_uri = "{ISSUER}/callback"
+consent_url = "https://app.example.com/oauth/consent"
+
+[resources.mcp]
+uri = "{MCP}"
+refresh_token_ttl = "7d"
+access_token_ttl = "5m"
+scopes = ["mcp:read", "mcp:write"]
+
+[resources.files]
+uri = "{FILES}"
+scopes = ["files:read"]
+"#
+    ))
+    .expect("oauth21 fixture parses");
+    raw.providers.insert(
+        PROVIDER.to_string(),
+        toml::from_str(
+            r#"
+adapter = "oidc"
+issuer = "https://login.corp.example.com"
+client_id = "upstream-client"
+"#,
+        )
+        .expect("provider fixture parses"),
+    );
+    raw
+}
+
+fn config() -> Config {
+    Config::resolve(raw_config()).expect("oauth21 test config resolves")
+}
+
+struct Harness {
+    service: AppService,
+    repo: MockRepository,
+    audit: MockAuditLog,
+    provider: MockIdentityProvider,
+    resolver: MockClientResolver,
+    limiter: MockRateLimiter,
+}
+
+impl Harness {
+    fn new(config: Config) -> Self {
+        Self::over(config, MockRepository::new())
+    }
+
+    fn over(config: Config, repo: MockRepository) -> Self {
+        let provider = MockIdentityProvider::new(PROVIDER);
+        let resolver =
+            MockClientResolver::new().with_client(mock_resolved_client(CLIENT_ID, &[REDIRECT_URI]));
+        let audit = MockAuditLog::new();
+        let limiter = MockRateLimiter::new();
+        let mut providers: HashMap<String, Box<dyn IdentityProvider>> = HashMap::new();
+        providers.insert(PROVIDER.to_string(), Box::new(provider.clone()));
+        let service = AppService::new(
+            Box::new(repo.clone()),
+            Box::new(repo.clone()),
+            Box::new(MockKeyManager::new()),
+            Box::new(audit.clone()),
+            Box::new(MockUserSync::new()),
+            Box::new(limiter.clone()),
+            providers,
+            Box::new(resolver.clone()),
+            config,
+        );
+        Self {
+            service,
+            repo,
+            audit,
+            provider,
+            resolver,
+            limiter,
+        }
+    }
+
+    async fn events_of(&self, event_type: AuditEventType) -> Vec<AuditEvent> {
+        self.audit
+            .events()
+            .await
+            .into_iter()
+            .filter(|e| e.event_type == event_type)
+            .collect()
+    }
+}
+
+fn base_params() -> Vec<(String, String)> {
+    let challenge = challenge(VERIFIER);
+    [
+        ("client_id", CLIENT_ID),
+        ("redirect_uri", REDIRECT_URI),
+        ("response_type", "code"),
+        ("state", CLIENT_STATE),
+        ("code_challenge", challenge.as_str()),
+        ("code_challenge_method", "S256"),
+        ("resource", MCP),
+        ("scope", "mcp:read"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+fn with_param(
+    mut params: Vec<(String, String)>,
+    name: &str,
+    value: Option<&str>,
+) -> Vec<(String, String)> {
+    params.retain(|(k, _)| k != name);
+    if let Some(value) = value {
+        params.push((name.to_string(), value.to_string()));
+    }
+    params
+}
+
+fn appended(mut params: Vec<(String, String)>, name: &str, value: &str) -> Vec<(String, String)> {
+    params.push((name.to_string(), value.to_string()));
+    params
+}
+
+fn authorize_request(params: Vec<(String, String)>) -> AuthorizeRequest {
+    AuthorizeRequest {
+        params,
+        ..Default::default()
+    }
+}
+
+fn query_of(location: &str) -> HashMap<String, Vec<String>> {
+    let query = location.split_once('?').map(|(_, q)| q);
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for (k, v) in parse_query(query) {
+        out.entry(k).or_default().push(v);
+    }
+    out
+}
+
+fn single(query: &HashMap<String, Vec<String>>, name: &str) -> Option<String> {
+    query.get(name).map(|values| {
+        assert_eq!(values.len(), 1, "{name} must appear once");
+        values[0].clone()
+    })
+}
+
+/// Assert a client redirect: base is the verified redirect_uri, `error`
+/// matches, `state` echoed or not, `iss` always present.
+fn assert_client_error(location: &str, error: &str, state: Option<&str>) {
+    assert!(
+        location.starts_with(&format!("{REDIRECT_URI}?")),
+        "redirect must target the verified redirect_uri: {location}"
+    );
+    let query = query_of(location);
+    assert_eq!(
+        single(&query, "error").as_deref(),
+        Some(error),
+        "{location}"
+    );
+    assert_eq!(single(&query, "state").as_deref(), state, "{location}");
+    assert_eq!(single(&query, "iss").as_deref(), Some(ISSUER), "{location}");
+    assert!(!query.contains_key("code"));
+}
+
+fn upstream_claims(nonce: Option<&str>) -> IdentityClaims {
+    let mut claims = MockIdentityProvider::default_claims();
+    if let Some(nonce) = nonce {
+        claims
+            .raw_claims
+            .insert("nonce".to_string(), Value::from(nonce));
+    }
+    claims
+}
+
+/// Run `/authorize` with `params`; return the upstream `(state, nonce)`.
+async fn start(h: &Harness, params: Vec<(String, String)>) -> (String, String) {
+    match h
+        .service
+        .oauth_authorize(authorize_request(params))
+        .await
+        .expect("authorize succeeds")
+    {
+        AuthorizeOutcome::Upstream { location } => {
+            let request = h
+                .provider
+                .last_authorization_request()
+                .expect("authorization_url was called");
+            assert!(location.expose().contains("state="));
+            (request.state, request.nonce)
+        }
+        AuthorizeOutcome::Client { location } => panic!("expected upstream redirect: {location}"),
+    }
+}
+
+fn callback_request(state: &str, extra: &[(&str, &str)]) -> CallbackRequest {
+    let mut params = vec![("state".to_string(), state.to_string())];
+    params.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    CallbackRequest {
+        params,
+        ..Default::default()
+    }
+}
+
+/// `/authorize` + a successful `/callback`.
+async fn to_consent(h: &Harness, params: Vec<(String, String)>) -> ConsentRedirect {
+    let (state, nonce) = start(h, params).await;
+    h.provider.set_claims(upstream_claims(Some(&nonce))).await;
+    match h
+        .service
+        .oauth_callback(callback_request(&state, &[("code", "upstream-code")]))
+        .await
+        .expect("callback succeeds")
+    {
+        CallbackOutcome::Consent(consent) => consent,
+        CallbackOutcome::Client { location } => panic!("expected consent: {location}"),
+    }
+}
+
+fn operator() -> OperatorPrincipal {
+    OperatorPrincipal {
+        id: "usr_operator".to_string(),
+        mechanism: OperatorAuthMechanism::OperatorToken,
+    }
+}
+
+fn approve_body(nonce: &str, scopes: &[&str]) -> OAuthApproveRequest {
+    OAuthApproveRequest {
+        nonce: Secret::new(nonce.to_string()),
+        approved_scopes: scopes.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+async fn approve(h: &Harness, consent: &ConsentRedirect, scopes: &[&str]) -> OAuthApproveResponse {
+    h.service
+        .oauth_approve_transaction(
+            &operator(),
+            &consent.tx_id,
+            &approve_body(consent.tx_nonce.expose(), scopes),
+        )
+        .await
+        .expect("approve succeeds")
+}
+
+fn code_of(response: &OAuthApproveResponse) -> String {
+    single(&query_of(response.redirect_to.expose()), "code").expect("redirect_to carries code")
+}
+
+fn exchange_request(code: &str, verifier: &str) -> OAuthCodeExchangeRequest {
+    OAuthCodeExchangeRequest {
+        code: Secret::new(code.to_string()),
+        code_verifier: Secret::new(verifier.to_string()),
+        redirect_uri: REDIRECT_URI.to_string(),
+        client_id: CLIENT_ID.to_string(),
+        resource: MCP.to_string(),
+        client_addr: Default::default(),
+        user_agent: None,
+        device_id: None,
+        location: None,
+    }
+}
+
+/// `(query params, expected redirect error, expected echoed state)`.
+type PhaseTwoCase = (Vec<(String, String)>, &'static str, Option<&'static str>);
+
+/// A named tamper applied to an otherwise-valid redemption request.
+type Mutation = Box<dyn Fn(&mut OAuthCodeExchangeRequest)>;
+
+fn decode_claims(jwt: &str) -> AccessTokenClaims {
+    let payload = jwt.split('.').nth(1).expect("payload");
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).expect("b64")).expect("claims")
+}
+
+fn detail_keys(event: &AuditEvent) -> BTreeSet<String> {
+    event.detail.keys().cloned().collect()
+}
+
+fn keys(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|s| s.to_string()).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Disabled by default
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn every_flow_is_not_found_while_disabled() {
+    let mut raw = raw_config();
+    raw.oauth21.enabled = false;
+    let h = Harness::new(Config::resolve(raw).expect("resolves"));
+    let not_found = |r: Result<(), Error>| assert!(matches!(r, Err(Error::NotFound { .. })));
+
+    not_found(
+        h.service
+            .oauth_authorize(authorize_request(base_params()))
+            .await
+            .map(|_| ()),
+    );
+    not_found(
+        h.service
+            .oauth_callback(callback_request("tx_x.y", &[]))
+            .await
+            .map(|_| ()),
+    );
+    not_found(h.service.oauth_get_transaction("tx_x").await.map(|_| ()));
+    not_found(
+        h.service
+            .oauth_approve_transaction(&operator(), "tx_x", &approve_body("n", &[]))
+            .await
+            .map(|_| ()),
+    );
+    not_found(
+        h.service
+            .oauth_exchange_code(exchange_request("c", VERIFIER))
+            .await
+            .map(|_| ()),
+    );
+    assert_eq!(h.resolver.resolve_calls(), 0);
+    assert!(h.repo.get_all_auth_transactions().await.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// /authorize phase 1: direct errors, never a redirect
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn unknown_or_missing_client_is_invalid_client_without_redirect() {
+    let h = Harness::new(config());
+    for params in [
+        with_param(base_params(), "client_id", Some("someone-else")),
+        with_param(base_params(), "client_id", None),
+        with_param(base_params(), "client_id", Some("")),
+    ] {
+        let result = h.service.oauth_authorize(authorize_request(params)).await;
+        assert!(
+            matches!(result, Err(Error::InvalidClient { .. })),
+            "expected InvalidClient"
+        );
+    }
+    assert!(h.repo.get_all_auth_transactions().await.is_empty());
+    assert!(h.audit.events().await.is_empty());
+    assert!(h.provider.authorization_requests().is_empty());
+}
+
+#[tokio::test]
+async fn near_miss_redirect_uris_are_direct_invalid_request() {
+    let h = Harness::new(config());
+    for near_miss in [
+        "http://127.0.0.1:8765/Callback",
+        "HTTP://127.0.0.1:8765/callback",
+        "http://127.0.0.1:8765/callback/",
+        "http://127.0.0.1:8766/callback",
+        "http://127.0.0.1/callback",
+        "http://127.0.0.1:8765/callback?x=1",
+        "http://127.0.0.1:8765/%63allback",
+        "http://localhost:8765/callback",
+        "http://127.0.0.1:8765/callback#frag",
+        "",
+    ] {
+        let result = h
+            .service
+            .oauth_authorize(authorize_request(with_param(
+                base_params(),
+                "redirect_uri",
+                Some(near_miss),
+            )))
+            .await;
+        assert!(
+            matches!(result, Err(Error::InvalidRequest { .. })),
+            "{near_miss:?} must be a direct invalid_request"
+        );
+    }
+    let missing = h
+        .service
+        .oauth_authorize(authorize_request(with_param(
+            base_params(),
+            "redirect_uri",
+            None,
+        )))
+        .await;
+    assert!(matches!(missing, Err(Error::InvalidRequest { .. })));
+    assert!(h.repo.get_all_auth_transactions().await.is_empty());
+    assert!(h.audit.events().await.is_empty());
+}
+
+#[tokio::test]
+async fn duplicated_or_oversized_client_params_fail_before_the_resolver() {
+    let h = Harness::new(config());
+    for params in [
+        appended(base_params(), "client_id", CLIENT_ID),
+        appended(base_params(), "redirect_uri", REDIRECT_URI),
+        with_param(base_params(), "client_id", Some(&"c".repeat(2049))),
+        with_param(
+            base_params(),
+            "redirect_uri",
+            Some(&format!("{REDIRECT_URI}{}", "a".repeat(2048))),
+        ),
+    ] {
+        let result = h.service.oauth_authorize(authorize_request(params)).await;
+        assert!(matches!(result, Err(Error::InvalidRequest { .. })));
+    }
+    assert_eq!(
+        h.resolver.resolve_calls(),
+        0,
+        "no resolver call before phase 1 passes"
+    );
+}
+
+#[tokio::test]
+async fn resolver_errors_are_returned_directly() {
+    let h = Harness::new(config());
+    h.resolver.set_fail_mode(true);
+    let result = h
+        .service
+        .oauth_authorize(authorize_request(base_params()))
+        .await;
+    assert!(matches!(result, Err(Error::StoreError { .. })));
+    assert!(h.repo.get_all_auth_transactions().await.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// /authorize phase 2: redirect with error, state, and iss
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn protocol_errors_redirect_to_the_verified_redirect_uri_with_iss() {
+    let h = Harness::new(config());
+    let bad_challenge_alphabet = format!("{}+", "a".repeat(42));
+    let cases: Vec<PhaseTwoCase> = vec![
+        (
+            with_param(base_params(), "code_challenge_method", Some("plain")),
+            "invalid_request",
+            Some(CLIENT_STATE),
+        ),
+        (
+            with_param(base_params(), "code_challenge_method", Some("s256")),
+            "invalid_request",
+            Some(CLIENT_STATE),
+        ),
+        (
+            with_param(base_params(), "code_challenge_method", None),
+            "invalid_request",
+            Some(CLIENT_STATE),
+        ),
+        (
+            with_param(base_params(), "code_challenge", None),
+            "invalid_request",
+            Some(CLIENT_STATE),
+        ),
+        (
+            with_param(base_params(), "code_challenge", Some(&"a".repeat(42))),
+            "invalid_request",
+            Some(CLIENT_STATE),
+        ),
+        (
+            with_param(base_params(), "code_challenge", Some(&"a".repeat(44))),
+            "invalid_request",
+            Some(CLIENT_STATE),
+        ),
+        (
+            with_param(
+                base_params(),
+                "code_challenge",
+                Some(&bad_challenge_alphabet),
+            ),
+            "invalid_request",
+            Some(CLIENT_STATE),
+        ),
+        (
+            appended(base_params(), "code_challenge", &challenge(VERIFIER)),
+            "invalid_request",
+            Some(CLIENT_STATE),
+        ),
+        (
+            with_param(base_params(), "response_type", None),
+            "invalid_request",
+            Some(CLIENT_STATE),
+        ),
+        (
+            with_param(base_params(), "response_type", Some("token")),
+            "unsupported_response_type",
+            Some(CLIENT_STATE),
+        ),
+        (
+            appended(base_params(), "response_type", "code"),
+            "invalid_request",
+            Some(CLIENT_STATE),
+        ),
+        (
+            with_param(base_params(), "resource", None),
+            "invalid_target",
+            Some(CLIENT_STATE),
+        ),
+        (
+            with_param(base_params(), "resource", Some("https://mcp.example.com/")),
+            "invalid_target",
+            Some(CLIENT_STATE),
+        ),
+        (
+            with_param(
+                base_params(),
+                "resource",
+                Some("https://unknown.example.com"),
+            ),
+            "invalid_target",
+            Some(CLIENT_STATE),
+        ),
+        (
+            appended(base_params(), "resource", MCP),
+            "invalid_target",
+            Some(CLIENT_STATE),
+        ),
+        (
+            with_param(base_params(), "scope", Some("files:read")),
+            "invalid_scope",
+            Some(CLIENT_STATE),
+        ),
+        (
+            with_param(base_params(), "scope", Some("")),
+            "invalid_scope",
+            Some(CLIENT_STATE),
+        ),
+        (
+            with_param(base_params(), "scope", Some("mcp:read  mcp:write")),
+            "invalid_scope",
+            Some(CLIENT_STATE),
+        ),
+        (
+            appended(base_params(), "scope", "mcp:read"),
+            "invalid_request",
+            Some(CLIENT_STATE),
+        ),
+        // A rejected `state` is never echoed.
+        (
+            appended(
+                with_param(base_params(), "response_type", Some("token")),
+                "state",
+                "s2",
+            ),
+            "invalid_request",
+            None,
+        ),
+        (
+            with_param(base_params(), "state", Some("bad\u{7}state")),
+            "invalid_request",
+            None,
+        ),
+        (
+            with_param(base_params(), "state", Some(&"s".repeat(1025))),
+            "invalid_request",
+            None,
+        ),
+        // No state supplied: none echoed, iss still present.
+        (
+            with_param(
+                with_param(base_params(), "state", None),
+                "response_type",
+                Some("x"),
+            ),
+            "unsupported_response_type",
+            None,
+        ),
+    ];
+    for (params, error, state) in cases {
+        match h
+            .service
+            .oauth_authorize(authorize_request(params))
+            .await
+            .expect("phase-2 errors are redirects")
+        {
+            AuthorizeOutcome::Client { location } => assert_client_error(&location, error, state),
+            AuthorizeOutcome::Upstream { .. } => panic!("expected an error redirect for {error}"),
+        }
+    }
+    assert!(
+        h.repo.get_all_auth_transactions().await.is_empty(),
+        "phase 2 writes nothing"
+    );
+    assert!(
+        h.audit.events().await.is_empty(),
+        "phase 2 emits no audit event"
+    );
+    assert!(h.provider.authorization_requests().is_empty());
+}
+
+#[tokio::test]
+async fn valid_authorize_persists_digests_audits_and_redirects_upstream() {
+    let h = Harness::new(config());
+    let params = with_param(base_params(), "scope", Some("mcp:write mcp:read mcp:write"));
+    let params = appended(params, "nonce", "ignored");
+    let (state, nonce) = start(&h, params).await;
+
+    let (tx_id, secret) = state.split_once('.').expect("state is <tx_id>.<secret>");
+    assert!(oidc_exchange_core::domain::is_valid_tx_id(tx_id));
+    assert_eq!(secret.len(), 43);
+    assert_eq!(nonce.len(), 43);
+    assert_ne!(
+        nonce, "ignored",
+        "unrecognised parameters are never forwarded"
+    );
+    let request = h.provider.last_authorization_request().expect("recorded");
+    assert_eq!(request.redirect_uri, format!("{ISSUER}/callback"));
+
+    let tx = h
+        .repo
+        .get_auth_transaction_raw(tx_id)
+        .await
+        .expect("persisted");
+    assert_eq!(tx.state, AuthTransactionState::PendingUpstream);
+    assert!(tx.upstream_state_hash == oauth21_digest(&state));
+    assert!(tx.upstream_nonce_hash == oauth21_digest(&nonce));
+    assert_eq!(tx.client_id, CLIENT_ID);
+    assert_eq!(tx.redirect_uri, REDIRECT_URI);
+    assert_eq!(tx.resource, MCP);
+    assert_eq!(tx.requested_scopes, vec!["mcp:read", "mcp:write"]);
+    assert_eq!(tx.client_state.as_deref(), Some(CLIENT_STATE));
+    assert_eq!(tx.code_challenge, challenge(VERIFIER));
+
+    let started = h.events_of(AuditEventType::OauthAuthorizeStarted).await;
+    assert_eq!(started.len(), 1);
+    let event = &started[0];
+    assert_eq!(event.severity, AuditSeverity::Info);
+    assert_eq!(event.actor, None);
+    assert_eq!(event.provider.as_deref(), Some(PROVIDER));
+    assert_eq!(
+        detail_keys(event),
+        keys(&["client_id", "audience", "scopes"])
+    );
+    assert_eq!(event.detail["audience"], MCP);
+    assert_eq!(
+        event.detail["scopes"],
+        serde_json::json!(["mcp:read", "mcp:write"])
+    );
+}
+
+#[tokio::test]
+async fn upstream_url_failure_deletes_the_transaction_and_redirects_server_error() {
+    let h = Harness::new(config());
+    h.provider.set_authorization_url_fails(true);
+    match h
+        .service
+        .oauth_authorize(authorize_request(base_params()))
+        .await
+        .expect("redirect")
+    {
+        AuthorizeOutcome::Client { location } => {
+            assert_client_error(&location, "server_error", Some(CLIENT_STATE))
+        }
+        AuthorizeOutcome::Upstream { .. } => panic!("expected server_error"),
+    }
+    assert!(h.repo.get_all_auth_transactions().await.is_empty());
+}
+
+#[tokio::test]
+async fn enforce_mode_authorize_audit_failure_deletes_the_transaction() {
+    let mut raw = raw_config();
+    raw.audit.durability = "enforce".to_string();
+    let h = Harness::new(Config::resolve(raw).expect("resolves"));
+    h.audit.set_fail_mode(true).await;
+    let result = h
+        .service
+        .oauth_authorize(authorize_request(base_params()))
+        .await;
+    assert!(matches!(result, Err(Error::SecurityAuditDurability { .. })));
+    assert!(h.repo.get_all_auth_transactions().await.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// /callback
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn malformed_callback_state_is_a_direct_invalid_request_without_store_reads() {
+    let h = Harness::new(config());
+    let (state, _) = start(&h, base_params()).await;
+    let (tx_id, _) = state.split_once('.').unwrap();
+    let cases: Vec<CallbackRequest> = vec![
+        CallbackRequest::default(),
+        CallbackRequest {
+            params: vec![
+                ("state".to_string(), state.clone()),
+                ("state".to_string(), state.clone()),
+            ],
+            ..Default::default()
+        },
+        callback_request(&format!("{state}{}", "x".repeat(100)), &[("code", "c")]),
+        callback_request(tx_id, &[("code", "c")]),
+        callback_request("tx_NOTAVALIDID.secret", &[("code", "c")]),
+        callback_request(&format!("{tx_id}.wrong-secret"), &[("code", "c")]),
+    ];
+    for request in cases {
+        let result = h.service.oauth_callback(request).await;
+        assert!(matches!(result, Err(Error::InvalidRequest { .. })));
+    }
+    let tx = h
+        .repo
+        .get_auth_transaction_raw(tx_id)
+        .await
+        .expect("still stored");
+    assert_eq!(tx.state, AuthTransactionState::PendingUpstream);
+    assert_eq!(h.provider.call_counts().exchange_code, 0);
+}
+
+#[tokio::test]
+async fn wrong_state_secret_leaves_the_transaction_claimable_by_the_genuine_callback() {
+    let h = Harness::new(config());
+    let (state, nonce) = start(&h, base_params()).await;
+    let (tx_id, _) = state.split_once('.').unwrap();
+    let forged = format!("{tx_id}.{}", "A".repeat(43));
+    assert!(matches!(
+        h.service
+            .oauth_callback(callback_request(&forged, &[("code", "c")]))
+            .await,
+        Err(Error::InvalidRequest { .. })
+    ));
+    h.provider.set_claims(upstream_claims(Some(&nonce))).await;
+    let outcome = h
+        .service
+        .oauth_callback(callback_request(&state, &[("code", "c")]))
+        .await
+        .expect("genuine callback");
+    assert!(matches!(outcome, CallbackOutcome::Consent(_)));
+    // A second presentation of the genuine state finds nothing to claim.
+    assert!(matches!(
+        h.service
+            .oauth_callback(callback_request(&state, &[("code", "c")]))
+            .await,
+        Err(Error::InvalidRequest { .. })
+    ));
+}
+
+#[tokio::test]
+async fn successful_callback_binds_the_consent_cookie_and_awaits_consent() {
+    let h = Harness::new(config());
+    let consent = to_consent(&h, base_params()).await;
+    assert_eq!(consent.cookie_name, "oidc_exchange_oauth_tx");
+    assert_eq!(consent.cookie_path, "/oauth/consent");
+    assert_eq!(consent.max_age_secs, 600);
+    assert_eq!(
+        consent.location,
+        format!("https://app.example.com/oauth/consent?tx={}", consent.tx_id)
+    );
+    let tx = h
+        .repo
+        .get_auth_transaction_raw(&consent.tx_id)
+        .await
+        .expect("stored");
+    assert_eq!(tx.state, AuthTransactionState::AwaitingConsent);
+    assert!(
+        tx.nonce_hash.as_ref().expect("nonce hash") == &oauth21_digest(consent.tx_nonce.expose())
+    );
+    let user = h
+        .repo
+        .get_all_users()
+        .await
+        .pop()
+        .expect("JIT-created user");
+    assert_eq!(tx.user_id.as_deref(), Some(user.id.as_str()));
+    assert_eq!(tx.email.as_deref(), Some("test@example.com"));
+    assert_eq!(h.events_of(AuditEventType::UserCreated).await.len(), 1);
+
+    let details = h
+        .service
+        .oauth_get_transaction(&consent.tx_id)
+        .await
+        .expect("details");
+    assert_eq!(details.user_id, user.id);
+    assert_eq!(details.client_id, CLIENT_ID);
+    assert_eq!(details.resource, MCP);
+    assert_eq!(details.requested_scopes, vec!["mcp:read"]);
+}
+
+#[tokio::test]
+async fn explicit_cookie_path_overrides_the_consent_url_path() {
+    let mut raw = raw_config();
+    raw.oauth21.consent_cookie_path = Some("/api/oauth/consent".to_string());
+    let h = Harness::new(Config::resolve(raw).expect("resolves"));
+    let consent = to_consent(&h, base_params()).await;
+    assert_eq!(consent.cookie_path, "/api/oauth/consent");
+}
+
+#[tokio::test]
+async fn upstream_error_consumes_the_transaction_and_redirects_with_iss() {
+    for (upstream, expected) in [
+        ("access_denied", "access_denied"),
+        ("login_required", "server_error"),
+    ] {
+        let h = Harness::new(config());
+        let (state, _) = start(&h, base_params()).await;
+        let outcome = h
+            .service
+            .oauth_callback(callback_request(
+                &state,
+                &[
+                    ("error", upstream),
+                    ("error_description", "secret detail"),
+                    ("code", "c"),
+                ],
+            ))
+            .await
+            .expect("redirect");
+        let CallbackOutcome::Client { location } = outcome else {
+            panic!("expected client redirect")
+        };
+        assert_client_error(&location, expected, Some(CLIENT_STATE));
+        assert!(
+            !location.contains("secret"),
+            "upstream detail is never forwarded"
+        );
+        assert!(h.repo.get_all_auth_transactions().await.is_empty());
+        assert_eq!(h.events_of(AuditEventType::ProviderError).await.len(), 1);
+        assert_eq!(
+            h.provider.call_counts().exchange_code,
+            0,
+            "error takes precedence over code"
+        );
+    }
+}
+
+#[tokio::test]
+async fn upstream_nonce_mismatch_or_absence_fails_the_callback() {
+    for nonce in [Some("not-the-nonce"), None] {
+        let h = Harness::new(config());
+        let (state, _) = start(&h, base_params()).await;
+        h.provider.set_claims(upstream_claims(nonce)).await;
+        let outcome = h
+            .service
+            .oauth_callback(callback_request(&state, &[("code", "c")]))
+            .await
+            .expect("redirect");
+        let CallbackOutcome::Client { location } = outcome else {
+            panic!("expected client redirect")
+        };
+        assert_client_error(&location, "server_error", Some(CLIENT_STATE));
+        assert!(h.repo.get_all_auth_transactions().await.is_empty());
+        let failed = h.events_of(AuditEventType::ValidationFailed).await;
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].detail["check"], "nonce");
+        assert!(h.repo.get_all_users().await.is_empty(), "no user created");
+    }
+}
+
+#[tokio::test]
+async fn missing_code_and_upstream_exchange_failures_redirect_server_error() {
+    let h = Harness::new(config());
+    let (state, _) = start(&h, base_params()).await;
+    let CallbackOutcome::Client { location } = h
+        .service
+        .oauth_callback(callback_request(&state, &[]))
+        .await
+        .expect("redirect")
+    else {
+        panic!("expected client redirect")
+    };
+    assert_client_error(&location, "server_error", Some(CLIENT_STATE));
+
+    let h = Harness::new(config());
+    let (state, _) = start(&h, base_params()).await;
+    h.provider.set_exchange_error("upstream down").await;
+    let CallbackOutcome::Client { location } = h
+        .service
+        .oauth_callback(callback_request(&state, &[("code", "c")]))
+        .await
+        .expect("redirect")
+    else {
+        panic!("expected client redirect")
+    };
+    assert_client_error(&location, "server_error", Some(CLIENT_STATE));
+    assert_eq!(h.events_of(AuditEventType::ProviderError).await.len(), 1);
+}
+
+#[tokio::test]
+async fn throttled_callback_redirects_temporarily_unavailable() {
+    let h = Harness::new(config());
+    let (state, _) = start(&h, base_params()).await;
+    h.limiter
+        .set_decisions(vec![oidc_exchange_core::domain::RateLimitDecision::Deny {
+            retry_after_secs: 30,
+        }])
+        .await;
+    let CallbackOutcome::Client { location } = h
+        .service
+        .oauth_callback(callback_request(&state, &[("code", "c")]))
+        .await
+        .expect("redirect")
+    else {
+        panic!("expected client redirect")
+    };
+    assert_client_error(&location, "temporarily_unavailable", Some(CLIENT_STATE));
+    assert_eq!(h.events_of(AuditEventType::ThrottleExceeded).await.len(), 1);
+    assert_eq!(h.provider.call_counts().exchange_code, 0);
+}
+
+#[tokio::test]
+async fn domain_allowlist_denial_redirects_access_denied() {
+    let mut raw = raw_config();
+    raw.registration.domain_allowlist = Some(vec!["allowed.example.com".to_string()]);
+    let h = Harness::new(Config::resolve(raw).expect("resolves"));
+    let (state, nonce) = start(&h, base_params()).await;
+    h.provider.set_claims(upstream_claims(Some(&nonce))).await;
+    let CallbackOutcome::Client { location } = h
+        .service
+        .oauth_callback(callback_request(&state, &[("code", "c")]))
+        .await
+        .expect("redirect")
+    else {
+        panic!("expected client redirect")
+    };
+    assert_client_error(&location, "access_denied", Some(CLIENT_STATE));
+    assert_eq!(
+        h.events_of(AuditEventType::RegistrationDenied).await.len(),
+        1
+    );
+    assert!(h.repo.get_all_users().await.is_empty());
+    assert!(h.repo.get_all_auth_transactions().await.is_empty());
+}
+
+#[tokio::test]
+async fn suspended_user_is_refused_at_callback() {
+    let h = Harness::new(config());
+    let user = h
+        .repo
+        .create_user(&NewUser {
+            external_id: "test-subject".to_string(),
+            provider: PROVIDER.to_string(),
+            email: Some("test@example.com".to_string()),
+            display_name: None,
+        })
+        .await
+        .expect("create");
+    h.repo
+        .update_user(
+            &user.id,
+            &UserPatch {
+                email: None,
+                display_name: None,
+                metadata: None,
+                claims: None,
+                status: Some(UserStatus::Suspended),
+            },
+        )
+        .await
+        .expect("suspend");
+    let (state, nonce) = start(&h, base_params()).await;
+    h.provider.set_claims(upstream_claims(Some(&nonce))).await;
+    let CallbackOutcome::Client { location } = h
+        .service
+        .oauth_callback(callback_request(&state, &[("code", "c")]))
+        .await
+        .expect("redirect")
+    else {
+        panic!("expected client redirect")
+    };
+    assert_client_error(&location, "access_denied", Some(CLIENT_STATE));
+    let suspended = h.events_of(AuditEventType::UserSuspended).await;
+    assert_eq!(suspended.len(), 1);
+    assert_eq!(suspended[0].actor.as_deref(), Some(user.id.as_str()));
+}
+
+// ---------------------------------------------------------------------------
+// Consent seam
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pending_or_unknown_transactions_are_not_found_to_the_consent_seam() {
+    let h = Harness::new(config());
+    let (state, _) = start(&h, base_params()).await;
+    let (tx_id, _) = state.split_once('.').unwrap();
+    assert!(matches!(
+        h.service.oauth_get_transaction(tx_id).await,
+        Err(Error::NotFound { .. })
+    ));
+    assert!(matches!(
+        h.service.oauth_get_transaction("../etc").await,
+        Err(Error::NotFound { .. })
+    ));
+    assert!(matches!(
+        h.service
+            .oauth_approve_transaction(&operator(), tx_id, &approve_body("n", &[]))
+            .await,
+        Err(Error::NotFound { .. })
+    ));
+}
+
+#[tokio::test]
+async fn approve_nonce_mismatch_is_access_denied_and_preserves_the_transaction() {
+    let h = Harness::new(config());
+    let consent = to_consent(&h, base_params()).await;
+    let forged = h
+        .service
+        .oauth_approve_transaction(
+            &operator(),
+            &consent.tx_id,
+            &approve_body("forged", &["mcp:read"]),
+        )
+        .await;
+    assert!(matches!(forged, Err(Error::AccessDenied { .. })));
+    let denied = h
+        .service
+        .oauth_deny_transaction(
+            &operator(),
+            &consent.tx_id,
+            &OAuthDenyRequest {
+                nonce: Secret::new("forged".to_string()),
+                error: OAuthDenyError::AccessDenied,
+                error_description: None,
+            },
+        )
+        .await;
+    assert!(matches!(denied, Err(Error::AccessDenied { .. })));
+    assert!(h.repo.get_all_authorization_codes().await.is_empty());
+    assert!(h
+        .events_of(AuditEventType::OauthConsentApproved)
+        .await
+        .is_empty());
+    // The legitimate decision still succeeds.
+    approve(&h, &consent, &["mcp:read"]).await;
+}
+
+#[tokio::test]
+async fn approve_validates_scopes_against_the_resource_profile() {
+    let h = Harness::new(config());
+    let consent = to_consent(&h, with_param(base_params(), "scope", None)).await;
+    for scopes in [vec!["files:read"], vec!["bad scope"], vec!["mcp:read"; 65]] {
+        let result = h
+            .service
+            .oauth_approve_transaction(
+                &operator(),
+                &consent.tx_id,
+                &approve_body(consent.tx_nonce.expose(), &scopes),
+            )
+            .await;
+        assert!(matches!(result, Err(Error::InvalidRequest { .. })));
+    }
+    // Bounded by the profile, not the request: the client named no scope.
+    let response = approve(&h, &consent, &["mcp:write", "mcp:read", "mcp:write"]).await;
+    let code = h
+        .repo
+        .get_all_authorization_codes()
+        .await
+        .pop()
+        .expect("stored");
+    assert_eq!(code.scopes, vec!["mcp:read", "mcp:write"]);
+    assert!(is_valid_session_id(&response.session_id));
+}
+
+#[tokio::test]
+async fn approve_fails_closed_when_the_resource_profile_was_removed() {
+    let repo = MockRepository::new();
+    let h = Harness::over(config(), repo.clone());
+    let consent = to_consent(&h, base_params()).await;
+    let mut narrowed = config();
+    narrowed.oauth21.resources.remove("mcp");
+    let h2 = Harness::over(narrowed, repo.clone());
+    let result = h2
+        .service
+        .oauth_approve_transaction(
+            &operator(),
+            &consent.tx_id,
+            &approve_body(consent.tx_nonce.expose(), &[]),
+        )
+        .await;
+    assert!(matches!(result, Err(Error::InvalidTarget { .. })));
+    assert!(
+        repo.get_auth_transaction_raw(&consent.tx_id)
+            .await
+            .is_some(),
+        "left to expire"
+    );
+}
+
+#[tokio::test]
+async fn approve_returns_redirect_with_code_state_and_iss_and_audits() {
+    let h = Harness::new(config());
+    let consent = to_consent(&h, base_params()).await;
+    let response = approve(&h, &consent, &["mcp:read"]).await;
+    let redirect = response.redirect_to.expose();
+    assert!(redirect.starts_with(&format!("{REDIRECT_URI}?")));
+    let query = query_of(redirect);
+    let code = single(&query, "code").expect("code");
+    assert_eq!(code.len(), 43);
+    assert_eq!(single(&query, "state").as_deref(), Some(CLIENT_STATE));
+    assert_eq!(single(&query, "iss").as_deref(), Some(ISSUER));
+
+    let stored = h.repo.get_all_authorization_codes().await;
+    assert_eq!(stored.len(), 1);
+    assert!(stored[0].code_hash == oauth21_digest(&code));
+    assert_eq!(
+        session_id_for_family(&stored[0].family_id),
+        response.session_id
+    );
+    assert!(h
+        .repo
+        .get_auth_transaction_raw(&consent.tx_id)
+        .await
+        .is_none());
+
+    let approved = h.events_of(AuditEventType::OauthConsentApproved).await;
+    assert_eq!(approved.len(), 1);
+    let event = &approved[0];
+    assert_eq!(event.severity, AuditSeverity::Notice);
+    assert_eq!(event.operator.as_ref(), Some(&operator()));
+    assert_eq!(event.actor.as_deref(), Some(stored[0].user_id.as_str()));
+    assert_eq!(
+        detail_keys(event),
+        keys(&["client_id", "audience", "scopes", "session_id"])
+    );
+    assert_eq!(event.detail["session_id"], response.session_id.as_str());
+
+    // Consumed: a second decision finds nothing.
+    assert!(matches!(
+        h.service
+            .oauth_approve_transaction(
+                &operator(),
+                &consent.tx_id,
+                &approve_body(consent.tx_nonce.expose(), &[])
+            )
+            .await,
+        Err(Error::NotFound { .. })
+    ));
+}
+
+#[tokio::test]
+async fn enforce_mode_approve_audit_failure_yields_no_redeemable_code() {
+    let mut raw = raw_config();
+    raw.audit.durability = "enforce".to_string();
+    let h = Harness::new(Config::resolve(raw).expect("resolves"));
+    let consent = to_consent(&h, base_params()).await;
+    h.audit.set_fail_mode(true).await;
+    let result = h
+        .service
+        .oauth_approve_transaction(
+            &operator(),
+            &consent.tx_id,
+            &approve_body(consent.tx_nonce.expose(), &["mcp:read"]),
+        )
+        .await;
+    assert!(matches!(result, Err(Error::SecurityAuditDurability { .. })));
+    // The transaction is consumed and a code row exists, but its preimage
+    // was never returned, so nothing can redeem it; no session exists.
+    assert!(h
+        .repo
+        .get_auth_transaction_raw(&consent.tx_id)
+        .await
+        .is_none());
+    let stored = h.repo.get_all_authorization_codes().await;
+    assert_eq!(stored.len(), 1);
+    assert!(stored[0].consumed_at.is_none());
+    assert!(h.repo.get_all_sessions().await.is_empty());
+}
+
+#[tokio::test]
+async fn deny_redirects_with_error_description_state_and_iss() {
+    let h = Harness::new(config());
+    let consent = to_consent(&h, base_params()).await;
+    let bad = h
+        .service
+        .oauth_deny_transaction(
+            &operator(),
+            &consent.tx_id,
+            &OAuthDenyRequest {
+                nonce: Secret::new(consent.tx_nonce.expose().clone()),
+                error: OAuthDenyError::InvalidScope,
+                error_description: Some("bad \"quote\"".to_string()),
+            },
+        )
+        .await;
+    assert!(matches!(bad, Err(Error::InvalidRequest { .. })));
+    let response = h
+        .service
+        .oauth_deny_transaction(
+            &operator(),
+            &consent.tx_id,
+            &OAuthDenyRequest {
+                nonce: Secret::new(consent.tx_nonce.expose().clone()),
+                error: OAuthDenyError::InvalidScope,
+                error_description: Some("not today".to_string()),
+            },
+        )
+        .await
+        .expect("deny");
+    let query = query_of(&response.redirect_to);
+    assert_eq!(single(&query, "error").as_deref(), Some("invalid_scope"));
+    assert_eq!(
+        single(&query, "error_description").as_deref(),
+        Some("not today")
+    );
+    assert_eq!(single(&query, "state").as_deref(), Some(CLIENT_STATE));
+    assert_eq!(single(&query, "iss").as_deref(), Some(ISSUER));
+    assert!(h
+        .repo
+        .get_auth_transaction_raw(&consent.tx_id)
+        .await
+        .is_none());
+    let denied = h.events_of(AuditEventType::OauthConsentDenied).await;
+    assert_eq!(denied.len(), 1);
+    assert_eq!(
+        detail_keys(&denied[0]),
+        keys(&["client_id", "audience", "scopes", "error"])
+    );
+    assert_eq!(denied[0].detail["error"], "invalid_scope");
+    assert_eq!(denied[0].operator.as_ref(), Some(&operator()));
+}
+
+// ---------------------------------------------------------------------------
+// POST /token authorization_code
+// ---------------------------------------------------------------------------
+
+async fn issued_code(h: &Harness, scopes: &[&str]) -> (String, OAuthApproveResponse) {
+    let consent = to_consent(h, base_params()).await;
+    let response = approve(h, &consent, scopes).await;
+    (code_of(&response), response)
+}
+
+#[tokio::test]
+async fn code_exchange_mints_an_oauth_client_session_and_bound_jwt() {
+    let h = Harness::new(config());
+    let (code, approved) = issued_code(&h, &["mcp:read", "mcp:write"]).await;
+    let tokens = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await
+        .expect("exchange");
+    assert_eq!(tokens.scope.as_deref(), Some("mcp:read mcp:write"));
+    assert_eq!(tokens.expires_in, 300, "resource access_token_ttl");
+    let claims = decode_claims(&tokens.access_token);
+    assert_eq!(claims.iss, ISSUER);
+    assert_eq!(claims.aud, MCP);
+    assert_eq!(claims.sid, approved.session_id);
+    assert_eq!(claims.client_id.as_deref(), Some(CLIENT_ID));
+    assert_eq!(claims.scope.as_deref(), Some("mcp:read mcp:write"));
+
+    let sessions = h.repo.get_all_sessions().await;
+    assert_eq!(sessions.len(), 1);
+    let session = &sessions[0];
+    assert_eq!(session.session_kind, SessionKind::OauthClient);
+    assert_eq!(session.audience, MCP);
+    assert_eq!(session.client_id.as_deref(), Some(CLIENT_ID));
+    assert_eq!(session.scopes, vec!["mcp:read", "mcp:write"]);
+    let ttl = session.expires_at - session.created_at;
+    assert!(
+        (ttl - chrono::Duration::days(7)).num_seconds().abs() <= 2,
+        "resource refresh_token_ttl"
+    );
+
+    // The pre-allocated ses_… is what the admin plane lists and revokes.
+    let listed = h
+        .service
+        .admin_list_user_sessions(&session.user_id)
+        .await
+        .expect("list")
+        .expect("user");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, approved.session_id);
+
+    let exchanged = h.events_of(AuditEventType::OauthCodeExchanged).await;
+    assert_eq!(exchanged.len(), 1);
+    assert_eq!(exchanged[0].severity, AuditSeverity::Info);
+    assert_eq!(
+        detail_keys(&exchanged[0]),
+        keys(&["client_id", "audience", "scopes", "session_id"])
+    );
+    assert_eq!(
+        exchanged[0].detail["session_id"],
+        approved.session_id.as_str()
+    );
+
+    // The oauth_client access token validates (revocation by access token).
+    h.service
+        .revoke(RevokeRequest {
+            token: tokens.access_token.clone(),
+            token_type_hint: Some("access_token".to_string()),
+            client_addr: Default::default(),
+            user_agent: None,
+            device_id: None,
+        })
+        .await
+        .expect("revoke");
+    assert!(
+        h.repo.get_all_sessions().await.is_empty(),
+        "the ses_ family was revoked"
+    );
+}
+
+#[tokio::test]
+async fn admin_can_revoke_the_pre_allocated_session_id() {
+    let h = Harness::new(config());
+    let (code, approved) = issued_code(&h, &["mcp:read"]).await;
+    h.service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await
+        .expect("exchange");
+    let user_id = h.repo.get_all_sessions().await[0].user_id.clone();
+    h.service
+        .admin_revoke_user_session(&operator(), &user_id, &approved.session_id)
+        .await
+        .expect("revoke by ses_ id");
+    assert!(h.repo.get_all_sessions().await.is_empty());
+}
+
+#[tokio::test]
+async fn code_is_single_use_and_replay_revokes_the_issued_family() {
+    let h = Harness::new(config());
+    let (code, approved) = issued_code(&h, &["mcp:read"]).await;
+    let first = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await
+        .expect("first redemption");
+    assert_eq!(h.repo.get_all_sessions().await.len(), 1);
+
+    let replay = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await;
+    assert!(matches!(replay, Err(Error::InvalidGrant { .. })));
+    assert!(
+        h.repo.get_all_sessions().await.is_empty(),
+        "replay revokes the family"
+    );
+
+    let replays = h.events_of(AuditEventType::OauthCodeReplayDetected).await;
+    assert_eq!(replays.len(), 1);
+    let event = &replays[0];
+    assert_eq!(event.severity, AuditSeverity::Warning);
+    assert_eq!(
+        event.outcome,
+        AuditOutcome::Failure(AuditFailure::OauthCodeReplayDetected)
+    );
+    assert_eq!(
+        detail_keys(event),
+        keys(&[
+            "client_id",
+            "audience",
+            "scopes",
+            "session_id",
+            "sessions_revoked"
+        ])
+    );
+    assert_eq!(event.detail["session_id"], approved.session_id.as_str());
+    assert_eq!(event.detail["sessions_revoked"], 1);
+
+    // The first refresh token died with the family.
+    let refreshed = h
+        .service
+        .refresh(RefreshRequest {
+            refresh_token: first.refresh_token.expect("rt").expose().clone(),
+            client_id: Some(CLIENT_ID.to_string()),
+            ..Default::default()
+        })
+        .await;
+    assert!(refreshed.is_err());
+}
+
+#[tokio::test]
+async fn pkce_and_binding_mismatches_burn_the_code() {
+    let mutations: Vec<(&str, Mutation)> = vec![
+        (
+            "verifier",
+            Box::new(|r| r.code_verifier = Secret::new("x".repeat(43))),
+        ),
+        (
+            "client_id",
+            Box::new(|r| r.client_id = "other-client".to_string()),
+        ),
+        (
+            "redirect_uri",
+            Box::new(|r| r.redirect_uri = format!("{REDIRECT_URI}/")),
+        ),
+        ("resource", Box::new(|r| r.resource = FILES.to_string())),
+    ];
+    for (name, mutate) in mutations {
+        let h = Harness::new(config());
+        let (code, _) = issued_code(&h, &["mcp:read"]).await;
+        let mut request = exchange_request(&code, VERIFIER);
+        mutate(&mut request);
+        let result = h.service.oauth_exchange_code(request).await;
+        assert!(matches!(result, Err(Error::InvalidGrant { .. })), "{name}");
+        assert!(
+            h.repo.get_all_sessions().await.is_empty(),
+            "{name}: no session"
+        );
+        assert_eq!(
+            h.events_of(AuditEventType::ValidationFailed).await.len(),
+            1,
+            "{name}"
+        );
+        // The code is burned: the correct request now takes the replay arm.
+        let retry = h
+            .service
+            .oauth_exchange_code(exchange_request(&code, VERIFIER))
+            .await;
+        assert!(matches!(retry, Err(Error::InvalidGrant { .. })), "{name}");
+        let replays = h.events_of(AuditEventType::OauthCodeReplayDetected).await;
+        assert_eq!(replays[0].detail["sessions_revoked"], 0, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn unknown_resource_or_malformed_verifier_is_refused_before_consumption() {
+    let h = Harness::new(config());
+    let (code, _) = issued_code(&h, &["mcp:read"]).await;
+    let mut unknown = exchange_request(&code, VERIFIER);
+    unknown.resource = "https://unknown.example.com".to_string();
+    assert!(matches!(
+        h.service.oauth_exchange_code(unknown).await,
+        Err(Error::InvalidTarget { .. })
+    ));
+    for verifier in ["short", &"a".repeat(129), &format!("{}+", "a".repeat(43))] {
+        assert!(matches!(
+            h.service
+                .oauth_exchange_code(exchange_request(&code, verifier))
+                .await,
+            Err(Error::InvalidGrant { .. })
+        ));
+    }
+    h.service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await
+        .expect("still redeemable");
+    let unknown_code = h
+        .service
+        .oauth_exchange_code(exchange_request("never-issued", VERIFIER))
+        .await;
+    assert!(matches!(unknown_code, Err(Error::InvalidGrant { .. })));
+}
+
+#[tokio::test]
+async fn suspended_user_cannot_redeem() {
+    let h = Harness::new(config());
+    let (code, _) = issued_code(&h, &["mcp:read"]).await;
+    let user = h.repo.get_all_users().await.pop().unwrap();
+    h.repo
+        .update_user(
+            &user.id,
+            &UserPatch {
+                email: None,
+                display_name: None,
+                metadata: None,
+                claims: None,
+                status: Some(UserStatus::Suspended),
+            },
+        )
+        .await
+        .unwrap();
+    let result = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await;
+    assert!(matches!(result, Err(Error::UserSuspended { .. })));
+    assert!(h.repo.get_all_sessions().await.is_empty());
+}
+
+#[tokio::test]
+async fn zero_scope_grant_omits_scope() {
+    let h = Harness::new(config());
+    let (code, _) = issued_code(&h, &[]).await;
+    let tokens = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await
+        .expect("exchange");
+    assert!(tokens.scope.is_none());
+    assert!(decode_claims(&tokens.access_token).scope.is_none());
+}
+
+#[tokio::test]
+async fn enforce_mode_exchange_audit_failure_revokes_the_new_family() {
+    let mut raw = raw_config();
+    raw.audit.durability = "enforce".to_string();
+    let h = Harness::new(Config::resolve(raw).expect("resolves"));
+    let (code, _) = issued_code(&h, &["mcp:read"]).await;
+    h.audit.set_fail_mode(true).await;
+    let result = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await;
+    assert!(matches!(result, Err(Error::SecurityAuditDurability { .. })));
+    assert!(h.repo.get_all_sessions().await.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Issuer equality, validation, and the refresh gate
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn configured_issuer_is_byte_identical_on_redirects_and_jwts() {
+    let mut raw = raw_config();
+    raw.oauth21.issuer = Some("https://as.example.com/tenant/".to_string());
+    let config = Config::resolve(raw).expect("resolves");
+    let effective = config.oauth21.effective_issuer.clone();
+    assert_eq!(effective, "https://as.example.com/tenant");
+    let metadata = oidc_exchange_core::domain::OAuthServerMetadata::new(
+        &effective,
+        config.oauth21.scopes_supported(),
+    );
+    let h = Harness::new(config);
+    let (code, approved) = issued_code(&h, &["mcp:read"]).await;
+    let iss = single(&query_of(approved.redirect_to.expose()), "iss").unwrap();
+    let tokens = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await
+        .unwrap();
+    let jwt_iss = decode_claims(&tokens.access_token).iss;
+    assert_eq!(metadata.issuer, iss);
+    assert_eq!(iss, jwt_iss);
+
+    // The token validates under the OAuth issuer (access-token revocation),
+    // and refresh mints with the same issuer.
+    let refreshed = h
+        .service
+        .refresh(RefreshRequest {
+            refresh_token: tokens.refresh_token.clone().unwrap().expose().clone(),
+            client_id: Some(CLIENT_ID.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("refresh");
+    assert_eq!(decode_claims(&refreshed.access_token).iss, effective);
+    h.service
+        .revoke(RevokeRequest {
+            token: tokens.access_token,
+            token_type_hint: Some("access_token".to_string()),
+            client_addr: Default::default(),
+            user_agent: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(h.repo.get_all_sessions().await.is_empty());
+}
+
+#[tokio::test]
+async fn disabling_oauth21_stops_oauth_client_refresh_without_revoking() {
+    let repo = MockRepository::new();
+    let h = Harness::over(config(), repo.clone());
+    let (code, _) = issued_code(&h, &["mcp:read"]).await;
+    let tokens = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await
+        .unwrap();
+    let refresh_token = tokens.refresh_token.unwrap().expose().clone();
+
+    let mut disabled = config();
+    disabled.oauth21.enabled = false;
+    let off = Harness::over(disabled, repo.clone());
+    let result = off
+        .service
+        .refresh(RefreshRequest {
+            refresh_token: refresh_token.clone(),
+            client_id: Some(CLIENT_ID.to_string()),
+            ..Default::default()
+        })
+        .await;
+    assert!(matches!(result, Err(Error::InvalidToken { .. })));
+    assert_eq!(
+        off.events_of(AuditEventType::ValidationFailed).await.len(),
+        1
+    );
+    assert_eq!(
+        repo.get_all_sessions().await.len(),
+        1,
+        "family left in place"
+    );
+
+    // Re-enabled, the same family refreshes.
+    h.service
+        .refresh(RefreshRequest {
+            refresh_token,
+            client_id: Some(CLIENT_ID.to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("refresh after re-enable");
+}
+
+// ---------------------------------------------------------------------------
+// Leak checks
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn no_code_verifier_nonce_state_or_digest_reaches_audit_or_telemetry() {
+    let capture = install_span_capture(SharedBuffer::default());
+    tracing::info!(target: "oidc_exchange_oauth21_corpus", "corpus-marker");
+    let h = Harness::new(config());
+    let (state, nonce) = start(&h, base_params()).await;
+    h.provider.set_claims(upstream_claims(Some(&nonce))).await;
+    let CallbackOutcome::Consent(consent) = h
+        .service
+        .oauth_callback(callback_request(
+            &state,
+            &[("code", "UPSTREAM-CODE-SENTINEL")],
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("consent")
+    };
+    // A forged decision, then the real one, then a redemption and a replay.
+    let _ = h
+        .service
+        .oauth_approve_transaction(
+            &operator(),
+            &consent.tx_id,
+            &approve_body("FORGED-NONCE-SENTINEL", &[]),
+        )
+        .await;
+    let approved = approve(&h, &consent, &["mcp:read"]).await;
+    let code = code_of(&approved);
+    let tokens = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await
+        .unwrap();
+    let _ = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await;
+    let _ = h
+        .service
+        .oauth_exchange_code(exchange_request(
+            "WRONG-CODE-SENTINEL",
+            "W".repeat(43).as_str(),
+        ))
+        .await;
+
+    let rendered = capture.rendered();
+    assert!(rendered.contains("corpus-marker"));
+    let audit = serde_json::to_string(&h.audit.events().await).unwrap();
+    let state_secret = state.split_once('.').unwrap().1.to_string();
+    let digests = [
+        oauth21_digest(&state).expose().clone(),
+        oauth21_digest(&nonce).expose().clone(),
+        oauth21_digest(consent.tx_nonce.expose()).expose().clone(),
+        oauth21_digest(&code).expose().clone(),
+    ];
+    let sentinels = [
+        state_secret.as_str(),
+        nonce.as_str(),
+        consent.tx_nonce.expose().as_str(),
+        code.as_str(),
+        VERIFIER,
+        challenge(VERIFIER).leak(),
+        "UPSTREAM-CODE-SENTINEL",
+        "FORGED-NONCE-SENTINEL",
+        "WRONG-CODE-SENTINEL",
+        tokens.refresh_token.as_ref().unwrap().expose().as_str(),
+        digests[0].as_str(),
+        digests[1].as_str(),
+        digests[2].as_str(),
+        digests[3].as_str(),
+    ];
+    for sentinel in sentinels {
+        assert_absent_plain_and_encoded(&rendered, sentinel);
+        assert!(
+            !audit.contains(sentinel),
+            "audit stream leaked a credential"
+        );
+    }
+}

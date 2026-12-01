@@ -4,8 +4,9 @@ use std::future::Future;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use oidc_exchange_core::domain::{
-    is_valid_family_id, NewUser, RefreshResolution, RetiredRefreshToken, Session, SessionKind,
-    User, UserPatch, UserStatus,
+    is_valid_family_id, AuthCodeConsumeResult, AuthTransaction, AuthTransactionState,
+    AuthTxDecisionResult, AuthorizationCode, NewUser, RefreshResolution, RetiredRefreshToken,
+    Session, SessionKind, User, UserPatch, UserStatus,
 };
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
@@ -111,6 +112,56 @@ CREATE TABLE IF NOT EXISTS single_use (
 );
 
 CREATE INDEX IF NOT EXISTS idx_single_use_expires_at ON single_use (expires_at);
+
+-- OAuth 2.1 authorization-server state. `oauth_auth_transactions` holds one in-flight
+-- browser authorization keyed by `tx_id`, and `oauth_auth_codes` one single-use
+-- authorization code keyed by its SHA-256 digest (never the raw code). Neither references
+-- `users`: a transaction carries no user until consent, and both are short-lived. The two
+-- expiry indexes serve only the cleanup sweep: every port operation is a keyed lookup that
+-- evaluates expiry against the caller's clock itself.
+CREATE TABLE IF NOT EXISTS oauth_auth_transactions (
+    tx_id               TEXT PRIMARY KEY,
+    state               TEXT NOT NULL,
+    upstream_provider   TEXT NOT NULL,
+    upstream_state_hash TEXT NOT NULL,
+    upstream_nonce_hash TEXT NOT NULL,
+    client_id           TEXT NOT NULL,
+    client_name         TEXT NOT NULL,
+    client_uri          TEXT,
+    logo_uri            TEXT,
+    redirect_uri        TEXT NOT NULL,
+    code_challenge      TEXT NOT NULL,
+    resource            TEXT NOT NULL,
+    requested_scopes    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    client_state        TEXT,
+    user_id             TEXT,
+    email               TEXT,
+    display_name        TEXT,
+    nonce_hash          TEXT,
+    created_at          TIMESTAMPTZ NOT NULL,
+    expires_at          TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_auth_tx_expires_at ON oauth_auth_transactions (expires_at);
+
+CREATE TABLE IF NOT EXISTS oauth_auth_codes (
+    code_hash           TEXT PRIMARY KEY,
+    family_id           TEXT NOT NULL,
+    user_id             TEXT NOT NULL,
+    client_id           TEXT NOT NULL,
+    client_name         TEXT NOT NULL,
+    redirect_uri        TEXT NOT NULL,
+    resource            TEXT NOT NULL,
+    scopes              JSONB NOT NULL DEFAULT '[]'::jsonb,
+    code_challenge      TEXT NOT NULL,
+    provider            TEXT NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL,
+    expires_at          TIMESTAMPTZ NOT NULL,
+    consumed_at         TIMESTAMPTZ,
+    retain_until        TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_retain_until ON oauth_auth_codes (retain_until);
 "#;
 
 pub struct PostgresRepository {
@@ -227,14 +278,17 @@ const MULTI_AUDIENCE_COLUMNS: [(&str, &str); 6] = [
 /// A migration failure whose database error carries [`INSUFFICIENT_PRIVILEGE_SQLSTATE`]
 /// (`42501`, the role lacks DDL rights) degrades only after a probe proves the pre-provisioned
 /// schema provides every invariant established by [`MIGRATIONS`]: the `users` and `sessions`
-/// tables, the unique partial `idx_users_external_id_provider` index, `users.version`, and
-/// the multi-audience columns ([`MULTI_AUDIENCE_COLUMNS`]).
+/// tables, the unique partial `idx_users_external_id_provider` index, `users.version`, the
+/// multi-audience columns ([`MULTI_AUDIENCE_COLUMNS`]), and the OAuth 2.1
+/// `oauth_auth_transactions` and `oauth_auth_codes` tables.
 /// Every missing, malformed, or unreadable probe result returns the *original* migration error.
 /// Every other migration error fails fast unchanged.
 async fn migration_invariants_hold(pool: &PgPool) -> bool {
     const INVARIANT_PROBE: &str = "SELECT \
         to_regclass('users') IS NOT NULL AS users_exists, \
         to_regclass('sessions') IS NOT NULL AS sessions_exists, \
+        to_regclass('oauth_auth_transactions') IS NOT NULL AS oauth_auth_transactions_exists, \
+        to_regclass('oauth_auth_codes') IS NOT NULL AS oauth_auth_codes_exists, \
         EXISTS ( \
             SELECT 1 \
             FROM pg_index index_definition \
@@ -280,6 +334,14 @@ async fn migration_invariants_hold(pool: &PgPool) -> bool {
     let Ok(sessions_exists) = row.try_get::<bool, _>("sessions_exists") else {
         return false;
     };
+    let Ok(oauth_auth_transactions_exists) =
+        row.try_get::<bool, _>("oauth_auth_transactions_exists")
+    else {
+        return false;
+    };
+    let Ok(oauth_auth_codes_exists) = row.try_get::<bool, _>("oauth_auth_codes_exists") else {
+        return false;
+    };
     let Ok(external_id_provider_index_valid) =
         row.try_get::<bool, _>("external_id_provider_index_valid")
     else {
@@ -296,6 +358,8 @@ async fn migration_invariants_hold(pool: &PgPool) -> bool {
 
     users_exists
         && sessions_exists
+        && oauth_auth_transactions_exists
+        && oauth_auth_codes_exists
         && external_id_provider_index_valid
         && users_version_exists
         && missing_multi_audience_columns == 0
@@ -488,6 +552,112 @@ fn decode_session_kind(value: &str) -> Result<SessionKind> {
 /// the canonical (deduplicated, sorted) scope lists.
 fn scopes_to_jsonb(scopes: &[String]) -> Value {
     Value::Array(scopes.iter().cloned().map(Value::String).collect())
+}
+
+/// Read one column, surfacing a missing or mistyped column as a store error.
+fn pg_column<'r, T>(row: &'r sqlx::postgres::PgRow, column: &str) -> Result<T>
+where
+    T: sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
+{
+    row.try_get(column).map_err(|e| Error::StoreError {
+        detail: format!("failed to read {column}: {e}"),
+    })
+}
+
+/// Parse a stored OAuth 2.1 `JSONB` scope list; anything but an array of
+/// strings is corruption.
+fn decode_scope_list(row: &sqlx::postgres::PgRow, column: &str) -> Result<Vec<String>> {
+    serde_json::from_value(pg_column::<Value>(row, column)?).map_err(|e| Error::StoreError {
+        detail: format!("failed to parse {column}: {e}"),
+    })
+}
+
+/// Decode one `oauth_auth_transactions` row. Every malformed value — an
+/// unknown `state`, non-array scopes, a missing or mistyped column — is
+/// corruption and surfaces as `Error::StoreError`.
+fn row_to_auth_transaction(row: &sqlx::postgres::PgRow) -> Result<AuthTransaction> {
+    let state: String = pg_column(row, "state")?;
+    let state = AuthTransactionState::parse(&state).ok_or_else(|| Error::StoreError {
+        detail: format!("unknown auth transaction state: {state:?}"),
+    })?;
+    Ok(AuthTransaction {
+        tx_id: pg_column(row, "tx_id")?,
+        state,
+        upstream_provider: pg_column(row, "upstream_provider")?,
+        upstream_state_hash: Secret::new(pg_column(row, "upstream_state_hash")?),
+        upstream_nonce_hash: Secret::new(pg_column(row, "upstream_nonce_hash")?),
+        client_id: pg_column(row, "client_id")?,
+        client_name: pg_column(row, "client_name")?,
+        client_uri: pg_column(row, "client_uri")?,
+        logo_uri: pg_column(row, "logo_uri")?,
+        redirect_uri: pg_column(row, "redirect_uri")?,
+        code_challenge: pg_column(row, "code_challenge")?,
+        resource: pg_column(row, "resource")?,
+        requested_scopes: decode_scope_list(row, "requested_scopes")?,
+        client_state: pg_column(row, "client_state")?,
+        user_id: pg_column(row, "user_id")?,
+        email: pg_column(row, "email")?,
+        display_name: pg_column(row, "display_name")?,
+        nonce_hash: pg_column::<Option<String>>(row, "nonce_hash")?.map(Secret::new),
+        created_at: pg_column(row, "created_at")?,
+        expires_at: pg_column(row, "expires_at")?,
+    })
+}
+
+/// Decode one `oauth_auth_codes` row, with the same corruption rules as
+/// [`row_to_auth_transaction`].
+fn row_to_auth_code(row: &sqlx::postgres::PgRow) -> Result<AuthorizationCode> {
+    Ok(AuthorizationCode {
+        code_hash: Secret::new(pg_column(row, "code_hash")?),
+        family_id: pg_column(row, "family_id")?,
+        user_id: pg_column(row, "user_id")?,
+        client_id: pg_column(row, "client_id")?,
+        client_name: pg_column(row, "client_name")?,
+        redirect_uri: pg_column(row, "redirect_uri")?,
+        resource: pg_column(row, "resource")?,
+        scopes: decode_scope_list(row, "scopes")?,
+        code_challenge: pg_column(row, "code_challenge")?,
+        provider: pg_column(row, "provider")?,
+        created_at: pg_column(row, "created_at")?,
+        expires_at: pg_column(row, "expires_at")?,
+        consumed_at: pg_column(row, "consumed_at")?,
+        retain_until: pg_column(row, "retain_until")?,
+    })
+}
+
+/// Inside an open consent-decision transaction, lock the `AwaitingConsent`,
+/// unexpired row for `tx_id` (`SELECT … FOR UPDATE`) and check its
+/// `nonce_hash` in constant time (`Secret<String>`'s `PartialEq`).
+///
+/// The row lock serializes concurrent decisions on one transaction: a loser
+/// blocks until the winner commits, then re-evaluates the `WHERE` against the
+/// deleted row and matches nothing (READ COMMITTED). Returns the locked
+/// transaction, or `Err(refusal)` — the outcome to return after rolling back,
+/// which leaves the row untouched.
+async fn lock_consent_transaction(
+    conn: &mut sqlx::PgConnection,
+    tx_id: &str,
+    nonce_hash: &Secret<String>,
+    now: DateTime<Utc>,
+) -> Result<std::result::Result<AuthTransaction, AuthTxDecisionResult>> {
+    let row = sqlx::query(
+        "SELECT * FROM oauth_auth_transactions \
+         WHERE tx_id = $1 AND state = $2 AND expires_at > $3 FOR UPDATE",
+    )
+    .bind(tx_id)
+    .bind(AuthTransactionState::AwaitingConsent.as_str())
+    .bind(now)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(PostgresRepository::store_err)?;
+    let Some(row) = row else {
+        return Ok(Err(AuthTxDecisionResult::NotFoundOrExpired));
+    };
+    let tx = row_to_auth_transaction(&row)?;
+    if tx.nonce_hash.as_ref() != Some(nonce_hash) {
+        return Ok(Err(AuthTxDecisionResult::NonceMismatch));
+    }
+    Ok(Ok(tx))
 }
 
 fn row_to_retired(row: &sqlx::postgres::PgRow) -> Result<RetiredRefreshToken> {
@@ -1219,9 +1389,9 @@ impl SessionRepository for PostgresRepository {
 
     #[instrument(skip(self))]
     async fn cleanup_expired_sessions(&self) -> Result<u64> {
-        // The sweep covers sessions, retirement records, and expired
-        // single-use records alike, and its count is the combined number
-        // deleted (the port contract).
+        // The sweep covers sessions, retirement records, expired single-use
+        // records, and expired OAuth 2.1 transactions and codes alike, and
+        // its count is the combined number deleted (the port contract).
         let mut tx = self.pool.begin().await.map_err(Self::store_err)?;
         let sessions = sqlx::query("DELETE FROM sessions WHERE expires_at < NOW()")
             .execute(&mut *tx)
@@ -1235,9 +1405,25 @@ impl SessionRepository for PostgresRepository {
             .execute(&mut *tx)
             .await
             .map_err(Self::store_err)?;
+        // A transaction is dead once `expires_at` passes in any state. A code
+        // is kept until `retain_until`, not `expires_at`: a consumed code
+        // inside its retention window is replay evidence.
+        let auth_transactions =
+            sqlx::query("DELETE FROM oauth_auth_transactions WHERE expires_at < NOW()")
+                .execute(&mut *tx)
+                .await
+                .map_err(Self::store_err)?;
+        let auth_codes = sqlx::query("DELETE FROM oauth_auth_codes WHERE retain_until < NOW()")
+            .execute(&mut *tx)
+            .await
+            .map_err(Self::store_err)?;
         tx.commit().await.map_err(Self::store_err)?;
 
-        Ok(sessions.rows_affected() + retired.rows_affected() + single_use.rows_affected())
+        Ok(sessions.rows_affected()
+            + retired.rows_affected()
+            + single_use.rows_affected()
+            + auth_transactions.rows_affected()
+            + auth_codes.rows_affected())
     }
 
     #[instrument(skip(self, key))]
@@ -1277,6 +1463,291 @@ impl SessionRepository for PostgresRepository {
                 .map_err(Self::store_err)?;
 
         Ok(row.is_some())
+    }
+
+    // ------------------------------------------------------------------
+    // OAuth 2.1 transactions and authorization codes (contract: the
+    // `SessionRepository` OA1–OA6 docs; conformance:
+    // `oidc_exchange_test_utils::oauth21_contract`). Every expiry check is
+    // evaluated against the caller's `now` (OA2), never the database clock;
+    // only the sweep in `cleanup_expired_sessions` reads `NOW()`.
+    // ------------------------------------------------------------------
+
+    /// Plain `INSERT` (OA6): the `tx_id` primary key turns a duplicate into a
+    /// unique violation, reported as `Error::StoreError`, and the existing
+    /// row is never overwritten.
+    #[instrument(skip(self, tx), fields(tx_id = %tx.tx_id))]
+    async fn put_auth_transaction(&self, tx: &AuthTransaction) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO oauth_auth_transactions (tx_id, state, upstream_provider, \
+             upstream_state_hash, upstream_nonce_hash, client_id, client_name, client_uri, \
+             logo_uri, redirect_uri, code_challenge, resource, requested_scopes, client_state, \
+             user_id, email, display_name, nonce_hash, created_at, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+             $17, $18, $19, $20)",
+        )
+        .bind(&tx.tx_id)
+        .bind(tx.state.as_str())
+        .bind(&tx.upstream_provider)
+        .bind(tx.upstream_state_hash.expose())
+        .bind(tx.upstream_nonce_hash.expose())
+        .bind(&tx.client_id)
+        .bind(&tx.client_name)
+        .bind(&tx.client_uri)
+        .bind(&tx.logo_uri)
+        .bind(&tx.redirect_uri)
+        .bind(&tx.code_challenge)
+        .bind(&tx.resource)
+        .bind(scopes_to_jsonb(&tx.requested_scopes))
+        .bind(&tx.client_state)
+        .bind(&tx.user_id)
+        .bind(&tx.email)
+        .bind(&tx.display_name)
+        .bind(tx.nonce_hash.as_ref().map(|hash| hash.expose().as_str()))
+        .bind(tx.created_at)
+        .bind(tx.expires_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| Error::StoreError {
+            detail: if is_unique_violation(&e) {
+                "auth transaction already exists".to_string()
+            } else {
+                e.to_string()
+            },
+        })?;
+        Ok(())
+    }
+
+    /// One conditional `UPDATE … RETURNING` (OA3). Under READ COMMITTED a
+    /// concurrent matching claim blocks on the winner's row lock, then
+    /// re-evaluates its `WHERE` against the `Exchanging` row and matches
+    /// nothing; a mismatched hash matches nothing and writes nothing.
+    #[instrument(skip(self, upstream_state_hash))]
+    async fn claim_auth_transaction_for_callback(
+        &self,
+        tx_id: &str,
+        upstream_state_hash: &Secret<String>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AuthTransaction>> {
+        let row = sqlx::query(
+            "UPDATE oauth_auth_transactions SET state = $1 \
+             WHERE tx_id = $2 AND state = $3 AND upstream_state_hash = $4 AND expires_at > $5 \
+             RETURNING *",
+        )
+        .bind(AuthTransactionState::Exchanging.as_str())
+        .bind(tx_id)
+        .bind(AuthTransactionState::PendingUpstream.as_str())
+        .bind(upstream_state_hash.expose())
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::store_err)?;
+        row.as_ref().map(row_to_auth_transaction).transpose()
+    }
+
+    /// One conditional `UPDATE` (OA3) from `Exchanging` to `AwaitingConsent`.
+    #[instrument(skip(self, email, display_name, nonce_hash))]
+    async fn set_auth_transaction_awaiting_consent(
+        &self,
+        tx_id: &str,
+        user_id: &str,
+        email: Option<&str>,
+        display_name: Option<&str>,
+        nonce_hash: &Secret<String>,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE oauth_auth_transactions SET state = $1, user_id = $2, email = $3, \
+             display_name = $4, nonce_hash = $5, expires_at = $6 \
+             WHERE tx_id = $7 AND state = $8 AND expires_at > $9",
+        )
+        .bind(AuthTransactionState::AwaitingConsent.as_str())
+        .bind(user_id)
+        .bind(email)
+        .bind(display_name)
+        .bind(nonce_hash.expose())
+        .bind(expires_at)
+        .bind(tx_id)
+        .bind(AuthTransactionState::Exchanging.as_str())
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(Self::store_err)?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    #[instrument(skip(self))]
+    async fn get_auth_transaction(
+        &self,
+        tx_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AuthTransaction>> {
+        let row = sqlx::query(
+            "SELECT * FROM oauth_auth_transactions \
+             WHERE tx_id = $1 AND state = $2 AND expires_at > $3",
+        )
+        .bind(tx_id)
+        .bind(AuthTransactionState::AwaitingConsent.as_str())
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::store_err)?;
+        row.as_ref().map(row_to_auth_transaction).transpose()
+    }
+
+    /// One `BEGIN … COMMIT` (OA3/OA4/OA6): lock and verify the transaction
+    /// (see [`lock_consent_transaction`]), delete it, and insert the code. A
+    /// refusal, or a `code_hash` unique violation, rolls back, so neither
+    /// effect applies.
+    #[instrument(skip(self, nonce_hash, code))]
+    async fn approve_auth_transaction(
+        &self,
+        tx_id: &str,
+        nonce_hash: &Secret<String>,
+        code: &AuthorizationCode,
+        now: DateTime<Utc>,
+    ) -> Result<AuthTxDecisionResult> {
+        let mut db_tx = self.pool.begin().await.map_err(Self::store_err)?;
+        let locked = match lock_consent_transaction(&mut db_tx, tx_id, nonce_hash, now).await? {
+            Ok(locked) => locked,
+            Err(refusal) => {
+                db_tx.rollback().await.map_err(Self::store_err)?;
+                return Ok(refusal);
+            }
+        };
+
+        sqlx::query("DELETE FROM oauth_auth_transactions WHERE tx_id = $1")
+            .bind(tx_id)
+            .execute(&mut *db_tx)
+            .await
+            .map_err(Self::store_err)?;
+        let inserted = sqlx::query(
+            "INSERT INTO oauth_auth_codes (code_hash, family_id, user_id, client_id, \
+             client_name, redirect_uri, resource, scopes, code_challenge, provider, created_at, \
+             expires_at, consumed_at, retain_until) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+        )
+        .bind(code.code_hash.expose())
+        .bind(&code.family_id)
+        .bind(&code.user_id)
+        .bind(&code.client_id)
+        .bind(&code.client_name)
+        .bind(&code.redirect_uri)
+        .bind(&code.resource)
+        .bind(scopes_to_jsonb(&code.scopes))
+        .bind(&code.code_challenge)
+        .bind(&code.provider)
+        .bind(code.created_at)
+        .bind(code.expires_at)
+        .bind(code.consumed_at)
+        .bind(code.retain_until)
+        .execute(&mut *db_tx)
+        .await;
+        if let Err(e) = inserted {
+            // Neither effect applies: the delete rolls back with the failed
+            // insert, so the transaction stays in `AwaitingConsent` and an
+            // existing code is untouched.
+            db_tx.rollback().await.map_err(Self::store_err)?;
+            return Err(Error::StoreError {
+                detail: if is_unique_violation(&e) {
+                    "authorization code already exists".to_string()
+                } else {
+                    e.to_string()
+                },
+            });
+        }
+
+        db_tx.commit().await.map_err(Self::store_err)?;
+        Ok(AuthTxDecisionResult::Applied(locked))
+    }
+
+    /// One `BEGIN … COMMIT` (OA3): approval's checks, then the delete.
+    #[instrument(skip(self, nonce_hash))]
+    async fn deny_auth_transaction(
+        &self,
+        tx_id: &str,
+        nonce_hash: &Secret<String>,
+        now: DateTime<Utc>,
+    ) -> Result<AuthTxDecisionResult> {
+        let mut db_tx = self.pool.begin().await.map_err(Self::store_err)?;
+        let locked = match lock_consent_transaction(&mut db_tx, tx_id, nonce_hash, now).await? {
+            Ok(locked) => locked,
+            Err(refusal) => {
+                db_tx.rollback().await.map_err(Self::store_err)?;
+                return Ok(refusal);
+            }
+        };
+        sqlx::query("DELETE FROM oauth_auth_transactions WHERE tx_id = $1")
+            .bind(tx_id)
+            .execute(&mut *db_tx)
+            .await
+            .map_err(Self::store_err)?;
+        db_tx.commit().await.map_err(Self::store_err)?;
+        Ok(AuthTxDecisionResult::Applied(locked))
+    }
+
+    #[instrument(skip(self))]
+    async fn delete_auth_transaction(&self, tx_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM oauth_auth_transactions WHERE tx_id = $1")
+            .bind(tx_id)
+            .execute(&self.pool)
+            .await
+            .map_err(Self::store_err)?;
+        Ok(())
+    }
+
+    /// One `BEGIN … COMMIT` (OA3/OA5): the conditional consuming
+    /// `UPDATE … RETURNING` moves `consumed_at` off NULL for exactly one of N
+    /// concurrent callers — the others block on its row lock, then
+    /// re-evaluate the `WHERE` against the consumed row and match nothing
+    /// (READ COMMITTED). Each loser's follow-up read takes a fresh snapshot,
+    /// sees the committed consumption, and reports `AlreadyConsumed` while
+    /// `retain_until > now`.
+    #[instrument(skip(self, code_hash))]
+    async fn consume_authorization_code(
+        &self,
+        code_hash: &Secret<String>,
+        now: DateTime<Utc>,
+        retain_until: DateTime<Utc>,
+    ) -> Result<AuthCodeConsumeResult> {
+        let mut db_tx = self.pool.begin().await.map_err(Self::store_err)?;
+        let consumed = sqlx::query(
+            "UPDATE oauth_auth_codes SET consumed_at = $1, retain_until = $2 \
+             WHERE code_hash = $3 AND consumed_at IS NULL AND expires_at > $1 RETURNING *",
+        )
+        .bind(now)
+        .bind(retain_until)
+        .bind(code_hash.expose())
+        .fetch_optional(&mut *db_tx)
+        .await
+        .map_err(Self::store_err)?;
+        if let Some(row) = consumed {
+            let code = row_to_auth_code(&row)?;
+            db_tx.commit().await.map_err(Self::store_err)?;
+            return Ok(AuthCodeConsumeResult::Consumed(code));
+        }
+
+        let existing = sqlx::query("SELECT * FROM oauth_auth_codes WHERE code_hash = $1")
+            .bind(code_hash.expose())
+            .fetch_optional(&mut *db_tx)
+            .await
+            .map_err(Self::store_err)?;
+        let existing = existing.as_ref().map(row_to_auth_code).transpose()?;
+        db_tx.commit().await.map_err(Self::store_err)?;
+
+        Ok(match existing {
+            Some(code) if code.consumed_at.is_some() && code.retain_until > now => {
+                AuthCodeConsumeResult::AlreadyConsumed {
+                    family_id: code.family_id,
+                    user_id: code.user_id,
+                    client_id: code.client_id,
+                    resource: code.resource,
+                    scopes: code.scopes,
+                }
+            }
+            _ => AuthCodeConsumeResult::NotFoundOrExpired,
+        })
     }
 }
 
@@ -2042,8 +2513,9 @@ mod tests {
     // -----------------------------------------------------------------
 
     /// The migration-invariant probe must accept precisely the schema that `MIGRATIONS`
-    /// guarantees: both tables, a unique partial identity index, the optimistic-locking
-    /// `version` column, and each of the six multi-audience columns. This test requires a local Postgres service via `DATABASE_URL`.
+    /// guarantees: the `users` and `sessions` tables, both OAuth 2.1 tables, a unique partial
+    /// identity index, the optimistic-locking `version` column, and each of the six
+    /// multi-audience columns. This test requires a local Postgres service via `DATABASE_URL`.
     #[tokio::test]
     async fn migration_invariant_probe_rejects_incomplete_or_wrong_indexes() {
         let Ok(base_url) = std::env::var("DATABASE_URL") else {
@@ -2091,6 +2563,26 @@ mod tests {
             .execute(&pool)
             .await
             .expect("restore complete migration schema");
+
+        // Each OAuth 2.1 table is required on its own.
+        for table in ["oauth_auth_transactions", "oauth_auth_codes"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {table}")))
+                .execute(&pool)
+                .await
+                .expect("drop oauth table");
+            assert!(
+                !migration_invariants_hold(&pool).await,
+                "a missing {table} table must fail the probe"
+            );
+            sqlx::raw_sql(MIGRATIONS)
+                .execute(&pool)
+                .await
+                .expect("restore complete migration schema");
+            assert!(
+                migration_invariants_hold(&pool).await,
+                "the restored schema must satisfy the probe after recreating {table}"
+            );
+        }
 
         sqlx::query("DROP INDEX idx_users_external_id_provider")
             .execute(&pool)
@@ -2390,6 +2882,23 @@ mod tests {
         let derived: Vec<&str> = derived.iter().map(String::as_str).collect();
         seed_fixture_users(&repo, &derived).await;
         session_contract::assert_full_conformance(&repo, tag).await;
+    }
+
+    /// The full OA1–OA6 shared OAuth 2.1 suite against the Postgres store,
+    /// including sweep reclamation by `cleanup_expired_sessions`. The OAuth
+    /// tables carry no foreign key to `users`, so no fixture users are
+    /// seeded. The isolated schema is recreated per run, so the suite's
+    /// deterministic, replay-retained codes never collide with a previous
+    /// run's.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn postgres_oauth21_store_meets_oa1_through_oa6() {
+        let repo = create_isolated_schema_repo("oidc_pg_oauth21_conformance").await;
+        oidc_exchange_test_utils::oauth21_contract::assert_full_oauth21_conformance(
+            &repo,
+            "postgres-oauth21-conformance",
+        )
+        .await;
     }
 
     /// A legacy row's first redemption swaps atomically but writes no

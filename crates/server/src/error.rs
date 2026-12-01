@@ -82,6 +82,7 @@ fn oauth_error_response(status: StatusCode, body: ErrorResponse, error_code: &st
             "invalid_request" => "invalid_request",
             "invalid_grant" => "invalid_grant",
             "invalid_token" => "invalid_token",
+            "invalid_client" => "invalid_client",
             "invalid_target" => "invalid_target",
             "invalid_scope" => "invalid_scope",
             "unsupported_grant_type" => "unsupported_grant_type",
@@ -151,6 +152,15 @@ fn map_domain_error_inner(err: &Error) -> (StatusCode, String, String) {
             StatusCode::BAD_REQUEST,
             "invalid_request".to_string(),
             reason.clone(),
+        ),
+        // RFC 6749 §5.2 `invalid_client`, but 400 rather than 401: every
+        // OAuth 2.1 client is public, so there is no authentication scheme to
+        // name in a `WWW-Authenticate` challenge. The fixed description never
+        // echoes the presented `client_id`.
+        Error::InvalidClient { .. } => (
+            StatusCode::BAD_REQUEST,
+            "invalid_client".to_string(),
+            description_for(err),
         ),
         Error::InvalidTarget { .. } => (
             StatusCode::BAD_REQUEST,
@@ -674,6 +684,36 @@ mod tests {
         assert_ne!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
+    #[tokio::test]
+    async fn invalid_client_renders_400_with_fixed_description() {
+        let err = ApiError::Domain(Error::InvalidClient {
+            reason: "unknown client_id evil-client-SENTINEL".to_string(),
+        });
+
+        let response = err.into_response();
+        assert_eq!(
+            response
+                .extensions()
+                .get::<RenderedOAuthErrorCode>()
+                .map(|code| code.0),
+            Some("invalid_client")
+        );
+        let (status, body) = response_to_json(response).await;
+
+        // 400, not RFC 6749's 401: there is no client authentication scheme
+        // to challenge.
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_client");
+        assert_eq!(
+            body["error_description"],
+            "client authentication or identification failed"
+        );
+        assert!(
+            !body.to_string().contains("SENTINEL"),
+            "invalid_client body must never echo the presented client_id"
+        );
+    }
+
     #[test]
     fn oauth_error_envelope_enum_includes_conflict_and_stays_closed() {
         let schema_str = std::fs::read_to_string(concat!(
@@ -699,7 +739,7 @@ mod tests {
 
         // RFC 8707 / RFC 6749 §5.2 codes the multi-audience refresh binding
         // renders.
-        for code in ["invalid_target", "invalid_scope"] {
+        for code in ["invalid_target", "invalid_scope", "invalid_client"] {
             assert!(
                 enum_values.iter().any(|v| v == code),
                 "expected {code:?} in the OAuthErrorEnvelope error enum, got {enum_values:?}"
@@ -707,7 +747,7 @@ mod tests {
         }
 
         // Negative-space: the enum is closed — an arbitrary code outside the
-        // ten known members is not a valid enum member.
+        // eleven known members is not a valid enum member.
         let bogus = "not_a_real_error_code";
         assert!(
             !enum_values.iter().any(|v| v == bogus),
@@ -715,8 +755,8 @@ mod tests {
         );
         assert_eq!(
             enum_values.len(),
-            10,
-            "expected exactly ten OAuthErrorEnvelope error codes, got {enum_values:?}"
+            11,
+            "expected exactly eleven OAuthErrorEnvelope error codes, got {enum_values:?}"
         );
     }
 }
