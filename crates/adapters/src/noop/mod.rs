@@ -1,8 +1,10 @@
 use async_trait::async_trait;
-use oidc_exchange_core::domain::{AuditEvent, RateLimitDecision, RateLimitKey, User};
+use oidc_exchange_core::domain::{
+    AuditEvent, RateLimitDecision, RateLimitKey, ResolvedClient, User,
+};
 use oidc_exchange_core::error::Error;
 use oidc_exchange_core::error::Result;
-use oidc_exchange_core::ports::{AuditLog, KeyManager, RateLimiter, UserSync};
+use oidc_exchange_core::ports::{AuditLog, ClientResolver, KeyManager, RateLimiter, UserSync};
 
 /// A no-op audit log that silently discards all events.
 ///
@@ -121,13 +123,48 @@ impl UserSync for NoopUserSync {
     }
 }
 
+/// A no-op OAuth 2.1 client resolver: every `client_id` is unknown.
+///
+/// Wired when `oauth21.enabled = false`, and in the split `admin` role, whose
+/// `/internal/oauth/transactions/*` routes read the client metadata snapshotted
+/// on the transaction and so never resolve a client (nor reach the network).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopClientResolver;
+
+impl NoopClientResolver {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl ClientResolver for NoopClientResolver {
+    async fn resolve(&self, _client_id: &str) -> Result<Option<ResolvedClient>> {
+        Ok(None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use super::NoopRateLimiter;
+    use super::{NoopClientResolver, NoopRateLimiter};
     use oidc_exchange_core::domain::{RateLimitDecision, RateLimitKey};
-    use oidc_exchange_core::ports::RateLimiter;
+    use oidc_exchange_core::ports::{ClientResolver, RateLimiter};
+
+    #[tokio::test]
+    async fn noop_client_resolver_resolves_nothing() {
+        let resolver = NoopClientResolver::new();
+        for client_id in ["", "mcp-inspector", "https://client.example/metadata.json"] {
+            assert_eq!(
+                resolver
+                    .resolve(client_id)
+                    .await
+                    .expect("the noop resolver never errors"),
+                None
+            );
+        }
+    }
 
     #[tokio::test]
     async fn noop_rate_limiter_always_allows_without_state() {

@@ -9,6 +9,9 @@ use crate::shared::transport::ProviderTransport;
 #[derive(Debug, Clone)]
 pub struct DiscoveryDocument {
     pub issuer: HttpsUrl,
+    /// The upstream authorization endpoint, when the document names one. Used
+    /// only by the OAuth 2.1 Authorization Server flow's upstream redirect.
+    pub authorization_endpoint: Option<HttpsUrl>,
     pub token_endpoint: HttpsUrl,
     pub jwks_uri: HttpsUrl,
     pub revocation_endpoint: Option<HttpsUrl>,
@@ -21,7 +24,7 @@ pub struct DiscoveryDocument {
 /// the issuer URL used to construct the discovery request URL; a mismatch is rejected.
 ///
 /// Each endpoint the document supplies (`token_endpoint`, `jwks_uri`, and
-/// `revocation_endpoint` when present) is checked against the provider's pinned
+/// `authorization_endpoint` / `revocation_endpoint` when present) is checked against the provider's pinned
 /// endpoint-origin set. The check runs in the shipped [`ENDPOINT_ORIGIN_CHECK_MODE`]:
 /// warning first for one release, then a separately reviewed enforcement flip — a
 /// discovery document may confirm which origins this service talks to but can never
@@ -45,6 +48,7 @@ pub async fn discover(
     #[derive(Deserialize)]
     struct RawDiscoveryDocument {
         issuer: String,
+        authorization_endpoint: Option<String>,
         token_endpoint: String,
         jwks_uri: String,
         revocation_endpoint: Option<String>,
@@ -83,6 +87,15 @@ pub async fn discover(
         permitted_origins,
         ENDPOINT_ORIGIN_CHECK_MODE,
     )?;
+    if let Some(authorization) = &raw.authorization_endpoint {
+        check_pinned_origin(
+            issuer_url.as_str(),
+            "authorization_endpoint",
+            authorization,
+            permitted_origins,
+            ENDPOINT_ORIGIN_CHECK_MODE,
+        )?;
+    }
     if let Some(revocation) = &raw.revocation_endpoint {
         check_pinned_origin(
             issuer_url.as_str(),
@@ -95,6 +108,10 @@ pub async fn discover(
 
     Ok(DiscoveryDocument {
         issuer: parse_discovered_endpoint(raw.issuer)?,
+        authorization_endpoint: raw
+            .authorization_endpoint
+            .map(parse_discovered_endpoint)
+            .transpose()?,
         token_endpoint: parse_discovered_endpoint(raw.token_endpoint)?,
         jwks_uri: parse_discovered_endpoint(raw.jwks_uri)?,
         revocation_endpoint: raw
@@ -166,6 +183,10 @@ mod tests {
             doc.revocation_endpoint.as_ref().map(HttpsUrl::as_str),
             Some(format!("{}/oauth/revoke", server.uri()).as_str())
         );
+        assert_eq!(
+            doc.authorization_endpoint.as_ref().map(HttpsUrl::as_str),
+            Some(format!("{}/oauth/authorize", server.uri()).as_str())
+        );
     }
 
     #[tokio::test]
@@ -193,6 +214,7 @@ mod tests {
 
         assert_eq!(doc.issuer.as_str(), server.uri());
         assert!(doc.revocation_endpoint.is_none());
+        assert!(doc.authorization_endpoint.is_none());
     }
 
     #[tokio::test]
@@ -476,5 +498,110 @@ mod tests {
             doc.revocation_endpoint.as_ref().map(HttpsUrl::as_str),
             Some("https://oauth2.googleapis.com/revoke")
         );
+    }
+
+    #[tokio::test]
+    async fn discover_serves_warning_mode_for_an_undeclared_cross_origin_authorization_endpoint() {
+        // The authorization endpoint passes through the same pinned-origin
+        // decision as every other endpoint: in the shipped Warn mode an
+        // undeclared origin is served (and warned about), never silently
+        // dropped or given its own escape hatch.
+        let server = MockServer::start().await;
+        let body = serde_json::json!({
+            "issuer": server.uri(),
+            "authorization_endpoint": "https://undeclared.example/authorize",
+            "token_endpoint": format!("{}/token", server.uri()),
+            "jwks_uri": format!("{}/jwks", server.uri()),
+        });
+
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let issuer = HttpsUrl::parse_for_test(server.uri()).expect("wiremock URL");
+        let permitted = issuer_only_origins(&server.uri());
+        assert!(
+            crate::shared::origins::check_pinned_origin(
+                issuer.as_str(),
+                "authorization_endpoint",
+                "https://undeclared.example/authorize",
+                &permitted,
+                OriginCheckMode::Enforce,
+            )
+            .is_err(),
+            "under enforcement the undeclared authorization origin must be refused"
+        );
+
+        let doc = discover(&issuer, &permitted)
+            .await
+            .expect("warning mode must not reject the deployment it warns about");
+        assert_eq!(
+            doc.authorization_endpoint.as_ref().map(HttpsUrl::as_str),
+            Some("https://undeclared.example/authorize")
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_accepts_a_declared_cross_origin_authorization_endpoint() {
+        let server = MockServer::start().await;
+        let body = serde_json::json!({
+            "issuer": server.uri(),
+            "authorization_endpoint": "https://accounts.example.com/o/oauth2/v2/auth",
+            "token_endpoint": format!("{}/token", server.uri()),
+            "jwks_uri": format!("{}/jwks", server.uri()),
+        });
+
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let permitted = EndpointOrigins::from_parts(
+            &server.uri(),
+            &[],
+            &["https://accounts.example.com".to_string()],
+        );
+        let doc = discover(
+            &HttpsUrl::parse_for_test(server.uri()).expect("wiremock URL"),
+            &permitted,
+        )
+        .await
+        .expect("a declared cross-origin authorization endpoint must be accepted");
+        assert_eq!(
+            doc.authorization_endpoint.as_ref().map(HttpsUrl::as_str),
+            Some("https://accounts.example.com/o/oauth2/v2/auth")
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_rejects_a_malformed_authorization_endpoint() {
+        // Present-but-invalid is an error, exactly like a malformed
+        // token_endpoint: it is never quietly treated as absent.
+        let server = MockServer::start().await;
+        let body = serde_json::json!({
+            "issuer": server.uri(),
+            "authorization_endpoint": "ftp://provider.example/authorize",
+            "token_endpoint": format!("{}/token", server.uri()),
+            "jwks_uri": format!("{}/jwks", server.uri()),
+        });
+
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+            .mount(&server)
+            .await;
+
+        let err = discover(
+            &HttpsUrl::parse_for_test(server.uri()).expect("wiremock URL"),
+            &issuer_only_origins(&server.uri()),
+        )
+        .await
+        .expect_err("a non-https authorization_endpoint must be rejected");
+        assert!(matches!(err, Error::ConfigError { .. }), "got {err:?}");
     }
 }

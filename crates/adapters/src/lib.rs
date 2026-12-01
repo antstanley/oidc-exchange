@@ -9,6 +9,7 @@ pub mod rate_limit;
 pub mod shared;
 pub mod sqlite;
 pub mod sqs_audit;
+pub mod static_clients;
 pub mod stdout_audit;
 pub mod valkey;
 pub mod webhook;

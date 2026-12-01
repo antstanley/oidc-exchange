@@ -32,6 +32,8 @@ ulid.workspace = true
 chrono.workspace = true
 fred = { version = "10", features = ["serde-json", "i-scripts"] }
 futures = "0.3"
+# Upstream authorization URL construction (query preservation + form encoding).
+url = "2"
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "sqlite", "chrono", "json"] }
 
 [dev-dependencies]
