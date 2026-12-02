@@ -20,7 +20,7 @@
 
 use std::fmt;
 
-use crate::time::{SignedDuration, Timestamp};
+use crate::time::{saturating_add, SignedDuration, Timestamp};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde_json::Value;
@@ -454,7 +454,12 @@ impl AppService {
             "SHA-256 hex digests are 64 chars"
         );
         let key = format!("{NONCE_KEY_PREFIX}{nonce_digest}");
-        let expires_at = Timestamp::now() + SignedDuration::from_secs(ttl_secs as i64);
+        // Saturating: config caps the TTL (`MAX_DURATION_SECS`), and a `Config`
+        // built any other way must not panic the request on overflow.
+        let expires_at = saturating_add(
+            Timestamp::now(),
+            SignedDuration::from_secs(i64::try_from(ttl_secs).unwrap_or(i64::MAX)),
+        );
 
         let claimed = self.session_repo.put_single_use(&key, expires_at).await?;
         if !claimed {

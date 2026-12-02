@@ -9,7 +9,7 @@ use oidc_exchange_core::domain::{
 use oidc_exchange_core::error::Error;
 use oidc_exchange_core::ports::SessionRepository;
 use oidc_exchange_core::secret::Secret;
-use oidc_exchange_core::time::{Rfc3339, Timestamp};
+use oidc_exchange_core::time::{parse_rfc3339, Rfc3339, Timestamp};
 use std::fs;
 use tracing::instrument;
 
@@ -987,7 +987,7 @@ impl SessionRepository for LmdbSessionRepository {
                 let iter = single_use_db.iter(&rtxn).map_err(Dbs::store_err)?;
                 for result in iter {
                     let (key, expires_at_str) = result.map_err(Dbs::store_err)?;
-                    match expires_at_str.parse::<Timestamp>() {
+                    match parse_rfc3339(expires_at_str) {
                         Ok(expires_at) if expires_at <= now => {
                             single_use_to_delete.push(key.to_owned());
                         }
@@ -1272,12 +1272,9 @@ impl SessionRepository for LmdbSessionRepository {
                         detail: e.to_string(),
                     })?
             {
-                let existing_expiry =
-                    existing
-                        .parse::<Timestamp>()
-                        .map_err(|e| Error::StoreError {
-                            detail: format!("single_use record has unparsable expiry: {e}"),
-                        })?;
+                let existing_expiry = parse_rfc3339(existing).map_err(|e| Error::StoreError {
+                    detail: format!("single_use record has unparsable expiry: {e}"),
+                })?;
                 if existing_expiry > Timestamp::now() {
                     // A live record holds the key; abort the (read-only so far) txn.
                     return Ok(false);
@@ -1319,11 +1316,9 @@ impl SessionRepository for LmdbSessionRepository {
             let was_live = match single_use_db.get(&wtxn, &key) {
                 Ok(Some(expires_at_str)) => {
                     let expires_at =
-                        expires_at_str
-                            .parse::<Timestamp>()
-                            .map_err(|e| Error::StoreError {
-                                detail: format!("single_use record has unparsable expiry: {e}"),
-                            })?;
+                        parse_rfc3339(expires_at_str).map_err(|e| Error::StoreError {
+                            detail: format!("single_use record has unparsable expiry: {e}"),
+                        })?;
                     // Delete whatever is present (live or expired): burning is the only
                     // path here, so reclaiming a dead record while reporting false is
                     // free space reclamation with no semantic difference to the caller.

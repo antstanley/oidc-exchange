@@ -1,4 +1,4 @@
-use crate::time::{SignedDuration, Timestamp};
+use crate::time::{saturating_add, SignedDuration, Timestamp};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use sha2::{Digest, Sha256};
@@ -365,7 +365,12 @@ impl AppService {
 
         // 7. Compute session expiry from config
         let refresh_ttl_secs = self.config.token.refresh_token_ttl.as_secs();
-        let expires_at = Timestamp::now() + SignedDuration::from_secs(refresh_ttl_secs as i64);
+        // Saturating: config caps the TTL (`MAX_DURATION_SECS`), and a `Config`
+        // built any other way must not panic the request on overflow.
+        let expires_at = saturating_add(
+            Timestamp::now(),
+            SignedDuration::from_secs(i64::try_from(refresh_ttl_secs).unwrap_or(i64::MAX)),
+        );
 
         // 8. Store session. Exchange mints the family: one `fam_` id shared by
         // every generation this sign-in ever rotates through, generation 0,

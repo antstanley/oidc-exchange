@@ -407,18 +407,8 @@ fn row_to_user(row: &sqlx::sqlite::SqliteRow) -> Result<User> {
         serde_json::from_str(&claims_str).map_err(|e| Error::StoreError {
             detail: format!("failed to parse claims: {e}"),
         })?;
-    let created_at: Timestamp =
-        created_at_str
-            .parse()
-            .map_err(|e: jiff::Error| Error::StoreError {
-                detail: format!("failed to parse created_at: {e}"),
-            })?;
-    let updated_at: Timestamp =
-        updated_at_str
-            .parse()
-            .map_err(|e: jiff::Error| Error::StoreError {
-                detail: format!("failed to parse updated_at: {e}"),
-            })?;
+    let created_at = parse_rfc3339(&created_at_str, "created_at")?;
+    let updated_at = parse_rfc3339(&updated_at_str, "updated_at")?;
 
     Ok(User {
         id: row.get("id"),
@@ -439,18 +429,8 @@ fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> Result<Session> {
     let expires_at_str: String = row.get("expires_at");
     let created_at_str: String = row.get("created_at");
 
-    let expires_at: Timestamp =
-        expires_at_str
-            .parse()
-            .map_err(|e: jiff::Error| Error::StoreError {
-                detail: format!("failed to parse expires_at: {e}"),
-            })?;
-    let created_at: Timestamp =
-        created_at_str
-            .parse()
-            .map_err(|e: jiff::Error| Error::StoreError {
-                detail: format!("failed to parse created_at: {e}"),
-            })?;
+    let expires_at = parse_rfc3339(&expires_at_str, "expires_at")?;
+    let created_at = parse_rfc3339(&created_at_str, "created_at")?;
 
     // A row written before rotation shipped has a NULL family_id (the columns
     // are added nullable by `ensure_session_family_columns`). The domain type
@@ -461,12 +441,8 @@ fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> Result<Session> {
     // writing a retirement record.
     let family_id: Option<String> = row.get("family_id");
 
-    let rotated_at: Option<Timestamp> = match row.get::<Option<String>, _>("rotated_at") {
-        Some(s) => Some(s.parse().map_err(|e: jiff::Error| Error::StoreError {
-            detail: format!("failed to parse rotated_at: {e}"),
-        })?),
-        None => None,
-    };
+    let rotated_at: Option<Timestamp> =
+        parse_optional_rfc3339(row.get::<Option<String>, _>("rotated_at"), "rotated_at")?;
 
     Ok(Session {
         user_id: row.get("user_id"),
@@ -529,8 +505,11 @@ fn decode_scopes(text: &str) -> Result<Vec<String>> {
     })
 }
 
+/// Parse a stored `TEXT` timestamp column. The error names the column and
+/// carries a fixed message ([`oidc_exchange_core::time::ParseTimestampError`]);
+/// it never quotes the stored value.
 fn parse_rfc3339(value: &str, field: &str) -> Result<Timestamp> {
-    value.parse().map_err(|e: jiff::Error| Error::StoreError {
+    oidc_exchange_core::time::parse_rfc3339(value).map_err(|e| Error::StoreError {
         detail: format!("failed to parse {field}: {e}"),
     })
 }

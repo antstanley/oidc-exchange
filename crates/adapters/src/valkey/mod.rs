@@ -9,7 +9,7 @@ use oidc_exchange_core::domain::{
 use oidc_exchange_core::error::{Error, Result};
 use oidc_exchange_core::ports::SessionRepository;
 use oidc_exchange_core::secret::Secret;
-use oidc_exchange_core::time::{Rfc3339, Timestamp};
+use oidc_exchange_core::time::{parse_rfc3339, Rfc3339, Timestamp};
 use tracing::instrument;
 
 /// The minimum TTL, in seconds, a session may be stored with. `store_refresh_token` computes
@@ -418,10 +418,22 @@ fn decode_auth_code(raw: &str) -> Result<AuthorizationCode> {
     serde_json::from_str(raw).map_err(|e| oauth_decode_err("oauth_code", &e))
 }
 
-/// A JSON patch value for a timestamp, formatted by serde exactly as the
-/// struct field is.
-fn json_timestamp(t: Timestamp) -> Result<serde_json::Value> {
-    serde_json::to_value(t).map_err(oauth_encode_err)
+/// A JSON patch value for a timestamp, byte-identical to what the struct
+/// field's `serde_rfc3339` adapter writes ([`Rfc3339::to_rfc3339_z`]).
+///
+/// Deliberately not `serde_json::to_value(t)`: that goes through jiff's own
+/// `Serialize`, which trims trailing zeros (`.12Z` where the field writes
+/// `.120Z`), so a patched row would differ from a freshly encoded one.
+fn json_timestamp(t: Timestamp) -> serde_json::Value {
+    serde_json::Value::String(t.to_rfc3339_z())
+}
+
+/// Parse a timestamp read back from a hash field or string value. The error
+/// text is fixed and never quotes the stored value.
+fn parse_stored_timestamp(value: &str, field: &str) -> Result<Timestamp> {
+    parse_rfc3339(value).map_err(|e| Error::StoreError {
+        detail: format!("invalid {field}: {e}"),
+    })
 }
 
 fn unexpected_script_status(script: &str, status: i64) -> Error {
@@ -644,11 +656,7 @@ impl ValkeySessionRepository {
             })
         };
         let parse_dt = |name: &str| -> Result<Timestamp> {
-            get_field(name)?
-                .parse::<Timestamp>()
-                .map_err(|e| Error::StoreError {
-                    detail: format!("invalid {name} in retired record: {e}"),
-                })
+            parse_stored_timestamp(&get_field(name)?, &format!("{name} in retired record"))
         };
 
         // Round-trip revalidation (store-read boundary): the script writes
@@ -897,11 +905,8 @@ impl SessionRepository for ValkeySessionRepository {
             })
         };
 
-        let parse_dt = |s: &str| -> Result<Timestamp> {
-            s.parse::<Timestamp>().map_err(|e| Error::StoreError {
-                detail: e.to_string(),
-            })
-        };
+        let parse_dt =
+            |s: &str, field: &str| -> Result<Timestamp> { parse_stored_timestamp(s, field) };
 
         let device_id =
             values
@@ -947,11 +952,7 @@ impl SessionRepository for ValkeySessionRepository {
             })?
             .unwrap_or(0);
         let rotated_at = match values.get("rotated_at") {
-            Some(s) if !s.is_empty() => {
-                Some(s.parse::<Timestamp>().map_err(|e| Error::StoreError {
-                    detail: format!("invalid rotated_at field: {e}"),
-                })?)
-            }
+            Some(s) if !s.is_empty() => Some(parse_stored_timestamp(s, "rotated_at field")?),
             _ => None,
         };
 
@@ -961,7 +962,7 @@ impl SessionRepository for ValkeySessionRepository {
             family_id: legacy_family_id,
             generation: legacy_generation,
             provider: get_field("provider")?,
-            expires_at: parse_dt(&expires_at_str)?,
+            expires_at: parse_dt(&expires_at_str, "expires_at field")?,
             rotated_at,
             device_id,
             user_agent,
@@ -974,7 +975,7 @@ impl SessionRepository for ValkeySessionRepository {
                 }
                 _ => None,
             },
-            created_at: parse_dt(&created_at_str)?,
+            created_at: parse_dt(&created_at_str, "created_at field")?,
             // Hashes written before multi-audience sessions carry none of
             // these fields and read back as a first-party row with defaults.
             session_kind: decode_session_kind(values.get("session_kind"))?,
@@ -1941,7 +1942,7 @@ impl SessionRepository for ValkeySessionRepository {
         debug_assert!(
             removed
                 .as_deref()
-                .map(|v| v.parse::<Timestamp>().is_ok())
+                .map(|v| parse_rfc3339(v).is_ok())
                 .unwrap_or(true),
             "a stored single-use value must be the RFC3339 expiry it was written with"
         );
@@ -2052,7 +2053,7 @@ impl SessionRepository for ValkeySessionRepository {
             "nonce_hash".to_string(),
             nonce_hash.expose().as_str().into(),
         );
-        patch.insert("expires_at".to_string(), json_timestamp(expires_at)?);
+        patch.insert("expires_at".to_string(), json_timestamp(expires_at));
         patch.insert(EXPIRES_AT_EPOCH_FIELD.to_string(), epoch_pair(expires_at));
         let applied: i64 = self
             .client
@@ -2200,8 +2201,8 @@ impl SessionRepository for ValkeySessionRepository {
     ) -> Result<AuthCodeConsumeResult> {
         let [now_s, now_ns] = epoch_args(now);
         let mut patch = serde_json::Map::new();
-        patch.insert("consumed_at".to_string(), json_timestamp(now)?);
-        patch.insert("retain_until".to_string(), json_timestamp(retain_until)?);
+        patch.insert("consumed_at".to_string(), json_timestamp(now));
+        patch.insert("retain_until".to_string(), json_timestamp(retain_until));
         patch.insert(
             RETAIN_UNTIL_EPOCH_FIELD.to_string(),
             epoch_pair(retain_until),
@@ -4149,5 +4150,92 @@ mod tests {
                 "client provenance value ({provenance}) must never reach span output"
             );
         }
+    }
+}
+
+/// Pure encoding tests: no Valkey connection.
+#[cfg(test)]
+mod timestamp_encoding_tests {
+    use super::*;
+    use oidc_exchange_test_utils::oauth21_contract as oauth;
+
+    /// 2026-08-05T12:34:56Z.
+    const BASE_EPOCH_SECS: i64 = 1_785_933_296;
+
+    /// Nanosecond parts whose rendering ends in zeros — where jiff's own
+    /// `Serialize` (`.12Z`) and the field adapter (`.120Z`) part ways — plus
+    /// the unambiguous whole-second and full-precision cases.
+    const NANOS: [i32; 6] = [
+        120_000_000,
+        100_000_000,
+        123_450_000,
+        123_456_780,
+        0,
+        123_456_789,
+    ];
+
+    /// The scripts overwrite `expires_at`, `consumed_at` and `retain_until`
+    /// in a stored row with `json_timestamp` values. Each must be the exact
+    /// string `serde_rfc3339` writes for the struct field, so a patched row
+    /// is byte-identical to a freshly encoded one.
+    #[test]
+    fn json_timestamp_matches_the_struct_field_encoding() {
+        for nanos in NANOS {
+            let at = Timestamp::new(BASE_EPOCH_SECS, nanos).expect("in-range instant");
+
+            let mut tx = oauth::pending_transaction("valkey-json-ts", "tx", at);
+            tx.expires_at = at;
+            let mut code = oauth::fixture_code("valkey-json-ts", &tx, at);
+            code.consumed_at = Some(at);
+            code.retain_until = at;
+
+            let tx_row: serde_json::Value =
+                serde_json::from_str(&encode_auth_tx(&tx).expect("encode tx")).expect("tx JSON");
+            let code_row: serde_json::Value =
+                serde_json::from_str(&encode_auth_code(&code).expect("encode code"))
+                    .expect("code JSON");
+
+            let patch = json_timestamp(at);
+            assert_eq!(patch, tx_row["expires_at"], "expires_at, nanos={nanos}");
+            assert_eq!(patch, code_row["consumed_at"], "consumed_at, nanos={nanos}");
+            assert_eq!(
+                patch, code_row["retain_until"],
+                "retain_until, nanos={nanos}"
+            );
+
+            // And a row patched this way still decodes to the same instant.
+            let mut patched = code_row.clone();
+            patched["retain_until"] = patch;
+            let decoded = decode_auth_code(&patched.to_string()).expect("patched row decodes");
+            assert_eq!(decoded.retain_until, at);
+        }
+    }
+
+    /// The chrono-compatible form, pinned literally: trailing zeros are kept
+    /// to a 3-, 6- or 9-digit fraction and the offset is `Z`.
+    #[test]
+    fn json_timestamp_keeps_trailing_zeros() {
+        let at = Timestamp::new(BASE_EPOCH_SECS, 120_000_000).expect("in-range instant");
+        assert_eq!(
+            json_timestamp(at),
+            serde_json::json!("2026-08-05T12:34:56.120Z")
+        );
+        // jiff's own serde, which the helper used to go through, trims them.
+        assert_eq!(
+            serde_json::to_value(at).expect("jiff serde"),
+            serde_json::json!("2026-08-05T12:34:56.12Z")
+        );
+    }
+
+    #[test]
+    fn stored_timestamp_errors_name_the_field_and_withhold_the_value() {
+        let err = parse_stored_timestamp("2026-08-05T12:34:56+00:00SENTINEL", "expires_at field")
+            .expect_err("trailing garbage is not a timestamp");
+        let Error::StoreError { detail } = err else {
+            panic!("expected StoreError");
+        };
+        assert!(detail.contains("expires_at field"), "{detail}");
+        assert!(!detail.contains("SENTINEL"), "{detail}");
+        assert!(!detail.contains("2026"), "{detail}");
     }
 }

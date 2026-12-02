@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use crate::time::{SignedDuration, Timestamp};
+use crate::time::{saturating_add, SignedDuration, Timestamp};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde_json::Value;
@@ -138,6 +138,14 @@ fn mint_secret() -> Secret<String> {
 
 fn signed_duration(duration: std::time::Duration) -> SignedDuration {
     SignedDuration::try_from(duration).unwrap_or(SignedDuration::MAX)
+}
+
+/// `now + ttl` without the overflow panic of `Timestamp + SignedDuration`.
+/// Config resolution caps every TTL far below the overflow point
+/// (`MAX_DURATION_SECS`); this keeps a `Config` built any other way from
+/// panicking a request.
+fn deadline_after(now: Timestamp, ttl: std::time::Duration) -> Timestamp {
+    saturating_add(now, signed_duration(ttl))
 }
 
 /// The parameters of one `GET /authorize` request.
@@ -534,7 +542,7 @@ impl AppService {
             display_name: None,
             nonce_hash: None,
             created_at: now,
-            expires_at: now + signed_duration(self.config.oauth21.tx_ttl),
+            expires_at: deadline_after(now, self.config.oauth21.tx_ttl),
         };
         self.session_repo.put_auth_transaction(&tx).await?;
 
@@ -885,7 +893,7 @@ impl AppService {
                 user.email.as_deref(),
                 user.display_name.as_deref(),
                 &nonce_hash,
-                now + signed_duration(self.config.oauth21.tx_ttl),
+                deadline_after(now, self.config.oauth21.tx_ttl),
                 now,
             )
             .await?;
@@ -1027,7 +1035,7 @@ impl AppService {
         assert!(is_valid_family_id(&family_id));
         let session_id = session_id_for_family(&family_id);
         let code = mint_secret();
-        let expires_at = now + signed_duration(self.config.oauth21.auth_code_ttl);
+        let expires_at = deadline_after(now, self.config.oauth21.auth_code_ttl);
         let auth_code = AuthorizationCode {
             code_hash: oauth21_digest(code.expose()),
             family_id,
@@ -1199,14 +1207,14 @@ impl AppService {
         let now = Timestamp::now();
         let code_hash = oauth21_digest(request.code.expose());
         let refresh_ttl = resource.effective_refresh_token_ttl(&self.config.token);
-        let family_expires_at = now + signed_duration(refresh_ttl);
+        let family_expires_at = deadline_after(now, refresh_ttl);
         // Never earlier than any live code's `expires_at` (port precondition).
         let retain_until = RetiredRefreshToken::retention_deadline(
             now,
             self.config.token.refresh_reuse_retention_secs(),
             family_expires_at,
         )
-        .max(now + signed_duration(self.config.oauth21.auth_code_ttl));
+        .max(deadline_after(now, self.config.oauth21.auth_code_ttl));
         let auth_code = match self
             .session_repo
             .consume_authorization_code(&code_hash, now, retain_until)

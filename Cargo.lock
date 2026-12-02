@@ -2494,7 +2494,6 @@ dependencies = [
  "heed",
  "hex",
  "hmac",
- "jiff",
  "jiff-sqlx",
  "jsonwebtoken",
  "oidc-exchange-core",

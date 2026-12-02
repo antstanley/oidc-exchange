@@ -29,7 +29,6 @@ sha2 = "0.11"
 heed = { version = "0.23", default-features = false }
 hex.workspace = true
 ulid.workspace = true
-jiff.workspace = true
 jiff-sqlx.workspace = true
 fred = { version = "10", features = ["serde-json", "i-scripts"] }
 futures = "0.3"

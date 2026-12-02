@@ -445,7 +445,12 @@ impl RetiredRefreshToken {
             reuse_retention_secs > 0,
             "reuse retention must be greater than zero"
         );
-        let by_retention = retired_at + SignedDuration::from_secs(reuse_retention_secs as i64);
+        // Saturating on both steps: a retention too large for `i64` seconds or
+        // for a `Timestamp` clamps high, and the family deadline then wins the
+        // `min` below, instead of the addition panicking before it is capped.
+        let retention =
+            SignedDuration::from_secs(i64::try_from(reuse_retention_secs).unwrap_or(i64::MAX));
+        let by_retention = crate::time::saturating_add(retired_at, retention);
         if by_retention < family_expires_at {
             by_retention
         } else {

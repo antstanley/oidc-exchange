@@ -984,8 +984,11 @@ impl UserRoster {
     }
 }
 
+/// Parse a stored timestamp attribute. The error text is fixed
+/// ([`oidc_exchange_core::time::ParseTimestampError`]) and never quotes the
+/// stored value.
 fn parse_datetime(s: &str) -> Result<Timestamp> {
-    s.parse::<Timestamp>().map_err(|e| Error::StoreError {
+    oidc_exchange_core::time::parse_rfc3339(s).map_err(|e| Error::StoreError {
         detail: format!("invalid datetime: {e}"),
     })
 }

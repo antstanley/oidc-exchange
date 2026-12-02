@@ -12,7 +12,7 @@
 //! survive `encodeURIComponent` round-trips and never carry structural
 //! characters that could confuse a query string.
 
-use crate::time::{Rfc3339, Timestamp};
+use crate::time::{parse_rfc3339, Rfc3339, Timestamp};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -97,12 +97,9 @@ impl KeysetCursor {
                 reason: "cursor is not a valid opaque token".to_string(),
             });
         }
-        let created_at = wire
-            .c
-            .parse::<Timestamp>()
-            .map_err(|_| Error::InvalidRequest {
-                reason: "cursor is not a valid opaque token".to_string(),
-            })?;
+        let created_at = parse_rfc3339(&wire.c).map_err(|_| Error::InvalidRequest {
+            reason: "cursor is not a valid opaque token".to_string(),
+        })?;
         Ok(Self {
             created_at,
             id: wire.i,

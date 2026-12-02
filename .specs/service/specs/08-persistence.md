@@ -15,9 +15,28 @@ them through `oidc_exchange_core::time::Rfc3339::to_rfc3339`. It produces
 byte-for-byte the format chrono wrote before the move to jiff, so existing rows stay
 comparable. In this form, comparing two strings gives the same order as comparing the
 instants, and the SQLite range predicates and DynamoDB sort keys rely on that. Serialised
-domain types (JSON over the admin API, audit events, the binding wire) use the same digits
-with a `Z` suffix (`serde_rfc3339`). Reads accept any RFC 3339 offset. PostgreSQL stores
-`TIMESTAMPTZ` natively through `jiff-sqlx`, truncating to microseconds.
+domain types (JSON over the admin API, audit events, the binding wire, and the JSON rows the
+LMDB and Valkey stores keep) use the same digits with a `Z` suffix (`serde_rfc3339`). A
+timestamp patched into a stored JSON row (the Valkey OAuth 2.1 scripts rewrite `expires_at`,
+`consumed_at` and `retain_until`) is written with `Rfc3339::to_rfc3339_z`, never with jiff's
+own `Serialize`, so a patched row is byte-identical to a freshly encoded one. PostgreSQL
+stores `TIMESTAMPTZ` natively through `jiff-sqlx`, truncating to microseconds.
+
+Every text read — store columns, attributes, hash fields and values, serde fields, and the
+pagination cursor — goes through `oidc_exchange_core::time::parse_rfc3339`. It accepts exactly
+`YYYY-MM-DDTHH:MM:SS[.f]` with 1 to 9 fractional digits, followed by `Z` or a numeric `±HH:MM`
+offset: the two written forms, at any offset. jiff has no strict RFC 3339 parser and its
+default one takes the wider Temporal grammar, so the shape is checked before jiff validates
+the field ranges. Space separators, lowercase `t`/`z`, missing seconds, the basic format,
+`+HH` and `+HHMM` offsets, `[Zone]` annotations, comma fractions, leap seconds (`:60`),
+surrounding whitespace and years outside `0000`–`9999` are all rejected. A value that fails
+surfaces as a `StoreError` naming the field with a fixed message; neither the stored value
+nor jiff's own error text (which quotes its input) appears in the detail.
+
+A `jiff::Timestamp` ends at year 9999 and `Timestamp + SignedDuration` panics past it.
+Configuration therefore caps every duration at 1000 years (`MAX_DURATION_SECS`,
+`06-configuration.md` → Validation at load), and deadline arithmetic on configured TTLs uses
+`oidc_exchange_core::time::saturating_add`, which clamps instead of panicking.
 
 ## DynamoDB (`adapters/dynamo`)
 
