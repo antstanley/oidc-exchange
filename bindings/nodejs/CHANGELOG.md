@@ -1,5 +1,51 @@
 # @oidc-exchange/node
 
+## 0.7.0
+
+### Minor Changes
+
+- [#84](https://github.com/antstanley/oidc-exchange/pull/84) [`971b18e`](https://github.com/antstanley/oidc-exchange/commit/971b18eb3a326ef537b7e1014a04e6131df557b2) Thanks [@antstanley](https://github.com/antstanley)! - Multi-audience resource profiles and per-audience session isolation
+
+  **Summary**
+
+  Adds the change spec for multi-audience resource profiles and strict per-audience session isolation (issue 1 of 3 for MCP `2026-07-28` OAuth 2.1 Authorization Server support). This PR will also carry the implementation and canonical spec merge.
+
+  - **Change spec:** `.specs/changes/merged/2026-12-01-multi_audience_session_isolation.md` (indexed in `.specs/README.md`)
+
+  …
+
+- [#85](https://github.com/antstanley/oidc-exchange/pull/85) [`7b46f34`](https://github.com/antstanley/oidc-exchange/commit/7b46f343b988f9f0f0126f6d5705125f8387ead4) Thanks [@antstanley](https://github.com/antstanley)! - OAuth 2.1 Authorization Server flow with host-app consent seam
+
+  **Summary**
+
+  Adds the change spec for the opt-in OAuth 2.1 Authorization Server flow with host-app consent seam (issue 2 of 3 for MCP `2026-07-28` Authorization Server support; depends on [#81](https://github.com/antstanley/oidc-exchange/issues/81) / [#84](https://github.com/antstanley/oidc-exchange/issues/84)). This PR will also carry the implementation and canonical spec merge.
+
+  - **Change spec:** `.specs/changes/merged/2026-12-01-oauth21_authorization_server.md` (indexed in `.specs/README.md`)
+
+  …
+
+- [#86](https://github.com/antstanley/oidc-exchange/pull/86) [`4f18ba4`](https://github.com/antstanley/oidc-exchange/commit/4f18ba4df39a09498eb78e69c8c6eadec235efbf) Thanks [@antstanley](https://github.com/antstanley)! - OAuth 2.1 Client ID Metadata Documents (CIMD) resolver with SSRF hardening
+
+  **Summary**
+
+  Adds the change spec for OAuth 2.1 Client ID Metadata Documents (CIMD) client resolution with SSRF hardening (issue 3 of 3 for MCP `2026-07-28` Authorization Server support; depends on [#82](https://github.com/antstanley/oidc-exchange/issues/82) / [#85](https://github.com/antstanley/oidc-exchange/issues/85)). This PR will also carry the implementation and canonical spec merge.
+
+  - **Change spec:** `.specs/changes/merged/2026-12-01-oauth21_cimd_resolver.md` (indexed in `.specs/README.md`)
+
+  …
+
+### Patch Changes
+
+- [#92](https://github.com/antstanley/oidc-exchange/pull/92) [`b4a758e`](https://github.com/antstanley/oidc-exchange/commit/b4a758efa35d00e9cf78d53e4ec206b0ecda3494) Thanks [@antstanley](https://github.com/antstanley)! - Close session-store races and harden OAuth 2.1 edge cases
+
+  These fixes come from an independent, semi-formal review of everything since v0.6.0 ([#80](https://github.com/antstanley/oidc-exchange/issues/80), [#84](https://github.com/antstanley/oidc-exchange/issues/84), [#85](https://github.com/antstanley/oidc-exchange/issues/85), [#86](https://github.com/antstanley/oidc-exchange/issues/86), [#89](https://github.com/antstanley/oidc-exchange/issues/89), [#90](https://github.com/antstanley/oidc-exchange/issues/90)). Every bug below except the last has a test that fails without the fix and passes with it; the CI-policy change has a test of its own.
+
+  The OAuth 2.1 server, the CIMD resolver and the multi-audience sessions have not been released yet, so the behaviour changes to them below don't need migrations or compatibility handling.
+
+  **Session-store races**
+
+  …
+
 ## 0.6.0
 
 ### Minor Changes

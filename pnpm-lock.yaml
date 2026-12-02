@@ -340,16 +340,16 @@ importers:
         version: 5.1.2(@types/node@26.6.11)(vite@8.4.0(@types/node@26.6.11)(jiti@2.7.0)(yaml@2.9.1))
     optionalDependencies:
       '@oidc-exchange/darwin-arm64':
-        specifier: 0.6.0
+        specifier: 0.7.0
         version: link:npm/darwin-arm64
       '@oidc-exchange/linux-arm64-gnu':
-        specifier: 0.6.0
+        specifier: 0.7.0
         version: link:npm/linux-arm64-gnu
       '@oidc-exchange/linux-x64-gnu':
-        specifier: 0.6.0
+        specifier: 0.7.0
         version: link:npm/linux-x64-gnu
       '@oidc-exchange/win32-x64-msvc':
-        specifier: 0.6.0
+        specifier: 0.7.0
         version: link:npm/win32-x64-msvc
 
   bindings/nodejs/npm/darwin-arm64: {}
