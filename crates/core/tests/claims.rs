@@ -1,3 +1,4 @@
+use oidc_exchange_core::time::Timestamp;
 use std::collections::HashMap;
 
 use serde_json::Value;
@@ -16,8 +17,8 @@ fn make_user() -> User {
         claims: HashMap::new(),
         status: UserStatus::Active,
         version: INITIAL_USER_VERSION,
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: Timestamp::now(),
+        updated_at: Timestamp::now(),
     }
 }
 

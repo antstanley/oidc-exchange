@@ -429,6 +429,7 @@ The closed domains:
 | `registration.mode` | `RegistrationMode` | `open` \| `existing_users_only` |
 | `registration.domain_allowlist[]` | `AsciiDomainPattern` | exact domain or `*.`-prefixed wildcard; non-ASCII rejected |
 | `token.audience` | `NonEmptyString` | required, non-empty |
+| every duration string | `Duration` | at most 1000 years (`"365000d"`, `MAX_DURATION_SECS` = 31,536,000,000 s), on top of any tighter bound below. Deadlines are `now + ttl` in a timestamp type that ends at year 9999; the ceiling leaves about 7,000 years of headroom so the sum is always representable |
 | `token.access_token_ttl`, `token.refresh_token_ttl`, `server.request_timeout` | `Duration` | `<integer><s\|m\|h\|d>`, no overflow |
 | `token.refresh_rotation_grace` | `Duration` | strictly positive, at most `60s` |
 | `token.refresh_reuse_retention`, `session_repository.cleanup_interval` | `Duration` | strictly positive |

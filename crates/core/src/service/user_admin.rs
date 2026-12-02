@@ -1,3 +1,4 @@
+use crate::time::Timestamp;
 use std::collections::HashMap;
 
 use serde_json::Value;
@@ -135,7 +136,7 @@ impl AppService {
         }
         let sessions = self
             .session_repo
-            .list_live_sessions(user_id, chrono::Utc::now(), MAX_LISTED_SESSIONS)
+            .list_live_sessions(user_id, Timestamp::now(), MAX_LISTED_SESSIONS)
             .await?;
         let default_audience = self.config.token.audience.as_str();
         Ok(Some(
@@ -178,7 +179,7 @@ impl AppService {
         };
         let sessions = self
             .session_repo
-            .list_live_sessions(user_id, chrono::Utc::now(), MAX_LISTED_SESSIONS)
+            .list_live_sessions(user_id, Timestamp::now(), MAX_LISTED_SESSIONS)
             .await?;
         let family_id = sessions
             .iter()
@@ -301,7 +302,7 @@ impl AppService {
         for _ in 0..MAX_SCOPE_NARROWING_ATTEMPTS {
             let sessions = self
                 .session_repo
-                .list_live_sessions(user_id, chrono::Utc::now(), MAX_LISTED_SESSIONS)
+                .list_live_sessions(user_id, Timestamp::now(), MAX_LISTED_SESSIONS)
                 .await?;
             let live = sessions
                 .into_iter()

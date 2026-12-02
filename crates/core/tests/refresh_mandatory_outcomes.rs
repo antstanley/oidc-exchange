@@ -5,6 +5,7 @@
 //! the `audit.durability` contract. The Debug-level `ValidationFailed` refusals
 //! deliberately stay on the best-effort channel.
 
+use oidc_exchange_core::time::{SignedDuration, Timestamp};
 use std::collections::HashMap;
 
 use sha2::{Digest, Sha256};
@@ -82,13 +83,13 @@ async fn seed_live_session(repo: &MockRepository, raw_token: &str) -> String {
         family_id: oidc_exchange_core::domain::new_family_id(),
         generation: 0,
         provider: "mock".into(),
-        expires_at: chrono::Utc::now() + chrono::Duration::days(1),
+        expires_at: Timestamp::now() + SignedDuration::from_hours(24),
         rotated_at: None,
         device_id: None,
         user_agent: None,
         ip_address: None,
         location: None,
-        created_at: chrono::Utc::now(),
+        created_at: Timestamp::now(),
         session_kind: Default::default(),
         audience: String::new(),
         client_id: None,

@@ -198,6 +198,7 @@ fn resolve_field(path: &str, user: &User) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::time::Timestamp;
 
     /// The exact 24 names the closed set must contain, spelled out
     /// independently of [`RESERVED_CLAIMS`] so a typo or an accidental
@@ -241,8 +242,8 @@ mod tests {
             claims: HashMap::new(),
             status: crate::domain::UserStatus::Active,
             version: crate::domain::INITIAL_USER_VERSION,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         }
     }
 

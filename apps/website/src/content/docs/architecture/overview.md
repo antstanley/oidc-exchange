@@ -82,7 +82,7 @@ All ports return `Result<T>` with a core error type. Adapters convert their inte
 
 The dependency graph enforces strict layering:
 
-- **`core`** depends on nothing infrastructure-specific: no AWS SDKs, no HTTP clients, no database drivers. Its dependencies are pure-Rust utility crates (serde, thiserror, async-trait, chrono, tracing, and similar), never infrastructure clients.
+- **`core`** depends on nothing infrastructure-specific: no AWS SDKs, no HTTP clients, no database drivers. Its dependencies are pure-Rust utility crates (serde, thiserror, async-trait, jiff, tracing, and similar), never infrastructure clients.
 - **`adapters`** and **`providers`** depend on `core` for trait definitions. They implement the port traits using real infrastructure clients.
 - **`server`** depends on `core`, `adapters`, and `providers`. It creates and connects the adapters at startup.
 - **`test-utils`** depends only on `core`. It provides in-memory mock implementations used as dev-dependencies by all other crates.

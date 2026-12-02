@@ -1,7 +1,7 @@
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-use chrono::Utc;
+use crate::time::Timestamp;
 
 use crate::domain::{
     is_valid_family_id, is_valid_session_id, session_id_for_family, AuditFailure, AuditOutcome,
@@ -123,7 +123,7 @@ impl AppService {
             }
             let live = self
                 .session_repo
-                .list_live_sessions(&user_id, Utc::now(), MAX_LISTED_SESSIONS)
+                .list_live_sessions(&user_id, Timestamp::now(), MAX_LISTED_SESSIONS)
                 .await?;
             let found = live.into_iter().find(|s| {
                 !s.family_id.is_empty()

@@ -3744,6 +3744,19 @@ fn parse_positive_duration_field_capped(
     Ok(duration)
 }
 
+/// Upper bound, in seconds, on every configured duration: 1000 years of 365
+/// days (`"365000d"`).
+///
+/// Deadlines are computed as `Timestamp::now() + ttl`, and a `jiff::Timestamp`
+/// ends at year 9999 — adding past it panics. The ceiling sits roughly 7,000
+/// years below that limit rather than at it, so a deadline stays representable
+/// however late the clock reads and even when several configured durations are
+/// summed into one instant. It is also far beyond any real credential lifetime,
+/// so "effectively never expires" remains expressible. Timestamps past year
+/// 9999 additionally lose the fixed-width text form the SQLite and DynamoDB
+/// string comparisons rely on (`08-persistence.md` → Timestamp encoding).
+pub const MAX_DURATION_SECS: u64 = 1000 * 365 * 24 * 60 * 60;
+
 fn parse_duration_field(field: &str, value: &str) -> Result<std::time::Duration, Error> {
     let secs = crate::service::parse_duration_secs(value).map_err(|err| match err {
         Error::ConfigError { detail } => Error::ConfigError {
@@ -3751,6 +3764,14 @@ fn parse_duration_field(field: &str, value: &str) -> Result<std::time::Duration,
         },
         other => other,
     })?;
+    if secs > MAX_DURATION_SECS {
+        return Err(Error::ConfigError {
+            detail: format!(
+                "{field}: {value:?} exceeds the maximum of {MAX_DURATION_SECS}s (1000 years, \
+                 \"365000d\"); longer durations cannot be represented as a timestamp"
+            ),
+        });
+    }
     Ok(std::time::Duration::from_secs(secs))
 }
 
@@ -4382,6 +4403,78 @@ auth_method = "shared_secret"
     fn oauth21_resources_default_to_empty() {
         let config = Config::resolve(default_raw_config()).expect("default resolves");
         assert!(config.oauth21.resources.is_empty());
+    }
+
+    // ── MAX_DURATION_SECS ────────────────────────────────────────────────
+
+    /// The ceiling is 1000 years, and `now + ceiling` (even several times
+    /// over) stays inside `jiff::Timestamp`'s range — the property that makes
+    /// deadline arithmetic panic-free.
+    #[test]
+    fn max_duration_leaves_headroom_below_the_timestamp_limit() {
+        use crate::time::{SignedDuration, Timestamp};
+
+        assert_eq!(MAX_DURATION_SECS, 31_536_000_000);
+        assert_eq!(MAX_DURATION_SECS, 365_000 * 24 * 60 * 60);
+        let ceiling = SignedDuration::from_secs(MAX_DURATION_SECS as i64);
+        let mut deadline = Timestamp::now();
+        for _ in 0..4 {
+            deadline = deadline
+                .checked_add(ceiling)
+                .expect("four ceilings past now must still be representable");
+        }
+        assert!(deadline < Timestamp::MAX);
+    }
+
+    #[test]
+    fn durations_at_the_ceiling_are_accepted() {
+        let mut raw = with_resource(default_raw_config(), "mcp", "https://mcp.example.com");
+        raw.token.refresh_token_ttl = "365000d".to_string();
+        raw.token.refresh_reuse_retention = "365000d".to_string();
+        raw.grants.nonce_ttl = "365000d".to_string();
+        raw.oauth21
+            .resources
+            .get_mut("mcp")
+            .expect("profile")
+            .refresh_token_ttl = Some("365000d".to_string());
+        let config = Config::resolve(raw).expect("the ceiling itself is valid");
+        assert_eq!(config.token.refresh_token_ttl.as_secs(), MAX_DURATION_SECS);
+        assert_eq!(
+            config.token.refresh_reuse_retention_secs(),
+            MAX_DURATION_SECS
+        );
+        assert_eq!(config.grants.nonce_ttl.as_secs(), MAX_DURATION_SECS);
+    }
+
+    /// `"9999999d"` (about 27,000 years) resolved before the ceiling existed
+    /// and then panicked on the first `Timestamp::now() + ttl`.
+    #[test]
+    fn durations_past_the_ceiling_are_rejected_naming_the_field() {
+        for too_long in ["365001d", "9999999d", "31536000001s"] {
+            let mut raw = default_raw_config();
+            raw.token.refresh_token_ttl = too_long.to_string();
+            assert_rejected(raw, "token.refresh_token_ttl");
+
+            let mut raw = default_raw_config();
+            raw.token.refresh_reuse_retention = too_long.to_string();
+            assert_rejected(raw, "token.refresh_reuse_retention");
+
+            let mut raw = default_raw_config();
+            raw.grants.nonce_ttl = too_long.to_string();
+            assert_rejected(raw, "grants.nonce_ttl");
+
+            let mut raw = with_resource(default_raw_config(), "mcp", "https://mcp.example.com");
+            raw.oauth21
+                .resources
+                .get_mut("mcp")
+                .expect("profile")
+                .refresh_token_ttl = Some(too_long.to_string());
+            assert_rejected(raw, "refresh_token_ttl");
+        }
+
+        let mut raw = default_raw_config();
+        raw.token.refresh_token_ttl = "9999999d".to_string();
+        assert_rejected(raw, "exceeds the maximum of 31536000000s (1000 years");
     }
 
     #[test]

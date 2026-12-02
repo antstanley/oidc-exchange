@@ -1,3 +1,5 @@
+use crate::time::Timestamp;
+
 /// A presence-only single-use record backing the direct ID-token grant's replay
 /// protection: nonces minted for the grant and assertion-replay markers are both stored
 /// as a namespaced digest key plus an expiry, and nothing else. The key is all the
@@ -17,18 +19,17 @@ pub struct SingleUseRecord {
     /// `"assertion:<provider>:[d:]<sha256hex>"`. Never a raw nonce or raw assertion.
     pub key: String,
     /// Instant after which the record is treated as absent by both claim operations.
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
-
-use chrono::{DateTime, Utc};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::time::SignedDuration;
 
     #[test]
     fn record_round_trips_fields() {
-        let expires_at = Utc::now() + chrono::Duration::minutes(10);
+        let expires_at = Timestamp::now() + SignedDuration::from_mins(10);
         let record = SingleUseRecord {
             key: "nonce:abc123".to_string(),
             expires_at,
@@ -40,7 +41,7 @@ mod tests {
         // are different records even at the same key.
         let later = SingleUseRecord {
             key: record.key.clone(),
-            expires_at: expires_at + chrono::Duration::seconds(1),
+            expires_at: expires_at + SignedDuration::from_secs(1),
         };
         assert_ne!(record, later);
     }

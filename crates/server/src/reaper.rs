@@ -241,7 +241,7 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use chrono::{Duration as ChronoDuration, Utc};
+    use oidc_exchange_core::time::{SignedDuration, Timestamp};
     use tokio::sync::watch;
 
     use oidc_exchange_core::config::Config;
@@ -302,8 +302,8 @@ mod tests {
     /// the retired generation whose record must be swept.
     async fn seed_expiry_shapes(store: &MockRepository) -> (String, String) {
         let base = capture_base_instant();
-        let future_deadline = base + ChronoDuration::hours(2);
-        let past_deadline = base - ChronoDuration::hours(1);
+        let future_deadline = base + SignedDuration::from_hours(2);
+        let past_deadline = base - SignedDuration::from_hours(1);
 
         // The surviving family.
         let live_family = fixture_family_id("reaper:family:live");
@@ -400,7 +400,7 @@ mod tests {
             "the survivor must be the live generation, not whichever row iterated first"
         );
         assert!(
-            remaining[0].expires_at > Utc::now(),
+            remaining[0].expires_at > Timestamp::now(),
             "the surviving session must itself be unexpired"
         );
         assert!(
@@ -435,7 +435,7 @@ mod tests {
         async fn put_single_use(
             &self,
             _: &str,
-            _: chrono::DateTime<chrono::Utc>,
+            _: Timestamp,
         ) -> oidc_exchange_core::error::Result<bool> {
             unreachable!("the reaper never writes single-use records")
         }
@@ -511,7 +511,7 @@ mod tests {
         async fn list_live_sessions(
             &self,
             _: &str,
-            _: chrono::DateTime<chrono::Utc>,
+            _: Timestamp,
             _: usize,
         ) -> oidc_exchange_core::error::Result<Vec<oidc_exchange_core::domain::Session>> {
             unreachable!("list_live_sessions is not exercised by this fixture")
@@ -536,7 +536,7 @@ mod tests {
             &self,
             _tx_id: &str,
             _upstream_state_hash: &oidc_exchange_core::secret::Secret<String>,
-            _now: chrono::DateTime<chrono::Utc>,
+            _now: Timestamp,
         ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
         {
             unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
@@ -548,15 +548,15 @@ mod tests {
             _email: Option<&str>,
             _display_name: Option<&str>,
             _nonce_hash: &oidc_exchange_core::secret::Secret<String>,
-            _expires_at: chrono::DateTime<chrono::Utc>,
-            _now: chrono::DateTime<chrono::Utc>,
+            _expires_at: Timestamp,
+            _now: Timestamp,
         ) -> oidc_exchange_core::error::Result<bool> {
             unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
         }
         async fn get_auth_transaction(
             &self,
             _tx_id: &str,
-            _now: chrono::DateTime<chrono::Utc>,
+            _now: Timestamp,
         ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
         {
             unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
@@ -566,7 +566,7 @@ mod tests {
             _tx_id: &str,
             _nonce_hash: &oidc_exchange_core::secret::Secret<String>,
             _code: &oidc_exchange_core::domain::AuthorizationCode,
-            _now: chrono::DateTime<chrono::Utc>,
+            _now: Timestamp,
         ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult>
         {
             unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
@@ -575,7 +575,7 @@ mod tests {
             &self,
             _tx_id: &str,
             _nonce_hash: &oidc_exchange_core::secret::Secret<String>,
-            _now: chrono::DateTime<chrono::Utc>,
+            _now: Timestamp,
         ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult>
         {
             unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
@@ -589,8 +589,8 @@ mod tests {
         async fn consume_authorization_code(
             &self,
             _code_hash: &oidc_exchange_core::secret::Secret<String>,
-            _now: chrono::DateTime<chrono::Utc>,
-            _retain_until: chrono::DateTime<chrono::Utc>,
+            _now: Timestamp,
+            _retain_until: Timestamp,
         ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthCodeConsumeResult>
         {
             unreachable!("the reaper never touches OAuth 2.1 transactions or codes")

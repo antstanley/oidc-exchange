@@ -1,3 +1,4 @@
+use oidc_exchange_core::time::{SignedDuration, Timestamp};
 use std::collections::HashMap;
 
 use serde_json::json;
@@ -880,13 +881,13 @@ async fn suspended_to_suspended_is_a_noop_and_does_not_re_revoke() {
         family_id: "fam_0000000000000000000000000d".to_string(),
         generation: 0,
         provider: "mock".to_string(),
-        expires_at: chrono::Utc::now() + chrono::Duration::days(1),
+        expires_at: Timestamp::now() + SignedDuration::from_hours(24),
         rotated_at: None,
         device_id: None,
         user_agent: None,
         ip_address: None,
         location: None,
-        created_at: chrono::Utc::now(),
+        created_at: Timestamp::now(),
         session_kind: Default::default(),
         audience: String::new(),
         client_id: None,
@@ -1814,11 +1815,7 @@ mod session_revocation {
 
     #[async_trait::async_trait]
     impl SessionRepository for RacedRevokeRepo {
-        async fn put_single_use(
-            &self,
-            key: &str,
-            expires_at: chrono::DateTime<chrono::Utc>,
-        ) -> Result<bool> {
+        async fn put_single_use(&self, key: &str, expires_at: Timestamp) -> Result<bool> {
             self.inner.put_single_use(key, expires_at).await
         }
         async fn take_single_use(&self, key: &str) -> Result<bool> {
@@ -1875,7 +1872,7 @@ mod session_revocation {
         async fn list_live_sessions(
             &self,
             user_id: &str,
-            now: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
             limit: usize,
         ) -> Result<Vec<Session>> {
             self.inner.list_live_sessions(user_id, now, limit).await
@@ -1896,7 +1893,7 @@ mod session_revocation {
             &self,
             tx_id: &str,
             upstream_state_hash: &oidc_exchange_core::secret::Secret<String>,
-            now: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
         ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
         {
             self.inner
@@ -1910,8 +1907,8 @@ mod session_revocation {
             email: Option<&str>,
             display_name: Option<&str>,
             nonce_hash: &oidc_exchange_core::secret::Secret<String>,
-            expires_at: chrono::DateTime<chrono::Utc>,
-            now: chrono::DateTime<chrono::Utc>,
+            expires_at: Timestamp,
+            now: Timestamp,
         ) -> oidc_exchange_core::error::Result<bool> {
             self.inner
                 .set_auth_transaction_awaiting_consent(
@@ -1928,7 +1925,7 @@ mod session_revocation {
         async fn get_auth_transaction(
             &self,
             tx_id: &str,
-            now: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
         ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
         {
             self.inner.get_auth_transaction(tx_id, now).await
@@ -1938,7 +1935,7 @@ mod session_revocation {
             tx_id: &str,
             nonce_hash: &oidc_exchange_core::secret::Secret<String>,
             code: &oidc_exchange_core::domain::AuthorizationCode,
-            now: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
         ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult>
         {
             self.inner
@@ -1949,7 +1946,7 @@ mod session_revocation {
             &self,
             tx_id: &str,
             nonce_hash: &oidc_exchange_core::secret::Secret<String>,
-            now: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
         ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult>
         {
             self.inner
@@ -1965,8 +1962,8 @@ mod session_revocation {
         async fn consume_authorization_code(
             &self,
             code_hash: &oidc_exchange_core::secret::Secret<String>,
-            now: chrono::DateTime<chrono::Utc>,
-            retain_until: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
+            retain_until: Timestamp,
         ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthCodeConsumeResult>
         {
             self.inner
@@ -1982,13 +1979,13 @@ mod session_revocation {
             family_id: oidc_exchange_core::domain::new_family_id(),
             generation: 0,
             provider: "mock".into(),
-            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            expires_at: Timestamp::now() + SignedDuration::from_hours(1),
             rotated_at: None,
             device_id: None,
             user_agent: None,
             ip_address: None,
             location: None,
-            created_at: chrono::Utc::now(),
+            created_at: Timestamp::now(),
             session_kind: Default::default(),
             audience: String::new(),
             client_id: None,

@@ -361,7 +361,7 @@ reaches the client — and a caller cannot reach `sub` without having proved eve
    This keeps `POST /revoke` with `token_type_hint=access_token` functional for OAuth 2.1
    access tokens without accepting tokens minted for unconfigured audiences or mismatched
    issuer/audience pairs.
-6. Validity window against one captured `Utc::now()` with 60 seconds of clock skew
+6. Validity window against one captured `Timestamp::now()` with 60 seconds of clock skew
    (`CLOCK_SKEW_SECS`) on every comparison, saturating arithmetic throughout: expired when
    `now > exp + skew` — expiry exactly at the skew edge is still inside the window;
    future-dated when `iat > now + skew`; not-yet-valid when an optional `nbf > now + skew`.

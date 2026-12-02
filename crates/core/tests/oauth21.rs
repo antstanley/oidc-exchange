@@ -3,6 +3,7 @@
 //! the `oauth21.enabled` refresh gate, and issuer/audience validation — all
 //! over the shared mocks.
 
+use oidc_exchange_core::time::SignedDuration;
 use std::collections::{BTreeSet, HashMap};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1295,7 +1296,7 @@ async fn code_exchange_mints_an_oauth_client_session_and_bound_jwt() {
     assert_eq!(session.scopes, vec!["mcp:read", "mcp:write"]);
     let ttl = session.expires_at - session.created_at;
     assert!(
-        (ttl - chrono::Duration::days(7)).num_seconds().abs() <= 2,
+        (ttl - SignedDuration::from_hours(168)).as_secs().abs() <= 2,
         "resource refresh_token_ttl"
     );
 

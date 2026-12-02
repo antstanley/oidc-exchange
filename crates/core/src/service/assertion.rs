@@ -20,9 +20,9 @@
 
 use std::fmt;
 
+use crate::time::{saturating_add, SignedDuration, Timestamp};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
@@ -168,7 +168,7 @@ pub async fn bind(
     claims: &IdentityClaims,
     ctx: &AssertionContext<'_>,
 ) -> BindingResult<()> {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let expires_at = check_lifetime(claims, now, ctx.max_assertion_secs)?;
     check_azp(claims, ctx)?;
     check_at_hash(claims, ctx)?;
@@ -195,9 +195,9 @@ fn str_claim<'a>(claims: &'a IdentityClaims, name: &str) -> Option<&'a str> {
 /// rather than stored open-endedly.
 fn check_lifetime(
     claims: &IdentityClaims,
-    now: DateTime<Utc>,
+    now: Timestamp,
     max_assertion_secs: u64,
-) -> BindingResult<DateTime<Utc>> {
+) -> BindingResult<Timestamp> {
     let fail = || -> AssertionBindError {
         AssertionRejection {
             check: CHECK_LIFETIME_CEILING,
@@ -215,9 +215,9 @@ fn check_lifetime(
             .ok_or_else(fail)?,
         _ => return Err(fail()),
     };
-    assert!(now.timestamp() > 0, "clock must be past the epoch");
+    assert!(now.as_second() > 0, "clock must be past the epoch");
 
-    let remaining = exp_secs - now.timestamp();
+    let remaining = exp_secs - now.as_second();
     // Strictly positive: validators admit tokens whose `exp` passed within
     // their leeway (jsonwebtoken defaults to 60s), but a marker written with
     // `expires_at <= now` is born dead — every store treats it as absent, so
@@ -237,7 +237,7 @@ fn check_lifetime(
         .into());
     }
 
-    let expires_at = DateTime::<Utc>::from_timestamp(exp_secs, 0).ok_or_else(fail)?;
+    let expires_at = Timestamp::from_second(exp_secs).map_err(|_| fail())?;
     Ok(expires_at)
 }
 
@@ -392,7 +392,7 @@ async fn claim_assertion_marker(
     session_repo: &dyn SessionRepository,
     claims: &IdentityClaims,
     ctx: &AssertionContext<'_>,
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
 ) -> BindingResult<()> {
     let key = assertion_marker_key(ctx, claims);
     let claimed = session_repo
@@ -454,7 +454,12 @@ impl AppService {
             "SHA-256 hex digests are 64 chars"
         );
         let key = format!("{NONCE_KEY_PREFIX}{nonce_digest}");
-        let expires_at = Utc::now() + chrono::Duration::seconds(ttl_secs as i64);
+        // Saturating: config caps the TTL (`MAX_DURATION_SECS`), and a `Config`
+        // built any other way must not panic the request on overflow.
+        let expires_at = saturating_add(
+            Timestamp::now(),
+            SignedDuration::from_secs(i64::try_from(ttl_secs).unwrap_or(i64::MAX)),
+        );
 
         let claimed = self.session_repo.put_single_use(&key, expires_at).await?;
         if !claimed {

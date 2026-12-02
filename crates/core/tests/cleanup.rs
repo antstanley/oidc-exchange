@@ -1,5 +1,6 @@
 use oidc_exchange_core::domain::Session;
 use oidc_exchange_core::ports::SessionRepository;
+use oidc_exchange_core::time::{SignedDuration, Timestamp};
 use oidc_exchange_core::Secret;
 
 use oidc_exchange_test_utils::MockRepository;
@@ -8,7 +9,7 @@ use oidc_exchange_test_utils::MockRepository;
 async fn cleanup_expired_sessions_removes_stale_entries() {
     let repo = MockRepository::new();
 
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
 
     // Store an expired session
     let expired_session = Session {
@@ -17,13 +18,13 @@ async fn cleanup_expired_sessions_removes_stale_entries() {
         family_id: "fam_0000000000000000000000000a".to_string(),
         generation: 0,
         provider: "mock".to_string(),
-        expires_at: now - chrono::Duration::hours(1),
+        expires_at: now - SignedDuration::from_hours(1),
         rotated_at: None,
         device_id: None,
         user_agent: None,
         ip_address: None,
         location: None,
-        created_at: now - chrono::Duration::hours(25),
+        created_at: now - SignedDuration::from_hours(25),
         session_kind: Default::default(),
         audience: String::new(),
         client_id: None,
@@ -39,7 +40,7 @@ async fn cleanup_expired_sessions_removes_stale_entries() {
         family_id: "fam_0000000000000000000000000b".to_string(),
         generation: 0,
         provider: "mock".to_string(),
-        expires_at: now + chrono::Duration::hours(24),
+        expires_at: now + SignedDuration::from_hours(24),
         rotated_at: None,
         device_id: None,
         user_agent: None,
@@ -71,7 +72,7 @@ async fn cleanup_expired_sessions_removes_stale_entries() {
 #[tokio::test]
 async fn cleanup_no_expired_sessions_returns_zero() {
     let repo = MockRepository::new();
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
 
     let active_session = Session {
         user_id: "usr_1".to_string(),
@@ -79,7 +80,7 @@ async fn cleanup_no_expired_sessions_returns_zero() {
         family_id: "fam_0000000000000000000000000c".to_string(),
         generation: 0,
         provider: "mock".to_string(),
-        expires_at: now + chrono::Duration::hours(24),
+        expires_at: now + SignedDuration::from_hours(24),
         rotated_at: None,
         device_id: None,
         user_agent: None,

@@ -2,12 +2,13 @@ use std::collections::HashMap;
 use std::future::Future;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff_sqlx::ToSqlx;
 use oidc_exchange_core::domain::{
     is_valid_family_id, AuthCodeConsumeResult, AuthTransaction, AuthTransactionState,
     AuthTxDecisionResult, AuthorizationCode, NewUser, RefreshResolution, RetiredRefreshToken,
     Session, SessionKind, User, UserPatch, UserStatus,
 };
+use oidc_exchange_core::time::Timestamp;
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
@@ -456,11 +457,13 @@ fn row_to_user(row: &sqlx::postgres::PgRow) -> Result<User> {
             .try_get::<i64, _>("version")
             .map_err(PostgresRepository::store_err)? as u64,
         created_at: row
-            .try_get("created_at")
-            .map_err(PostgresRepository::store_err)?,
+            .try_get::<jiff_sqlx::Timestamp, _>("created_at")
+            .map_err(PostgresRepository::store_err)?
+            .to_jiff(),
         updated_at: row
-            .try_get("updated_at")
-            .map_err(PostgresRepository::store_err)?,
+            .try_get::<jiff_sqlx::Timestamp, _>("updated_at")
+            .map_err(PostgresRepository::store_err)?
+            .to_jiff(),
     })
 }
 
@@ -475,9 +478,10 @@ fn row_to_session(row: &sqlx::postgres::PgRow) -> Result<Session> {
     let family_id: Option<String> = row
         .try_get("family_id")
         .map_err(PostgresRepository::store_err)?;
-    let rotated_at: Option<DateTime<Utc>> = row
-        .try_get("rotated_at")
-        .map_err(PostgresRepository::store_err)?;
+    let rotated_at: Option<Timestamp> = row
+        .try_get::<Option<jiff_sqlx::Timestamp>, _>("rotated_at")
+        .map_err(PostgresRepository::store_err)?
+        .map(jiff_sqlx::Timestamp::to_jiff);
 
     Ok(Session {
         user_id: row
@@ -495,8 +499,9 @@ fn row_to_session(row: &sqlx::postgres::PgRow) -> Result<Session> {
             .try_get("provider")
             .map_err(PostgresRepository::store_err)?,
         expires_at: row
-            .try_get("expires_at")
-            .map_err(PostgresRepository::store_err)?,
+            .try_get::<jiff_sqlx::Timestamp, _>("expires_at")
+            .map_err(PostgresRepository::store_err)?
+            .to_jiff(),
         rotated_at,
         device_id: row
             .try_get("device_id")
@@ -514,8 +519,9 @@ fn row_to_session(row: &sqlx::postgres::PgRow) -> Result<Session> {
             .transpose()
             .map_err(PostgresRepository::store_err)?,
         created_at: row
-            .try_get("created_at")
-            .map_err(PostgresRepository::store_err)?,
+            .try_get::<jiff_sqlx::Timestamp, _>("created_at")
+            .map_err(PostgresRepository::store_err)?
+            .to_jiff(),
         session_kind: decode_session_kind(
             row.try_get::<&str, _>("session_kind")
                 .map_err(PostgresRepository::store_err)?,
@@ -599,8 +605,8 @@ fn row_to_auth_transaction(row: &sqlx::postgres::PgRow) -> Result<AuthTransactio
         email: pg_column(row, "email")?,
         display_name: pg_column(row, "display_name")?,
         nonce_hash: pg_column::<Option<String>>(row, "nonce_hash")?.map(Secret::new),
-        created_at: pg_column(row, "created_at")?,
-        expires_at: pg_column(row, "expires_at")?,
+        created_at: pg_column::<jiff_sqlx::Timestamp>(row, "created_at")?.to_jiff(),
+        expires_at: pg_column::<jiff_sqlx::Timestamp>(row, "expires_at")?.to_jiff(),
     })
 }
 
@@ -618,10 +624,11 @@ fn row_to_auth_code(row: &sqlx::postgres::PgRow) -> Result<AuthorizationCode> {
         scopes: decode_scope_list(row, "scopes")?,
         code_challenge: pg_column(row, "code_challenge")?,
         provider: pg_column(row, "provider")?,
-        created_at: pg_column(row, "created_at")?,
-        expires_at: pg_column(row, "expires_at")?,
-        consumed_at: pg_column(row, "consumed_at")?,
-        retain_until: pg_column(row, "retain_until")?,
+        created_at: pg_column::<jiff_sqlx::Timestamp>(row, "created_at")?.to_jiff(),
+        expires_at: pg_column::<jiff_sqlx::Timestamp>(row, "expires_at")?.to_jiff(),
+        consumed_at: pg_column::<Option<jiff_sqlx::Timestamp>>(row, "consumed_at")?
+            .map(jiff_sqlx::Timestamp::to_jiff),
+        retain_until: pg_column::<jiff_sqlx::Timestamp>(row, "retain_until")?.to_jiff(),
     })
 }
 
@@ -638,7 +645,7 @@ async fn lock_consent_transaction(
     conn: &mut sqlx::PgConnection,
     tx_id: &str,
     nonce_hash: &Secret<String>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<std::result::Result<AuthTransaction, AuthTxDecisionResult>> {
     let row = sqlx::query(
         "SELECT * FROM oauth_auth_transactions \
@@ -646,7 +653,7 @@ async fn lock_consent_transaction(
     )
     .bind(tx_id)
     .bind(AuthTransactionState::AwaitingConsent.as_str())
-    .bind(now)
+    .bind(now.to_sqlx())
     .fetch_optional(&mut *conn)
     .await
     .map_err(PostgresRepository::store_err)?;
@@ -678,11 +685,13 @@ fn row_to_retired(row: &sqlx::postgres::PgRow) -> Result<RetiredRefreshToken> {
             .try_get("successor_hash")
             .map_err(PostgresRepository::store_err)?,
         retired_at: row
-            .try_get("retired_at")
-            .map_err(PostgresRepository::store_err)?,
+            .try_get::<jiff_sqlx::Timestamp, _>("retired_at")
+            .map_err(PostgresRepository::store_err)?
+            .to_jiff(),
         expires_at: row
-            .try_get("expires_at")
-            .map_err(PostgresRepository::store_err)?,
+            .try_get::<jiff_sqlx::Timestamp, _>("expires_at")
+            .map_err(PostgresRepository::store_err)?
+            .to_jiff(),
         session_kind: decode_session_kind(
             row.try_get::<&str, _>("session_kind")
                 .map_err(PostgresRepository::store_err)?,
@@ -700,7 +709,7 @@ fn retirement_record(
     live: &Session,
     replacement: &Session,
     reuse_retention_secs: u64,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> RetiredRefreshToken {
     assert!(
         live.refresh_token_hash.expose() == live_hash,
@@ -769,12 +778,12 @@ where
     .bind(&session.family_id)
     .bind(session.generation as i64)
     .bind(&session.provider)
-    .bind(session.expires_at)
-    .bind(session.rotated_at)
+    .bind(session.expires_at.to_sqlx())
+    .bind(session.rotated_at.map(|t| t.to_sqlx()))
     .bind(&session.device_id)
     .bind(&session.user_agent)
     .bind(&session.ip_address)
-    .bind(session.created_at)
+    .bind(session.created_at.to_sqlx())
     .bind(location_json)
     .bind(session.session_kind.as_str())
     .bind(&session.audience)
@@ -829,7 +838,7 @@ impl UserRepository for PostgresRepository {
 
     #[instrument(skip(self, user), fields(external_id = %user.external_id, provider = %user.provider))]
     async fn create_user(&self, user: &NewUser) -> Result<User> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let id = format!("usr_{}", ulid::Ulid::generate().to_string().to_lowercase());
         let metadata =
             serde_json::to_value(HashMap::<String, Value>::new()).map_err(Self::store_err)?;
@@ -850,8 +859,8 @@ impl UserRepository for PostgresRepository {
         .bind(&metadata)
         .bind(&claims)
         .bind(status)
-        .bind(now)
-        .bind(now)
+        .bind(now.to_sqlx())
+        .bind(now.to_sqlx())
         .fetch_one(&self.pool)
         .await
         .map_err(|e| {
@@ -896,7 +905,7 @@ impl UserRepository for PostgresRepository {
             if let Some(ref status) = patch.status {
                 user.status = status.clone();
             }
-            user.updated_at = Utc::now();
+            user.updated_at = Timestamp::now();
 
             let metadata_json = serde_json::to_value(&user.metadata).map_err(Self::store_err)?;
             let claims_json = serde_json::to_value(&user.claims).map_err(Self::store_err)?;
@@ -917,7 +926,7 @@ impl UserRepository for PostgresRepository {
             .bind(&metadata_json)
             .bind(&claims_json)
             .bind(status_str)
-            .bind(user.updated_at)
+            .bind(user.updated_at.to_sqlx())
             .bind(user_id)
             .bind(read_version)
             .fetch_optional(&self.pool)
@@ -1004,7 +1013,7 @@ impl UserRepository for PostgresRepository {
                      WHERE (created_at < $1) OR (created_at = $1 AND id < $2) \
                      ORDER BY created_at DESC, id DESC LIMIT $3",
                 )
-                .bind(position.created_at)
+                .bind(position.created_at.to_sqlx())
                 .bind(&position.id)
                 .bind(fetch_limit)
                 .fetch_all(&self.pool)
@@ -1095,7 +1104,7 @@ impl SessionRepository for PostgresRepository {
         let Some(record) = self.get_retired_record(token_hash).await? else {
             return Ok(RefreshResolution::Unknown);
         };
-        if record.expires_at <= Utc::now() {
+        if record.expires_at <= Timestamp::now() {
             return Ok(RefreshResolution::Unknown);
         }
 
@@ -1190,7 +1199,7 @@ impl SessionRepository for PostgresRepository {
         }
 
         if !legacy_row {
-            let now = Utc::now();
+            let now = Timestamp::now();
             let record = retirement_record(
                 live_hash,
                 &live,
@@ -1206,8 +1215,8 @@ impl SessionRepository for PostgresRepository {
             .bind(&record.family_id)
             .bind(&record.user_id)
             .bind(&record.successor_hash)
-            .bind(record.retired_at)
-            .bind(record.expires_at)
+            .bind(record.retired_at.to_sqlx())
+            .bind(record.expires_at.to_sqlx())
             .bind(record.session_kind.as_str())
             .execute(&mut *tx)
             .await
@@ -1274,7 +1283,7 @@ impl SessionRepository for PostgresRepository {
     async fn list_live_sessions(
         &self,
         user_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         limit: usize,
     ) -> Result<Vec<Session>> {
         // Retired generations live in `retired_refresh_tokens`, so every
@@ -1284,7 +1293,7 @@ impl SessionRepository for PostgresRepository {
              ORDER BY created_at DESC LIMIT $3",
         )
         .bind(user_id)
-        .bind(now)
+        .bind(now.to_sqlx())
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await
@@ -1427,7 +1436,7 @@ impl SessionRepository for PostgresRepository {
     }
 
     #[instrument(skip(self, key))]
-    async fn put_single_use(&self, key: &str, expires_at: DateTime<Utc>) -> Result<bool> {
+    async fn put_single_use(&self, key: &str, expires_at: Timestamp) -> Result<bool> {
         assert!(!key.is_empty(), "single-use key must be non-empty");
 
         // Insert-if-absent, with a live conflicting row overwritten only when it has
@@ -1440,8 +1449,8 @@ impl SessionRepository for PostgresRepository {
              WHERE single_use.expires_at < $3",
         )
         .bind(key)
-        .bind(expires_at)
-        .bind(Utc::now())
+        .bind(expires_at.to_sqlx())
+        .bind(Timestamp::now().to_sqlx())
         .execute(&self.pool)
         .await
         .map_err(Self::store_err)?;
@@ -1504,8 +1513,8 @@ impl SessionRepository for PostgresRepository {
         .bind(&tx.email)
         .bind(&tx.display_name)
         .bind(tx.nonce_hash.as_ref().map(|hash| hash.expose().as_str()))
-        .bind(tx.created_at)
-        .bind(tx.expires_at)
+        .bind(tx.created_at.to_sqlx())
+        .bind(tx.expires_at.to_sqlx())
         .execute(&self.pool)
         .await
         .map_err(|e| Error::StoreError {
@@ -1527,7 +1536,7 @@ impl SessionRepository for PostgresRepository {
         &self,
         tx_id: &str,
         upstream_state_hash: &Secret<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<AuthTransaction>> {
         let row = sqlx::query(
             "UPDATE oauth_auth_transactions SET state = $1 \
@@ -1538,7 +1547,7 @@ impl SessionRepository for PostgresRepository {
         .bind(tx_id)
         .bind(AuthTransactionState::PendingUpstream.as_str())
         .bind(upstream_state_hash.expose())
-        .bind(now)
+        .bind(now.to_sqlx())
         .fetch_optional(&self.pool)
         .await
         .map_err(Self::store_err)?;
@@ -1554,8 +1563,8 @@ impl SessionRepository for PostgresRepository {
         email: Option<&str>,
         display_name: Option<&str>,
         nonce_hash: &Secret<String>,
-        expires_at: DateTime<Utc>,
-        now: DateTime<Utc>,
+        expires_at: Timestamp,
+        now: Timestamp,
     ) -> Result<bool> {
         let result = sqlx::query(
             "UPDATE oauth_auth_transactions SET state = $1, user_id = $2, email = $3, \
@@ -1567,10 +1576,10 @@ impl SessionRepository for PostgresRepository {
         .bind(email)
         .bind(display_name)
         .bind(nonce_hash.expose())
-        .bind(expires_at)
+        .bind(expires_at.to_sqlx())
         .bind(tx_id)
         .bind(AuthTransactionState::Exchanging.as_str())
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&self.pool)
         .await
         .map_err(Self::store_err)?;
@@ -1581,7 +1590,7 @@ impl SessionRepository for PostgresRepository {
     async fn get_auth_transaction(
         &self,
         tx_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<AuthTransaction>> {
         let row = sqlx::query(
             "SELECT * FROM oauth_auth_transactions \
@@ -1589,7 +1598,7 @@ impl SessionRepository for PostgresRepository {
         )
         .bind(tx_id)
         .bind(AuthTransactionState::AwaitingConsent.as_str())
-        .bind(now)
+        .bind(now.to_sqlx())
         .fetch_optional(&self.pool)
         .await
         .map_err(Self::store_err)?;
@@ -1606,7 +1615,7 @@ impl SessionRepository for PostgresRepository {
         tx_id: &str,
         nonce_hash: &Secret<String>,
         code: &AuthorizationCode,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<AuthTxDecisionResult> {
         let mut db_tx = self.pool.begin().await.map_err(Self::store_err)?;
         let locked = match lock_consent_transaction(&mut db_tx, tx_id, nonce_hash, now).await? {
@@ -1638,10 +1647,10 @@ impl SessionRepository for PostgresRepository {
         .bind(scopes_to_jsonb(&code.scopes))
         .bind(&code.code_challenge)
         .bind(&code.provider)
-        .bind(code.created_at)
-        .bind(code.expires_at)
-        .bind(code.consumed_at)
-        .bind(code.retain_until)
+        .bind(code.created_at.to_sqlx())
+        .bind(code.expires_at.to_sqlx())
+        .bind(code.consumed_at.map(|t| t.to_sqlx()))
+        .bind(code.retain_until.to_sqlx())
         .execute(&mut *db_tx)
         .await;
         if let Err(e) = inserted {
@@ -1668,7 +1677,7 @@ impl SessionRepository for PostgresRepository {
         &self,
         tx_id: &str,
         nonce_hash: &Secret<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<AuthTxDecisionResult> {
         let mut db_tx = self.pool.begin().await.map_err(Self::store_err)?;
         let locked = match lock_consent_transaction(&mut db_tx, tx_id, nonce_hash, now).await? {
@@ -1708,16 +1717,16 @@ impl SessionRepository for PostgresRepository {
     async fn consume_authorization_code(
         &self,
         code_hash: &Secret<String>,
-        now: DateTime<Utc>,
-        retain_until: DateTime<Utc>,
+        now: Timestamp,
+        retain_until: Timestamp,
     ) -> Result<AuthCodeConsumeResult> {
         let mut db_tx = self.pool.begin().await.map_err(Self::store_err)?;
         let consumed = sqlx::query(
             "UPDATE oauth_auth_codes SET consumed_at = $1, retain_until = $2 \
              WHERE code_hash = $3 AND consumed_at IS NULL AND expires_at > $1 RETURNING *",
         )
-        .bind(now)
-        .bind(retain_until)
+        .bind(now.to_sqlx())
+        .bind(retain_until.to_sqlx())
         .bind(code_hash.expose())
         .fetch_optional(&mut *db_tx)
         .await
@@ -1777,8 +1786,8 @@ impl PostgresRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::DateTime;
     use oidc_exchange_core::domain::INITIAL_USER_VERSION;
+    use oidc_exchange_core::time::{SignedDuration, Timestamp};
 
     /// Reuse-retention window used by every test repository: one hour — short
     /// enough that deadline arithmetic stays inside a test's lifetime, and
@@ -1937,7 +1946,7 @@ mod tests {
             .await
             .expect("drop version column to simulate a pre-migration row");
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         sqlx::query(
             "INSERT INTO users (id, external_id, provider, status, created_at, updated_at) \
              VALUES ($1, $2, $3, 'active', $4, $4)",
@@ -1945,7 +1954,7 @@ mod tests {
         .bind("usr_legacy")
         .bind("legacy-ext")
         .bind("google")
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&repo.pool)
         .await
         .expect("insert legacy row");
@@ -2162,7 +2171,7 @@ mod tests {
     async fn is_unique_violation_reads_structured_code_not_message() {
         let repo = create_isolated_schema_repo("oidc_adapter_test_unique_violation_code").await;
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         sqlx::query(
             "INSERT INTO users (id, external_id, provider, status, created_at, updated_at) \
              VALUES ($1, $2, $3, 'active', $4, $4)",
@@ -2170,7 +2179,7 @@ mod tests {
         .bind("usr_pg_unique_probe")
         .bind("google|pg_unique_probe")
         .bind("google")
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&repo.pool)
         .await
         .expect("seed row for unique-violation probe");
@@ -2182,7 +2191,7 @@ mod tests {
         .bind("usr_pg_unique_probe_2")
         .bind("google|pg_unique_probe")
         .bind("google")
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&repo.pool)
         .await
         .expect_err("duplicate (external_id, provider) insert should fail");
@@ -2202,7 +2211,7 @@ mod tests {
         )
         .bind("usr_pg_not_null_probe")
         .bind("google")
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&repo.pool)
         .await
         .expect_err("NULL into a NOT NULL column should fail");
@@ -2333,8 +2342,8 @@ mod tests {
                     claims: HashMap::new(),
                     status: UserStatus::Active,
                     version: attempt_number as u64 + 1,
-                    created_at: Utc::now(),
-                    updated_at: Utc::now(),
+                    created_at: Timestamp::now(),
+                    updated_at: Timestamp::now(),
                 }))
             } else {
                 Ok(None)
@@ -2360,14 +2369,14 @@ mod tests {
     /// deterministic in the assertions below. The timestamp binds as a typed
     /// value for the same reason it does in [`PostgresRepository::list_users`]
     /// — the column is TIMESTAMPTZ.
-    async fn insert_user_at(pool: &PgPool, id: &str, external_id: &str, created_at: DateTime<Utc>) {
+    async fn insert_user_at(pool: &PgPool, id: &str, external_id: &str, created_at: Timestamp) {
         sqlx::query(
             "INSERT INTO users (id, external_id, provider, email, display_name, metadata, claims, status, version, created_at, updated_at) \
              VALUES ($1, $2, 'mock', NULL, NULL, '{}', '{}', 'active', 1, $3, $3)",
         )
         .bind(id)
         .bind(external_id)
-        .bind(created_at)
+        .bind(created_at.to_sqlx())
         .execute(pool)
         .await
         .expect("seeded user row inserts");
@@ -2387,7 +2396,7 @@ mod tests {
             ("usr_p5", "2026-01-01T00:00:06Z"),
         ];
         for (id, ts) in &stamps {
-            let created_at: DateTime<Utc> = ts.parse().expect("seed timestamps are valid RFC 3339");
+            let created_at: Timestamp = ts.parse().expect("seed timestamps are valid RFC 3339");
             insert_user_at(&repo.pool, id, &format!("ext-{id}"), created_at).await;
         }
         vec![
@@ -2826,16 +2835,16 @@ mod tests {
     /// generation 0, NULL `rotated_at`.
     async fn seed_legacy_session(repo: &PostgresRepository, token_hash: &str, user_id: &str) {
         seed_fixture_users(repo, &[user_id]).await;
-        let now = Utc::now();
-        let expires_at = now + chrono::Duration::hours(24);
+        let now = Timestamp::now();
+        let expires_at = now + SignedDuration::from_hours(24);
         sqlx::query(
             "INSERT INTO sessions (refresh_token_hash, user_id, family_id, generation, provider, expires_at, rotated_at, device_id, user_agent, ip_address, created_at) \
              VALUES ($1, $2, NULL, 0, 'google', $3, NULL, NULL, NULL, NULL, $4)",
         )
         .bind(token_hash)
         .bind(user_id)
-        .bind(expires_at)
-        .bind(now)
+        .bind(expires_at.to_sqlx())
+        .bind(now.to_sqlx())
         .execute(&repo.pool)
         .await
         .expect("seed legacy session row");
@@ -2927,7 +2936,7 @@ mod tests {
             other => panic!("the stored legacy row must resolve Live, got {other:?}"),
         }
 
-        let base = Utc::now();
+        let base = Timestamp::now();
         let new_family = session_contract::fixture_family_id("postgres-legacy:new-fam");
         assert!(is_valid_family_id(&new_family));
         if let RefreshResolution::Live(legacy) = &live {
@@ -2936,7 +2945,7 @@ mod tests {
                 family_id: new_family.clone(),
                 generation: 0,
                 rotated_at: None,
-                expires_at: base + chrono::Duration::hours(24),
+                expires_at: base + SignedDuration::from_hours(24),
                 created_at: base,
                 ..legacy.clone()
             };
@@ -3056,9 +3065,9 @@ mod tests {
 
         // Force-expire everything by rewriting the timestamps in place: the
         // live generation, and the retention deadline of the retirement record.
-        let past = Utc::now() - chrono::Duration::hours(2);
+        let past = Timestamp::now() - SignedDuration::from_hours(2);
         sqlx::query("UPDATE sessions SET expires_at = $1 WHERE refresh_token_hash = $2")
-            .bind(past)
+            .bind(past.to_sqlx())
             .bind(chain.gen1.refresh_token_hash.expose().clone())
             .execute(&repo.pool)
             .await
@@ -3066,7 +3075,7 @@ mod tests {
         sqlx::query(
             "UPDATE retired_refresh_tokens SET expires_at = $1 WHERE refresh_token_hash = $2",
         )
-        .bind(past)
+        .bind(past.to_sqlx())
         .bind(chain.gen0.refresh_token_hash.expose().clone())
         .execute(&repo.pool)
         .await
@@ -3172,13 +3181,13 @@ mod tests {
         .execute(&repo.pool)
         .await
         .expect("seed user for legacy row");
-        let now = Utc::now();
+        let now = Timestamp::now();
         sqlx::query(
             "INSERT INTO sessions (refresh_token_hash, user_id, provider, expires_at, created_at) \
              VALUES ('legacy-hash', 'usr_pg_legacy', 'google', $1, $2)",
         )
-        .bind(now + chrono::Duration::hours(1))
-        .bind(now)
+        .bind((now + SignedDuration::from_hours(1)).to_sqlx())
+        .bind(now.to_sqlx())
         .execute(&repo.pool)
         .await
         .expect("insert legacy-shaped row");
@@ -3221,7 +3230,7 @@ mod tests {
             &session_contract::fixture_family_id("postgres-migration:new-row"),
             0,
             "canonical-hash".to_string(),
-            now + chrono::Duration::hours(1),
+            now + SignedDuration::from_hours(1),
             now,
             None,
         );
@@ -3266,15 +3275,15 @@ mod tests {
         let empty_family = session_contract::fixture_hash("postgres-kind:empty-family");
         let legacy_retired = session_contract::fixture_hash("postgres-kind:legacy-retired");
         seed_legacy_session(&repo, &null_family, user).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         sqlx::query(
             "INSERT INTO sessions (refresh_token_hash, user_id, family_id, generation, provider, expires_at, created_at) \
              VALUES ($1, $2, '', 0, 'google', $3, $4)",
         )
         .bind(&empty_family)
         .bind(user)
-        .bind(now + chrono::Duration::hours(24))
-        .bind(now)
+        .bind((now + SignedDuration::from_hours(24)).to_sqlx())
+        .bind(now.to_sqlx())
         .execute(&repo.pool)
         .await
         .expect("seed empty-family session row");
@@ -3286,8 +3295,8 @@ mod tests {
         .bind(session_contract::fixture_family_id("postgres-kind:legacy-fam"))
         .bind(user)
         .bind(session_contract::fixture_hash("postgres-kind:legacy-successor"))
-        .bind(now)
-        .bind(now + chrono::Duration::hours(1))
+        .bind(now.to_sqlx())
+        .bind((now + SignedDuration::from_hours(1)).to_sqlx())
         .execute(&repo.pool)
         .await
         .expect("seed legacy retirement record");
@@ -3455,7 +3464,7 @@ mod tests {
             !migration_invariants_hold(&repo.pool).await,
             "the pre-change schema must fail the probe"
         );
-        let now = Utc::now();
+        let now = Timestamp::now();
         sqlx::query(
             "INSERT INTO sessions (refresh_token_hash, user_id, family_id, generation, provider, expires_at, created_at) \
              VALUES ($1, $2, $3, 1, 'google', $4, $5)",
@@ -3463,8 +3472,8 @@ mod tests {
         .bind(&legacy_live)
         .bind(user)
         .bind(&legacy_family)
-        .bind(now + chrono::Duration::hours(1))
-        .bind(now)
+        .bind((now + SignedDuration::from_hours(1)).to_sqlx())
+        .bind(now.to_sqlx())
         .execute(&repo.pool)
         .await
         .expect("insert pre-upgrade session");
@@ -3476,8 +3485,8 @@ mod tests {
         .bind(&legacy_family)
         .bind(user)
         .bind(&legacy_live)
-        .bind(now)
-        .bind(now + chrono::Duration::minutes(30))
+        .bind(now.to_sqlx())
+        .bind((now + SignedDuration::from_mins(30)).to_sqlx())
         .execute(&repo.pool)
         .await
         .expect("insert pre-upgrade retirement record");
@@ -3515,7 +3524,7 @@ mod tests {
         next.refresh_token_hash =
             Secret::new(session_contract::fixture_hash("postgres-upgrade:next"));
         next.generation = 2;
-        next.rotated_at = Some(Utc::now());
+        next.rotated_at = Some(Timestamp::now());
         assert!(repo
             .rotate_refresh_token(&legacy_live, &next)
             .await

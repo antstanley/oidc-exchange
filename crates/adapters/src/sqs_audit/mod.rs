@@ -74,16 +74,16 @@ impl AuditLog for SqsAuditLog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use oidc_exchange_core::domain::{
         AuditEventType, AuditOutcome, AuditSeverity, ClientAddrSource,
     };
+    use oidc_exchange_core::time::Timestamp;
     use std::collections::HashMap;
 
     fn sample_event() -> AuditEvent {
         AuditEvent {
             id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             severity: AuditSeverity::Info,
             event_type: AuditEventType::TokenExchange,
             actor: Some("usr_abc123".to_string()),

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{DateTime, Duration, Utc};
+use oidc_exchange_core::time::{SignedDuration, Timestamp};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -220,14 +220,14 @@ async fn seed_oauth_session(
 ) -> (String, String) {
     let raw = format!("oauth-refresh-{label}-{}", new_family_id());
     let family_id = new_family_id();
-    let now = Utc::now();
+    let now = Timestamp::now();
     repo.store_refresh_token(&Session {
         user_id: user_id.to_string(),
         refresh_token_hash: Secret::new(hash_of(&raw)),
         family_id: family_id.clone(),
         generation: 0,
         provider: "mock".to_string(),
-        expires_at: now + Duration::days(30),
+        expires_at: now + SignedDuration::from_hours(720),
         rotated_at: None,
         device_id: None,
         user_agent: None,
@@ -991,7 +991,7 @@ impl SessionRepository for AlwaysLosingScopeCas {
     async fn list_live_sessions(
         &self,
         user_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         limit: usize,
     ) -> Result<Vec<Session>> {
         self.0.list_live_sessions(user_id, now, limit).await
@@ -1002,7 +1002,7 @@ impl SessionRepository for AlwaysLosingScopeCas {
     async fn cleanup_expired_sessions(&self) -> Result<u64> {
         self.0.cleanup_expired_sessions().await
     }
-    async fn put_single_use(&self, key: &str, expires_at: DateTime<Utc>) -> Result<bool> {
+    async fn put_single_use(&self, key: &str, expires_at: Timestamp) -> Result<bool> {
         self.0.put_single_use(key, expires_at).await
     }
     async fn take_single_use(&self, key: &str) -> Result<bool> {
@@ -1018,7 +1018,7 @@ impl SessionRepository for AlwaysLosingScopeCas {
         &self,
         tx_id: &str,
         upstream_state_hash: &oidc_exchange_core::secret::Secret<String>,
-        now: chrono::DateTime<chrono::Utc>,
+        now: Timestamp,
     ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
     {
         self.0
@@ -1032,8 +1032,8 @@ impl SessionRepository for AlwaysLosingScopeCas {
         email: Option<&str>,
         display_name: Option<&str>,
         nonce_hash: &oidc_exchange_core::secret::Secret<String>,
-        expires_at: chrono::DateTime<chrono::Utc>,
-        now: chrono::DateTime<chrono::Utc>,
+        expires_at: Timestamp,
+        now: Timestamp,
     ) -> oidc_exchange_core::error::Result<bool> {
         self.0
             .set_auth_transaction_awaiting_consent(
@@ -1050,7 +1050,7 @@ impl SessionRepository for AlwaysLosingScopeCas {
     async fn get_auth_transaction(
         &self,
         tx_id: &str,
-        now: chrono::DateTime<chrono::Utc>,
+        now: Timestamp,
     ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
     {
         self.0.get_auth_transaction(tx_id, now).await
@@ -1060,7 +1060,7 @@ impl SessionRepository for AlwaysLosingScopeCas {
         tx_id: &str,
         nonce_hash: &oidc_exchange_core::secret::Secret<String>,
         code: &oidc_exchange_core::domain::AuthorizationCode,
-        now: chrono::DateTime<chrono::Utc>,
+        now: Timestamp,
     ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult> {
         self.0
             .approve_auth_transaction(tx_id, nonce_hash, code, now)
@@ -1070,7 +1070,7 @@ impl SessionRepository for AlwaysLosingScopeCas {
         &self,
         tx_id: &str,
         nonce_hash: &oidc_exchange_core::secret::Secret<String>,
-        now: chrono::DateTime<chrono::Utc>,
+        now: Timestamp,
     ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult> {
         self.0.deny_auth_transaction(tx_id, nonce_hash, now).await
     }
@@ -1080,8 +1080,8 @@ impl SessionRepository for AlwaysLosingScopeCas {
     async fn consume_authorization_code(
         &self,
         code_hash: &oidc_exchange_core::secret::Secret<String>,
-        now: chrono::DateTime<chrono::Utc>,
-        retain_until: chrono::DateTime<chrono::Utc>,
+        now: Timestamp,
+        retain_until: Timestamp,
     ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthCodeConsumeResult> {
         self.0
             .consume_authorization_code(code_hash, now, retain_until)

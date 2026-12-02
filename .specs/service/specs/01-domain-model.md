@@ -38,8 +38,8 @@ struct User {
     claims: HashMap<String, Value>,   // per-user private claims merged into the access JWT
     status: UserStatus,
     version: u64,                     // optimistic-concurrency counter; 1 on create
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
 }
 ```
 
@@ -71,8 +71,8 @@ struct Session {
     family_id: String,                    // "fam_…"; stable across every rotation
     generation: u32,                      // 0 at exchange, +1 per rotation
     provider: String,
-    expires_at: DateTime<Utc>,            // absolute; set at exchange, never moved
-    rotated_at: Option<DateTime<Utc>>,    // when this generation was issued; None at generation 0
+    expires_at: Timestamp,            // absolute; set at exchange, never moved
+    rotated_at: Option<Timestamp>,    // when this generation was issued; None at generation 0
     device_id: Option<String>,
     user_agent: Option<String>,
     ip_address: Option<String>,
@@ -82,7 +82,7 @@ struct Session {
     client_id: Option<String>,            // #[serde(default)]; None for first_party and older rows
     client_name: Option<String>,          // #[serde(default)]; optional display name for oauth_client
     scopes: Vec<String>,                  // #[serde(default)]; deduplicated sorted RFC 6749 §3.3 tokens
-    created_at: DateTime<Utc>,            // when the family was created
+    created_at: Timestamp,            // when the family was created
 }
 ```
 
@@ -128,8 +128,8 @@ struct SessionSummary {
     user_agent: Option<String>,
     ip_address: Option<String>,
     location: Option<SessionLocation>,
-    created_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    created_at: Timestamp,
+    expires_at: Timestamp,
 }
 
 struct NarrowSessionScopesRequest {
@@ -160,8 +160,8 @@ struct RetiredRefreshToken {
     user_id: String,
     successor_hash: String,           // the generation that replaced it
     session_kind: SessionKind,        // #[serde(default)]; copied from retired live generation
-    retired_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,        // min(retired_at + reuse retention, family expires_at)
+    retired_at: Timestamp,
+    expires_at: Timestamp,        // min(retired_at + reuse retention, family expires_at)
 }
 ```
 
@@ -176,7 +176,7 @@ no alarm. `session_kind` is copied from the retired live generation during `rota
 ```rust
 struct SingleUseRecord {
     key: String,                  // "nonce:<sha256hex>" | "assertion:<provider>:…"
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
 }
 ```
 
@@ -261,7 +261,7 @@ exchange always creates a `first_party` session bound to `[token].audience`.
 ```rust
 struct AuditEvent {
     id: String,                       // ULID
-    timestamp: DateTime<Utc>,
+    timestamp: Timestamp,
     severity: AuditSeverity,          // RFC 5424 syslog levels, emergency(0)..debug(7)
     event_type: AuditEventType,
     actor: Option<String>,            // user id if known
@@ -387,8 +387,8 @@ struct AuthTransaction {
     email: Option<String>,                  // populated on AwaitingConsent
     display_name: Option<String>,           // populated on AwaitingConsent
     nonce_hash: Option<Secret<String>>,     // SHA-256 hex of browser consent cookie; populated on AwaitingConsent
-    created_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    created_at: Timestamp,
+    expires_at: Timestamp,
 }
 
 struct AuthorizationCode {
@@ -402,10 +402,10 @@ struct AuthorizationCode {
     scopes: Vec<String>,                    // approved scopes, deduplicated and lexicographically sorted
     code_challenge: String,                 // PKCE S256 challenge
     provider: String,                       // upstream provider name
-    created_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,              // redemption deadline (created_at + auth_code_ttl)
-    consumed_at: Option<DateTime<Utc>>,     // None until first redemption
-    retain_until: DateTime<Utc>,            // storage/reap deadline; extended on consume for replay detection
+    created_at: Timestamp,
+    expires_at: Timestamp,              // redemption deadline (created_at + auth_code_ttl)
+    consumed_at: Option<Timestamp>,     // None until first redemption
+    retain_until: Timestamp,            // storage/reap deadline; extended on consume for replay detection
 }
 ```
 

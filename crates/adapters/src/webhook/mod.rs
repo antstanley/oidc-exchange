@@ -4,6 +4,7 @@ use oidc_exchange_core::config::HttpsUrl;
 use oidc_exchange_core::domain::User;
 use oidc_exchange_core::error::{Error, Result};
 use oidc_exchange_core::ports::UserSync;
+use oidc_exchange_core::time::{Rfc3339, Timestamp};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -65,7 +66,7 @@ impl WebhookUserSync {
     /// attempt has seen everything that defines the delivery; a repeated id is
     /// unambiguously a retry of the same occasion, never a new one.
     async fn send_webhook(&self, event_name: &str, data: serde_json::Value) -> Result<()> {
-        let sent_at = chrono::Utc::now().to_rfc3339();
+        let sent_at = Timestamp::now().to_rfc3339();
         let delivery_id = ulid::Ulid::generate().to_string();
 
         assert!(
@@ -213,8 +214,8 @@ mod tests {
             claims: HashMap::new(),
             status: oidc_exchange_core::domain::user::UserStatus::Active,
             version: oidc_exchange_core::domain::user::INITIAL_USER_VERSION,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         }
     }
 

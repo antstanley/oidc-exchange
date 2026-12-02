@@ -12,13 +12,13 @@ use aws_sdk_dynamodb::types::{
     AttributeValue, Delete, DeleteRequest, KeysAndAttributes, Put, ReturnConsumedCapacity,
     TransactWriteItem, Update, WriteRequest,
 };
-use chrono::{DateTime, Utc};
 use oidc_exchange_core::domain::{
     is_valid_family_id, AuthCodeConsumeResult, AuthTransaction, AuthTransactionState,
     AuthTxDecisionResult, AuthorizationCode, NewUser, RefreshResolution, RetiredRefreshToken,
     Session, SessionKind, User, UserPage, UserPatch, UserStatus, INITIAL_USER_VERSION,
     MAX_ADMIN_PAGE_SIZE,
 };
+use oidc_exchange_core::time::{Rfc3339, Timestamp};
 use tracing::instrument;
 
 use oidc_exchange_core::error::{Error, Result};
@@ -404,7 +404,7 @@ fn retirement_record(
     live: &Session,
     replacement: &Session,
     reuse_retention_secs: u64,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> RetiredRefreshToken {
     assert!(
         live.refresh_token_hash.expose() == live_hash,
@@ -1073,7 +1073,7 @@ impl UserRepository for DynamoRepository {
 
     #[instrument(skip(self, user), fields(external_id = %user.external_id, provider = %user.provider))]
     async fn create_user(&self, user: &NewUser) -> Result<User> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let id = format!("usr_{}", ulid::Ulid::generate().to_string().to_lowercase());
 
         let full_user = User {
@@ -1205,7 +1205,7 @@ impl UserRepository for DynamoRepository {
             if let Some(ref status) = patch.status {
                 user.status = status.clone();
             }
-            user.updated_at = Utc::now();
+            user.updated_at = Timestamp::now();
             user.version = read_version + 1;
 
             // The counter delta this patch implies: only an actual status
@@ -1502,7 +1502,7 @@ impl DynamoRepository {
     /// The uncached walk behind [`Self::count_active_sessions`]: one paginated
     /// scan of the session items, counting those not yet expired.
     async fn scan_active_session_count(&self) -> Result<u64> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut count: u64 = 0;
         let mut exclusive_start_key: Option<HashMap<String, AttributeValue>> = None;
 
@@ -1610,7 +1610,7 @@ impl DynamoRepository {
         &self,
         tx_id: &str,
         nonce_hash: &Secret<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<DecisionRead> {
         let Some(tx) = self.get_auth_tx_item(tx_id).await? else {
             return Ok(DecisionRead::Settled(
@@ -1638,7 +1638,7 @@ impl DynamoRepository {
     /// exactly when `E > now`, so truncation never admits an expired row.
     fn decision_condition_values(
         nonce_hash: &Secret<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> HashMap<String, AttributeValue> {
         HashMap::from([
             (
@@ -1778,7 +1778,7 @@ impl SessionRepository for DynamoRepository {
         let Some(record) = self.get_retired_record(token_hash).await? else {
             return Ok(RefreshResolution::Unknown);
         };
-        if record.expires_at <= Utc::now() {
+        if record.expires_at <= Timestamp::now() {
             return Ok(RefreshResolution::Unknown);
         }
 
@@ -1843,7 +1843,7 @@ impl SessionRepository for DynamoRepository {
             "rotate_refresh_token: user mismatch between live and replacement"
         );
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let retired_record = (!legacy_row).then(|| {
             retirement_record(
                 live_hash,
@@ -2127,7 +2127,7 @@ impl SessionRepository for DynamoRepository {
     async fn list_live_sessions(
         &self,
         user_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         limit: usize,
     ) -> Result<Vec<Session>> {
         // Enumerate through the strongly consistent roster, never GSI1 (an
@@ -2255,7 +2255,7 @@ impl SessionRepository for DynamoRepository {
     /// life. Single-use records rely on TTL alone.
     #[instrument(skip(self))]
     async fn cleanup_expired_sessions(&self) -> Result<u64> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut deleted: u64 = 0;
         let mut exclusive_start_key: Option<HashMap<String, AttributeValue>> = None;
 
@@ -2672,10 +2672,10 @@ impl SessionRepository for DynamoRepository {
     }
 
     #[instrument(skip(self, key))]
-    async fn put_single_use(&self, key: &str, expires_at: chrono::DateTime<Utc>) -> Result<bool> {
+    async fn put_single_use(&self, key: &str, expires_at: Timestamp) -> Result<bool> {
         assert!(!key.is_empty(), "single-use key must be non-empty");
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let outcome = self
             .client
             .put_item()
@@ -2686,7 +2686,7 @@ impl SessionRepository for DynamoRepository {
             // one of N racing claims can win, and an expired marker's key stays
             // reusable without any sweep having run.
             .condition_expression("attribute_not_exists(pk) OR expires_at < :now")
-            .expression_attribute_values(":now", AttributeValue::N(now.timestamp().to_string()))
+            .expression_attribute_values(":now", AttributeValue::N(now.as_second().to_string()))
             .send()
             .await;
 
@@ -2751,7 +2751,7 @@ impl SessionRepository for DynamoRepository {
                 // then report liveness: an item whose expiry has passed but which TTL
                 // has not yet reaped counts as absent.
                 let expires_at = item_single_use_expiry(&item)?;
-                Ok(expires_at > Utc::now())
+                Ok(expires_at > Timestamp::now())
             }
             None => Ok(false),
         }
@@ -2805,7 +2805,7 @@ impl SessionRepository for DynamoRepository {
         &self,
         tx_id: &str,
         upstream_state_hash: &Secret<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<AuthTransaction>> {
         let outcome = self
             .client
@@ -2874,8 +2874,8 @@ impl SessionRepository for DynamoRepository {
         email: Option<&str>,
         display_name: Option<&str>,
         nonce_hash: &Secret<String>,
-        expires_at: DateTime<Utc>,
-        now: DateTime<Utc>,
+        expires_at: Timestamp,
+        now: Timestamp,
     ) -> Result<bool> {
         assert!(
             !user_id.is_empty(),
@@ -2971,7 +2971,7 @@ impl SessionRepository for DynamoRepository {
     async fn get_auth_transaction(
         &self,
         tx_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<AuthTransaction>> {
         Ok(self
             .get_auth_tx_item(tx_id)
@@ -2993,7 +2993,7 @@ impl SessionRepository for DynamoRepository {
         tx_id: &str,
         nonce_hash: &Secret<String>,
         code: &AuthorizationCode,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<AuthTxDecisionResult> {
         for attempt in 1..=OAUTH21_CAS_MAX_ATTEMPTS {
             Self::oauth21_backoff(attempt).await;
@@ -3070,7 +3070,7 @@ impl SessionRepository for DynamoRepository {
         &self,
         tx_id: &str,
         nonce_hash: &Secret<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<AuthTxDecisionResult> {
         use aws_sdk_dynamodb::operation::delete_item::DeleteItemError;
         for attempt in 1..=OAUTH21_CAS_MAX_ATTEMPTS {
@@ -3149,8 +3149,8 @@ impl SessionRepository for DynamoRepository {
     async fn consume_authorization_code(
         &self,
         code_hash: &Secret<String>,
-        now: DateTime<Utc>,
-        retain_until: DateTime<Utc>,
+        now: Timestamp,
+        retain_until: Timestamp,
     ) -> Result<AuthCodeConsumeResult> {
         use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
         let code_hash = code_hash.expose().as_str();
@@ -3234,6 +3234,7 @@ impl SessionRepository for DynamoRepository {
 
 #[cfg(test)]
 mod retry_tests {
+    use oidc_exchange_core::time::Timestamp;
     use std::cell::Cell;
 
     use aws_sdk_dynamodb::types::{AttributeValue, DeleteRequest, WriteRequest};
@@ -3398,8 +3399,8 @@ mod retry_tests {
                     claims: std::collections::HashMap::new(),
                     status: UserStatus::Active,
                     version: attempt_number as u64 + 1,
-                    created_at: chrono::Utc::now(),
-                    updated_at: chrono::Utc::now(),
+                    created_at: Timestamp::now(),
+                    updated_at: Timestamp::now(),
                 }))
             } else {
                 Ok(None)
@@ -3428,6 +3429,7 @@ mod tests {
         AttributeDefinition, GlobalSecondaryIndex, KeySchemaElement, KeyType, Projection,
         ProjectionType, ProvisionedThroughput, ScalarAttributeType,
     };
+    use oidc_exchange_core::time::SignedDuration;
 
     /// Reuse-retention window used by every test repository: one hour — short
     /// enough that deadline arithmetic stays inside a test's lifetime, and
@@ -3648,14 +3650,14 @@ mod tests {
 
         // --- Session CRUD ---
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let session = Session {
             user_id: created.id.clone(),
             refresh_token_hash: Secret::new("hash_abc123".to_string()),
             family_id: "fam_0000000000000000000000000a".to_string(),
             generation: 0,
             provider: "google".to_string(),
-            expires_at: now + chrono::Duration::hours(24),
+            expires_at: now + SignedDuration::from_hours(24),
             rotated_at: None,
             device_id: Some("device-1".to_string()),
             user_agent: Some("test-agent".to_string()),
@@ -3701,7 +3703,7 @@ mod tests {
             family_id: "fam_0000000000000000000000000b".to_string(),
             generation: 0,
             provider: "google".to_string(),
-            expires_at: now + chrono::Duration::hours(24),
+            expires_at: now + SignedDuration::from_hours(24),
             rotated_at: None,
             device_id: None,
             user_agent: None,
@@ -3973,7 +3975,7 @@ mod tests {
 
         // Simulate a user written before the guard existed: a profile item written
         // directly, bypassing `create_user`'s transactional guard write.
-        let now = Utc::now();
+        let now = Timestamp::now();
         let legacy_user = User {
             id: "usr_legacy_backfill".to_string(),
             external_id: "google|legacy_backfill_test".to_string(),
@@ -4906,12 +4908,12 @@ mod tests {
             generation: 0,
             rotated_at: None,
             provider: "google".to_string(),
-            expires_at: Utc::now() + chrono::Duration::hours(1),
+            expires_at: Timestamp::now() + SignedDuration::from_hours(1),
             device_id: None,
             user_agent: None,
             ip_address: None,
             location: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             session_kind: Default::default(),
             audience: String::new(),
             client_id: None,
@@ -4987,8 +4989,8 @@ mod tests {
                 claims: HashMap::new(),
                 status: UserStatus::Active,
                 version: INITIAL_USER_VERSION,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
+                created_at: Timestamp::now(),
+                updated_at: Timestamp::now(),
             };
             client
                 .put_item()
@@ -5034,8 +5036,8 @@ mod tests {
             &session_contract::fixture_family_id("dynamo-legacy:placeholder"),
             0,
             token_hash.to_string(),
-            Utc::now() + chrono::Duration::hours(24),
-            Utc::now(),
+            Timestamp::now() + SignedDuration::from_hours(24),
+            Timestamp::now(),
             None,
         );
         session.family_id = String::new();
@@ -5192,7 +5194,7 @@ mod tests {
             other => panic!("the stored legacy row must resolve Live, got {other:?}"),
         }
 
-        let base = Utc::now();
+        let base = Timestamp::now();
         let new_family = session_contract::fixture_family_id("dynamo-legacy:new-fam");
         assert!(is_valid_family_id(&new_family));
         if let RefreshResolution::Live(legacy) = &live {
@@ -5201,7 +5203,7 @@ mod tests {
                 family_id: new_family.clone(),
                 generation: 0,
                 rotated_at: None,
-                expires_at: base + chrono::Duration::hours(24),
+                expires_at: base + SignedDuration::from_hours(24),
                 created_at: base,
                 ..legacy.clone()
             };
@@ -5259,13 +5261,13 @@ mod tests {
         let legacy_hash = session_contract::fixture_hash("dynamo-legacy:cas-failure");
         seed_legacy_session(&client, table_name, &legacy_hash, "usr_legacy").await;
 
-        let base = Utc::now();
+        let base = Timestamp::now();
         let replacement = Session {
             refresh_token_hash: Secret::new(format!("{legacy_hash}-next")),
             family_id: session_contract::fixture_family_id("dynamo-legacy:cas-fam"),
             user_id: "usr_legacy".to_string(),
             provider: "google".to_string(),
-            expires_at: base + chrono::Duration::hours(24),
+            expires_at: base + SignedDuration::from_hours(24),
             rotated_at: None,
             device_id: None,
             user_agent: None,

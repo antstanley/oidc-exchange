@@ -6,7 +6,7 @@ use crate::domain::{
     AuthCodeConsumeResult, AuthTransaction, AuthTxDecisionResult, AuthorizationCode, NewUser,
     RefreshResolution, Session, SessionKind, User, UserPage, UserPatch,
 };
-use chrono::{DateTime, Utc};
+use crate::time::Timestamp;
 
 use crate::error::Result;
 use crate::secret::Secret;
@@ -199,7 +199,7 @@ pub trait SessionRepository: Send + Sync {
     async fn list_live_sessions(
         &self,
         user_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         limit: usize,
     ) -> Result<Vec<Session>>;
 
@@ -235,7 +235,7 @@ pub trait SessionRepository: Send + Sync {
     /// `key` must be a namespaced digest (`"nonce:<sha256hex>"` or
     /// `"assertion:<provider>:[d:]<sha256hex>"`) — storage never holds raw nonce or raw
     /// assertion material.
-    async fn put_single_use(&self, key: &str, expires_at: DateTime<Utc>) -> Result<bool>;
+    async fn put_single_use(&self, key: &str, expires_at: Timestamp) -> Result<bool>;
 
     /// Atomically burn a single-use key: remove-and-report.
     ///
@@ -273,7 +273,7 @@ pub trait SessionRepository: Send + Sync {
         &self,
         tx_id: &str,
         upstream_state_hash: &Secret<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<AuthTransaction>>;
 
     /// Atomically move an `Exchanging` transaction to `AwaitingConsent`
@@ -292,8 +292,8 @@ pub trait SessionRepository: Send + Sync {
         email: Option<&str>,
         display_name: Option<&str>,
         nonce_hash: &Secret<String>,
-        expires_at: DateTime<Utc>,
-        now: DateTime<Utc>,
+        expires_at: Timestamp,
+        now: Timestamp,
     ) -> Result<bool>;
 
     /// Strongly consistent read of a transaction for the consent UI: `Some`
@@ -303,7 +303,7 @@ pub trait SessionRepository: Send + Sync {
     async fn get_auth_transaction(
         &self,
         tx_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<AuthTransaction>>;
 
     /// Approve a consent transaction (OA3, OA4, OA6). Evaluated in order:
@@ -328,7 +328,7 @@ pub trait SessionRepository: Send + Sync {
         tx_id: &str,
         nonce_hash: &Secret<String>,
         code: &AuthorizationCode,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<AuthTxDecisionResult>;
 
     /// Deny a consent transaction (OA3): the same checks, in the same order
@@ -341,7 +341,7 @@ pub trait SessionRepository: Send + Sync {
         &self,
         tx_id: &str,
         nonce_hash: &Secret<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<AuthTxDecisionResult>;
 
     /// Unconditionally delete a transaction in any state (used to abort an
@@ -367,7 +367,7 @@ pub trait SessionRepository: Send + Sync {
     async fn consume_authorization_code(
         &self,
         code_hash: &Secret<String>,
-        now: DateTime<Utc>,
-        retain_until: DateTime<Utc>,
+        now: Timestamp,
+        retain_until: Timestamp,
     ) -> Result<AuthCodeConsumeResult>;
 }

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use oidc_exchange_core::time::{SignedDuration, Timestamp};
 use tokio::sync::Mutex;
 
 use oidc_exchange_core::config::DEFAULT_REFRESH_REUSE_RETENTION;
@@ -44,7 +44,7 @@ struct MockRepositoryState {
     /// Single-use records (nonces, assertion-replay markers) keyed by their namespaced
     /// digest. Shared by every `MockRepository` clone of one instance, so claim
     /// operations are atomic exactly as against a real store.
-    single_use: HashMap<String, DateTime<Utc>>,
+    single_use: HashMap<String, Timestamp>,
     /// Retired generations retained for reuse detection, keyed by the retired
     /// hash. Written only by `rotate_refresh_token`'s atomic swap.
     retired: HashMap<String, RetiredRefreshToken>,
@@ -151,7 +151,7 @@ impl MockRepository {
         let mut state = self.state.lock().await;
         match state.retired.get_mut(token_hash) {
             Some(record) => {
-                record.retired_at -= chrono::Duration::seconds(seconds as i64);
+                record.retired_at -= SignedDuration::from_secs(seconds as i64);
                 true
             }
             None => false,
@@ -268,7 +268,7 @@ impl UserRepository for MockRepository {
             });
         }
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let id = format!("usr_{}", ulid::Ulid::generate().to_string().to_lowercase());
         let user = User {
             id: id.clone(),
@@ -311,7 +311,7 @@ impl UserRepository for MockRepository {
         if let Some(ref status) = patch.status {
             user.status = status.clone();
         }
-        user.updated_at = Utc::now();
+        user.updated_at = Timestamp::now();
         // Mirror the durable backends' version-conditional `update_user`: every successful
         // update increments `version` by exactly one, so mock-backed tests exercise the
         // same optimistic-concurrency semantics as Dynamo/Postgres/SQLite.
@@ -329,7 +329,7 @@ impl UserRepository for MockRepository {
                 detail: format!("user not found: {}", user_id),
             })?;
         user.status = UserStatus::Deleted;
-        user.updated_at = Utc::now();
+        user.updated_at = Timestamp::now();
         Ok(())
     }
 
@@ -538,7 +538,7 @@ impl SessionRepository for MockRepository {
             "rotate_refresh_token: replacement hash already exists as a retired record"
         );
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         if !legacy_row {
             // A legacy row produces no retirement record: there is no prior
             // generation to detect reuse against (the source spec's SQL
@@ -615,7 +615,7 @@ impl SessionRepository for MockRepository {
     async fn list_live_sessions(
         &self,
         user_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         limit: usize,
     ) -> Result<Vec<Session>> {
         let state = self.state.lock().await;
@@ -632,7 +632,7 @@ impl SessionRepository for MockRepository {
 
     async fn count_active_sessions(&self) -> Result<u64> {
         let state = self.state.lock().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let count = state
             .sessions
             .values()
@@ -712,7 +712,7 @@ impl SessionRepository for MockRepository {
     /// covers both, mirroring the SQL adapters' two-table sweep.
     async fn cleanup_expired_sessions(&self) -> Result<u64> {
         let mut state = self.state.lock().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let sessions_before = state.sessions.len();
         state.sessions.retain(|_, s| s.expires_at > now);
@@ -747,7 +747,7 @@ impl SessionRepository for MockRepository {
         Ok(sessions_removed + retired_removed + single_use_removed + tx_removed + codes_removed)
     }
 
-    async fn put_single_use(&self, key: &str, expires_at: DateTime<Utc>) -> Result<bool> {
+    async fn put_single_use(&self, key: &str, expires_at: Timestamp) -> Result<bool> {
         assert!(!key.is_empty(), "single-use key must be non-empty");
 
         let mut state = self.state.lock().await;
@@ -755,7 +755,7 @@ impl SessionRepository for MockRepository {
         if state
             .single_use
             .get(key)
-            .is_some_and(|live_expires_at| *live_expires_at > Utc::now())
+            .is_some_and(|live_expires_at| *live_expires_at > Timestamp::now())
         {
             return Ok(false);
         }
@@ -768,7 +768,7 @@ impl SessionRepository for MockRepository {
 
         let mut state = self.state.lock().await;
         match state.single_use.remove(key) {
-            Some(expires_at) if expires_at > Utc::now() => Ok(true),
+            Some(expires_at) if expires_at > Timestamp::now() => Ok(true),
             // Absent, already-burned, and expired are indistinguishable: all report false.
             _ => Ok(false),
         }
@@ -794,7 +794,7 @@ impl SessionRepository for MockRepository {
         &self,
         tx_id: &str,
         upstream_state_hash: &Secret<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<AuthTransaction>> {
         let mut state = self.state.lock().await;
         match state.auth_transactions.get_mut(tx_id) {
@@ -817,8 +817,8 @@ impl SessionRepository for MockRepository {
         email: Option<&str>,
         display_name: Option<&str>,
         nonce_hash: &Secret<String>,
-        expires_at: DateTime<Utc>,
-        now: DateTime<Utc>,
+        expires_at: Timestamp,
+        now: Timestamp,
     ) -> Result<bool> {
         let mut state = self.state.lock().await;
         match state.auth_transactions.get_mut(tx_id) {
@@ -838,7 +838,7 @@ impl SessionRepository for MockRepository {
     async fn get_auth_transaction(
         &self,
         tx_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<AuthTransaction>> {
         let state = self.state.lock().await;
         Ok(state
@@ -853,7 +853,7 @@ impl SessionRepository for MockRepository {
         tx_id: &str,
         nonce_hash: &Secret<String>,
         code: &AuthorizationCode,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<AuthTxDecisionResult> {
         let mut state = self.state.lock().await;
         if let Some(refusal) =
@@ -881,7 +881,7 @@ impl SessionRepository for MockRepository {
         &self,
         tx_id: &str,
         nonce_hash: &Secret<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<AuthTxDecisionResult> {
         let mut state = self.state.lock().await;
         if let Some(refusal) =
@@ -904,8 +904,8 @@ impl SessionRepository for MockRepository {
     async fn consume_authorization_code(
         &self,
         code_hash: &Secret<String>,
-        now: DateTime<Utc>,
-        retain_until: DateTime<Utc>,
+        now: Timestamp,
+        retain_until: Timestamp,
     ) -> Result<AuthCodeConsumeResult> {
         let mut state = self.state.lock().await;
         let Some(code) = state.auth_codes.get_mut(code_hash.expose()) else {
@@ -936,7 +936,7 @@ fn decide_auth_transaction(
     transactions: &HashMap<String, AuthTransaction>,
     tx_id: &str,
     nonce_hash: &Secret<String>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<AuthTxDecisionResult> {
     let Some(tx) = transactions
         .get(tx_id)
@@ -1451,7 +1451,7 @@ impl MockIdentityProvider {
         raw.insert("jti".to_string(), json!(ulid::Ulid::generate().to_string()));
         raw.insert(
             "exp".to_string(),
-            json!(chrono::Utc::now().timestamp() + MOCK_DEFAULT_ASSERTION_TTL_SECS as i64),
+            json!(Timestamp::now().as_second() + MOCK_DEFAULT_ASSERTION_TTL_SECS as i64),
         );
         raw
     }
@@ -1705,7 +1705,7 @@ impl ClientResolver for MockClientResolver {
 pub mod single_use_conformance {
     use std::sync::Arc;
 
-    use chrono::{Duration, Utc};
+    use oidc_exchange_core::time::{SignedDuration, Timestamp};
 
     use oidc_exchange_core::ports::SessionRepository;
 
@@ -1731,7 +1731,7 @@ pub mod single_use_conformance {
     /// same key loses (`false`) while the original expiry stays intact.
     pub async fn first_claim_wins_duplicate_loses(repo: &dyn SessionRepository) {
         let key = scenario_key("first_dup");
-        let expires_at = Utc::now() + Duration::minutes(10);
+        let expires_at = Timestamp::now() + SignedDuration::from_mins(10);
 
         let first = repo
             .put_single_use(&key, expires_at)
@@ -1740,7 +1740,7 @@ pub mod single_use_conformance {
         assert!(first, "the very first claim of a key must report success");
 
         let duplicate = repo
-            .put_single_use(&key, Utc::now() + Duration::hours(1))
+            .put_single_use(&key, Timestamp::now() + SignedDuration::from_hours(1))
             .await
             .expect("a duplicate claim must not be an error");
         assert!(
@@ -1766,7 +1766,7 @@ pub mod single_use_conformance {
         let absent = scenario_key("consume_absent");
 
         let claimed = repo
-            .put_single_use(&key, Utc::now() + Duration::minutes(5))
+            .put_single_use(&key, Timestamp::now() + SignedDuration::from_mins(5))
             .await
             .expect("claim before consume");
         assert!(claimed, "setup claim must succeed");
@@ -1793,7 +1793,10 @@ pub mod single_use_conformance {
         let key = scenario_key("expiry");
 
         let claimed = repo
-            .put_single_use(&key, Utc::now() + Duration::seconds(SHORT_TTL_SECONDS))
+            .put_single_use(
+                &key,
+                Timestamp::now() + SignedDuration::from_secs(SHORT_TTL_SECONDS),
+            )
             .await
             .expect("claim with short TTL");
         assert!(claimed, "setup claim must succeed");
@@ -1807,7 +1810,7 @@ pub mod single_use_conformance {
         );
 
         let reclaimed = repo
-            .put_single_use(&key, Utc::now() + Duration::minutes(5))
+            .put_single_use(&key, Timestamp::now() + SignedDuration::from_mins(5))
             .await
             .expect("reclaim after expiry");
         assert!(
@@ -1819,7 +1822,7 @@ pub mod single_use_conformance {
     /// N concurrent `put_single_use` calls for one key produce exactly one success.
     pub async fn concurrent_put_has_exactly_one_winner(repo: Arc<dyn SessionRepository>) {
         let key = scenario_key("race_put");
-        let expires_at = Utc::now() + Duration::minutes(5);
+        let expires_at = Timestamp::now() + SignedDuration::from_mins(5);
 
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..8 {
@@ -1846,7 +1849,7 @@ pub mod single_use_conformance {
     pub async fn concurrent_take_has_exactly_one_winner(repo: Arc<dyn SessionRepository>) {
         let key = scenario_key("race_take");
         let claimed = repo
-            .put_single_use(&key, Utc::now() + Duration::minutes(5))
+            .put_single_use(&key, Timestamp::now() + SignedDuration::from_mins(5))
             .await
             .expect("setup claim");
         assert!(claimed, "setup claim must succeed");
@@ -1885,21 +1888,22 @@ pub mod single_use_conformance {
     pub async fn cleanup_sweeps_expired_single_use_records(repo: &dyn SessionRepository) {
         use oidc_exchange_core::domain::Session;
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let expired_record = scenario_key("cleanup_dead");
         let live_record = scenario_key("cleanup_live");
 
         // Setup claims: one record already past its expiry, one alive. Writing an
         // already-expired record is legal storage state (it simply reads as absent).
-        let setup_expired = repo.put_single_use(&expired_record, now - Duration::minutes(1));
+        let setup_expired =
+            repo.put_single_use(&expired_record, now - SignedDuration::from_mins(1));
         let setup_live = repo.put_single_use(
             &live_record,
-            now + Duration::seconds(SHORT_TTL_SECONDS * 60),
+            now + SignedDuration::from_secs(SHORT_TTL_SECONDS * 60),
         );
         let _ = tokio::join!(setup_expired, setup_live);
 
         // One expired and one live session alongside them.
-        let make_session = |hash: &str, expires_at: chrono::DateTime<Utc>| Session {
+        let make_session = |hash: &str, expires_at: Timestamp| Session {
             user_id: CLEANUP_USER.to_string(),
             family_id: oidc_exchange_core::domain::new_family_id(),
             generation: 0,
@@ -1921,13 +1925,16 @@ pub mod single_use_conformance {
 
         repo.store_refresh_token(&make_session(
             "su_cleanup_expired",
-            now - Duration::hours(1),
+            now - SignedDuration::from_hours(1),
         ))
         .await
         .expect("store expired session");
-        repo.store_refresh_token(&make_session("su_cleanup_live", now + Duration::hours(1)))
-            .await
-            .expect("store live session");
+        repo.store_refresh_token(&make_session(
+            "su_cleanup_live",
+            now + SignedDuration::from_hours(1),
+        ))
+        .await
+        .expect("store live session");
 
         let removed = repo
             .cleanup_expired_sessions()
@@ -1972,6 +1979,7 @@ mod tests {
     };
     use oidc_exchange_core::error::Error;
     use oidc_exchange_core::ports::{SessionRepository, UserRepository};
+    use oidc_exchange_core::time::{SignedDuration, Timestamp};
 
     fn make_new_user(external_id: &str, provider: &str) -> NewUser {
         NewUser {
@@ -1996,14 +2004,14 @@ mod tests {
             26,
             "fixture family suffix must be a full ULID-length string"
         );
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         oidc_exchange_core::domain::Session {
             user_id: user_id.to_string(),
             refresh_token_hash: oidc_exchange_core::secret::Secret::new(hash.to_string()),
             family_id: format!("fam_{family_suffix}"),
             generation,
             provider: "mock".to_string(),
-            expires_at: now + chrono::Duration::hours(24),
+            expires_at: now + SignedDuration::from_hours(24),
             rotated_at: (generation > 0).then_some(now),
             device_id: None,
             user_agent: None,
@@ -2445,7 +2453,7 @@ mod tests {
         // An already-expired session (written directly; store_refresh_token on
         // the mock does not police expiry) must be swept and counted.
         let mut expired = session_fixture("usr_sweep", "hash_expired", FAMILY_A, 0);
-        expired.expires_at = chrono::Utc::now() - chrono::Duration::hours(1);
+        expired.expires_at = Timestamp::now() - SignedDuration::from_hours(1);
         repo.store_refresh_token(&expired)
             .await
             .expect("store expired");
@@ -2484,8 +2492,8 @@ mod tests {
             family_id: format!("fam_{FAMILY_A}"),
             user_id: "usr_x".to_string(),
             successor_hash: "hash_successor".to_string(),
-            retired_at: chrono::Utc::now(),
-            expires_at: chrono::Utc::now() + chrono::Duration::hours(24),
+            retired_at: Timestamp::now(),
+            expires_at: Timestamp::now() + SignedDuration::from_hours(24),
             session_kind: Default::default(),
         };
         let debug = format!("{record:?}");
@@ -2571,7 +2579,7 @@ mod tests {
     async fn single_use_duplicate_put_preserves_original_expiry() {
         let repo = MockRepository::new();
         let key = "nonce:expiry_guard";
-        let winner_expiry = chrono::Utc::now() + chrono::Duration::minutes(10);
+        let winner_expiry = Timestamp::now() + SignedDuration::from_mins(10);
 
         let first = repo
             .put_single_use(key, winner_expiry)
@@ -2579,7 +2587,7 @@ mod tests {
             .expect("first");
         assert!(first);
         let loser = repo
-            .put_single_use(key, chrono::Utc::now() + chrono::Duration::hours(24))
+            .put_single_use(key, Timestamp::now() + SignedDuration::from_hours(24))
             .await
             .expect("duplicate claim is not an error");
         assert!(!loser, "the duplicate must lose");
