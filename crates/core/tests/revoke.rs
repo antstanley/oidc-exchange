@@ -1,3 +1,4 @@
+use oidc_exchange_core::time::Timestamp;
 use std::collections::HashMap;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -364,7 +365,7 @@ async fn revoke_forged_access_token_does_not_revoke_sessions() {
 
     // Craft a well-shaped access token (correct header, full claims) with an
     // invalid signature, so the rejection is attributable to verification.
-    let now = chrono::Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let header_json = serde_json::json!({
         "alg": "EdDSA",
         "typ": "at+jwt",
@@ -601,7 +602,7 @@ async fn revoke_claim_and_header_negatives_revoke_nothing_and_emit_one_failure_e
     // the baseline so event counts below are scoped to what `revoke` adds.
     let baseline = audit_clone.events().await.len();
 
-    let now = chrono::Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let good_header: serde_json::Value =
         serde_json::json!({"alg": "EdDSA", "typ": "at+jwt", "kid": "test-key-1"});
     let good_claims = || {

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use chrono::{DateTime, Utc};
+use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -19,7 +19,8 @@ use crate::domain::OperatorPrincipal;
 pub struct AuditEvent {
     /// ULID
     pub id: String,
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "crate::time::serde_rfc3339")]
+    pub timestamp: Timestamp,
     pub severity: AuditSeverity,
     pub event_type: AuditEventType,
     /// User id if known — the subject of the action.
@@ -363,7 +364,7 @@ impl SecurityEvent {
     ) -> AuditEvent {
         AuditEvent {
             id: ulid::Ulid::generate().to_string(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             severity: self.severity(),
             event_type: self.event_type(),
             actor,

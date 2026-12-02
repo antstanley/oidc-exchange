@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::Utc;
+use oidc_exchange_core::time::Timestamp;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -41,7 +41,7 @@ fn unique_jti() -> String {
 /// out (inside the default 1h ceiling) and a fresh `jti`.
 fn base_raw() -> HashMap<String, Value> {
     let mut raw = HashMap::new();
-    raw.insert("exp".to_string(), json!(Utc::now().timestamp() + 600));
+    raw.insert("exp".to_string(), json!(Timestamp::now().as_second() + 600));
     raw.insert("jti".to_string(), json!(unique_jti()));
     raw.insert("sub".to_string(), json!("binding-subject"));
     raw
@@ -225,7 +225,7 @@ async fn mint_nonce_stores_only_the_digest_key() {
         "key is nonce:<sha256hex>"
     );
     assert!(
-        record.expires_at > Utc::now(),
+        record.expires_at > Timestamp::now(),
         "the stored record must still be live after minting"
     );
 }
@@ -281,7 +281,7 @@ async fn precreate_binding_user(repo: &MockRepository) {
 /// rejections are audited naming their control.
 #[tokio::test]
 async fn direct_grant_succeeds_once_then_rejects_replay() {
-    let exp = Utc::now().timestamp() + 600;
+    let exp = Timestamp::now().as_second() + 600;
     let jti = unique_jti(); // pinned: this test knows the exact jti
 
     let repo = MockRepository::new();
@@ -335,7 +335,7 @@ async fn direct_grant_succeeds_once_then_rejects_replay() {
         .await
         .expect("marker persists after first use");
     assert_eq!(
-        marker.expires_at.timestamp(),
+        marker.expires_at.as_second(),
         exp,
         "the marker expires at the assertion's own exp"
     );
@@ -478,7 +478,10 @@ async fn lifetime_ceiling_rejects_long_remaining_lifetime() {
     let nonce = mint_nonce_over(&repo).await;
 
     let mut over = base_raw();
-    over.insert("exp".to_string(), json!(Utc::now().timestamp() + 7200)); // 2h > 1h
+    over.insert(
+        "exp".to_string(),
+        json!(Timestamp::now().as_second() + 7200),
+    ); // 2h > 1h
     over.insert("nonce".to_string(), json!(nonce.clone()));
     let provider = MockIdentityProvider::new(PROVIDER_ID);
     provider.set_claims(claims_for("RS256", over)).await;
@@ -493,7 +496,10 @@ async fn lifetime_ceiling_rejects_long_remaining_lifetime() {
     // Negative space: fifty minutes to live passes the same one-hour ceiling.
     let nonce = mint_nonce_over(&repo).await;
     let mut under = base_raw();
-    under.insert("exp".to_string(), json!(Utc::now().timestamp() + 3000));
+    under.insert(
+        "exp".to_string(),
+        json!(Timestamp::now().as_second() + 3000),
+    );
     under.insert("nonce".to_string(), json!(nonce));
     let provider = MockIdentityProvider::new(PROVIDER_ID);
     provider.set_claims(claims_for("RS256", under)).await;
@@ -521,7 +527,10 @@ async fn lifetime_control_refuses_assertions_whose_exp_has_passed() {
         let nonce = mint_nonce_over(&repo).await;
 
         let mut raw = HashMap::new();
-        raw.insert("exp".to_string(), json!(Utc::now().timestamp() + offset));
+        raw.insert(
+            "exp".to_string(),
+            json!(Timestamp::now().as_second() + offset),
+        );
         raw.insert("jti".to_string(), json!(jti.clone()));
         raw.insert("sub".to_string(), json!("binding-subject"));
         raw.insert("nonce".to_string(), json!(nonce.clone()));
@@ -796,7 +805,7 @@ async fn code_path_binds_without_nonce_and_detects_replays() {
     assert!(
         repo.get_single_use_record(&nonce_key(&untouched_nonce))
             .await
-            .is_some_and(|record| record.expires_at > Utc::now()),
+            .is_some_and(|record| record.expires_at > Timestamp::now()),
         "the code path must not burn nonces"
     );
 
@@ -898,7 +907,7 @@ impl SessionRepository for SingleUseFailRepo {
     async fn list_live_sessions(
         &self,
         user_id: &str,
-        now: chrono::DateTime<chrono::Utc>,
+        now: Timestamp,
         limit: usize,
     ) -> oidc_exchange_core::error::Result<Vec<oidc_exchange_core::domain::Session>> {
         self.inner.list_live_sessions(user_id, now, limit).await
@@ -911,7 +920,7 @@ impl SessionRepository for SingleUseFailRepo {
         self.inner.cleanup_expired_sessions().await
     }
 
-    async fn put_single_use(&self, key: &str, expires_at: chrono::DateTime<Utc>) -> Result<bool> {
+    async fn put_single_use(&self, key: &str, expires_at: Timestamp) -> Result<bool> {
         if self.fail_put.load(Ordering::SeqCst) {
             return Err(Error::StoreError {
                 detail: "simulated put failure".to_string(),
@@ -938,7 +947,7 @@ impl SessionRepository for SingleUseFailRepo {
         &self,
         tx_id: &str,
         upstream_state_hash: &oidc_exchange_core::secret::Secret<String>,
-        now: chrono::DateTime<chrono::Utc>,
+        now: Timestamp,
     ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
     {
         self.inner
@@ -952,8 +961,8 @@ impl SessionRepository for SingleUseFailRepo {
         email: Option<&str>,
         display_name: Option<&str>,
         nonce_hash: &oidc_exchange_core::secret::Secret<String>,
-        expires_at: chrono::DateTime<chrono::Utc>,
-        now: chrono::DateTime<chrono::Utc>,
+        expires_at: Timestamp,
+        now: Timestamp,
     ) -> oidc_exchange_core::error::Result<bool> {
         self.inner
             .set_auth_transaction_awaiting_consent(
@@ -970,7 +979,7 @@ impl SessionRepository for SingleUseFailRepo {
     async fn get_auth_transaction(
         &self,
         tx_id: &str,
-        now: chrono::DateTime<chrono::Utc>,
+        now: Timestamp,
     ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
     {
         self.inner.get_auth_transaction(tx_id, now).await
@@ -980,7 +989,7 @@ impl SessionRepository for SingleUseFailRepo {
         tx_id: &str,
         nonce_hash: &oidc_exchange_core::secret::Secret<String>,
         code: &oidc_exchange_core::domain::AuthorizationCode,
-        now: chrono::DateTime<chrono::Utc>,
+        now: Timestamp,
     ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult> {
         self.inner
             .approve_auth_transaction(tx_id, nonce_hash, code, now)
@@ -990,7 +999,7 @@ impl SessionRepository for SingleUseFailRepo {
         &self,
         tx_id: &str,
         nonce_hash: &oidc_exchange_core::secret::Secret<String>,
-        now: chrono::DateTime<chrono::Utc>,
+        now: Timestamp,
     ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult> {
         self.inner
             .deny_auth_transaction(tx_id, nonce_hash, now)
@@ -1002,8 +1011,8 @@ impl SessionRepository for SingleUseFailRepo {
     async fn consume_authorization_code(
         &self,
         code_hash: &oidc_exchange_core::secret::Secret<String>,
-        now: chrono::DateTime<chrono::Utc>,
-        retain_until: chrono::DateTime<chrono::Utc>,
+        now: Timestamp,
+        retain_until: Timestamp,
     ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthCodeConsumeResult> {
         self.inner
             .consume_authorization_code(code_hash, now, retain_until)

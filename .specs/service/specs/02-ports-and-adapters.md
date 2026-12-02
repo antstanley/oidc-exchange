@@ -56,10 +56,10 @@ async fn update_session_scopes(
     expected_scopes: &[String],
     new_scopes: &[String],
 ) -> Result<bool>;
-async fn list_live_sessions(&self, user_id: &str, now: DateTime<Utc>, limit: usize) -> Result<Vec<Session>>;
+async fn list_live_sessions(&self, user_id: &str, now: Timestamp, limit: usize) -> Result<Vec<Session>>;
 async fn count_active_sessions(&self) -> Result<u64>;
 async fn cleanup_expired_sessions(&self) -> Result<u64>;  // returns rows deleted
-async fn put_single_use(&self, key: &str, expires_at: DateTime<Utc>) -> Result<bool>;
+async fn put_single_use(&self, key: &str, expires_at: Timestamp) -> Result<bool>;
 async fn take_single_use(&self, key: &str) -> Result<bool>;
 ```
 
@@ -69,9 +69,9 @@ pub enum RefreshResolution {
     Live(Session),
     /// The hash is retired and the successor it names is still the family's
     /// live generation. `live` is that successor.
-    Superseded { live: Session, retired_at: DateTime<Utc> },
+    Superseded { live: Session, retired_at: Timestamp },
     /// The hash is retired and its successor is no longer live.
-    Retired { family_id: String, user_id: String, retired_at: DateTime<Utc> },
+    Retired { family_id: String, user_id: String, retired_at: Timestamp },
     /// No live generation and no retained retirement record matches.
     Unknown,
 }
@@ -132,7 +132,7 @@ async fn claim_auth_transaction_for_callback(
     &self,
     tx_id: &str,
     upstream_state_hash: &Secret<String>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Option<AuthTransaction>>;
 async fn set_auth_transaction_awaiting_consent(
     &self,
@@ -141,29 +141,29 @@ async fn set_auth_transaction_awaiting_consent(
     email: Option<&str>,
     display_name: Option<&str>,
     nonce_hash: &Secret<String>,
-    expires_at: DateTime<Utc>,
-    now: DateTime<Utc>,
+    expires_at: Timestamp,
+    now: Timestamp,
 ) -> Result<bool>;
-async fn get_auth_transaction(&self, tx_id: &str, now: DateTime<Utc>) -> Result<Option<AuthTransaction>>;
+async fn get_auth_transaction(&self, tx_id: &str, now: Timestamp) -> Result<Option<AuthTransaction>>;
 async fn approve_auth_transaction(
     &self,
     tx_id: &str,
     nonce_hash: &Secret<String>,
     code: &AuthorizationCode,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<AuthTxDecisionResult>;
 async fn deny_auth_transaction(
     &self,
     tx_id: &str,
     nonce_hash: &Secret<String>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<AuthTxDecisionResult>;
 async fn delete_auth_transaction(&self, tx_id: &str) -> Result<()>;
 async fn consume_authorization_code(
     &self,
     code_hash: &Secret<String>,
-    now: DateTime<Utc>,
-    retain_until: DateTime<Utc>,
+    now: Timestamp,
+    retain_until: Timestamp,
 ) -> Result<AuthCodeConsumeResult>;
 ```
 

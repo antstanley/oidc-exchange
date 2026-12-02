@@ -12,9 +12,9 @@
 //! survive `encodeURIComponent` round-trips and never carry structural
 //! characters that could confuse a query string.
 
+use crate::time::{Rfc3339, Timestamp};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -24,7 +24,7 @@ use crate::error::{Error, Result};
 /// page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeysetCursor {
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub id: String,
 }
 
@@ -37,7 +37,7 @@ struct KeysetCursorWire {
 }
 
 impl KeysetCursor {
-    pub fn new(created_at: DateTime<Utc>, id: impl Into<String>) -> Self {
+    pub fn new(created_at: Timestamp, id: impl Into<String>) -> Self {
         Self {
             created_at,
             id: id.into(),
@@ -99,7 +99,7 @@ impl KeysetCursor {
         }
         let created_at = wire
             .c
-            .parse::<DateTime<Utc>>()
+            .parse::<Timestamp>()
             .map_err(|_| Error::InvalidRequest {
                 reason: "cursor is not a valid opaque token".to_string(),
             })?;
@@ -116,7 +116,7 @@ mod tests {
 
     fn sample_cursor() -> KeysetCursor {
         KeysetCursor::new(
-            "2026-08-05T12:34:56.789Z".parse::<DateTime<Utc>>().unwrap(),
+            "2026-08-05T12:34:56.789Z".parse::<Timestamp>().unwrap(),
             "usr_01abc",
         )
     }
@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn encode_rejects_empty_id() {
-        let cursor = KeysetCursor::new(Utc::now(), "");
+        let cursor = KeysetCursor::new(Timestamp::now(), "");
         let result = std::panic::catch_unwind(|| cursor.encode());
         assert!(result.is_err(), "an empty-id cursor is a programmer error");
     }

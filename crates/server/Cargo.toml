@@ -43,7 +43,6 @@ async-trait.workspace = true
 base64.workspace = true
 sha2.workspace = true
 tempfile = "3"
-chrono.workspace = true
 # The end-to-end leak-oracle suite mounts a real OIDC adapter against a mock upstream
 # and implements failing IdentityProviders, so it needs the trait's macro + wiremock.
 wiremock = "0.6"

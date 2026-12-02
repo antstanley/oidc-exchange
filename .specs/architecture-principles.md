@@ -28,7 +28,7 @@ transport differs.
 The Rust workspace is a strict ports-and-adapters (hexagonal) design.
 
 - **Core** (`crates/core`) holds the domain model, the port traits, and the service
-  orchestration. It depends only on `serde`, `thiserror`, `async-trait`, `chrono`,
+  orchestration. It depends only on `serde`, `thiserror`, `async-trait`, `jiff`,
   `tracing`, `ulid`, and crypto/encoding helpers. It has **zero** knowledge of AWS, HTTP,
   SQL, or any concrete infrastructure.
 - **Adapters** (`crates/adapters`) and **providers** (`crates/providers`) implement the

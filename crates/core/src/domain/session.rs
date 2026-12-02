@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use crate::time::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::secret::Secret;
@@ -272,8 +272,10 @@ pub struct SessionSummary {
     pub ip_address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<SessionLocation>,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "crate::time::serde_rfc3339")]
+    pub created_at: Timestamp,
+    #[serde(with = "crate::time::serde_rfc3339")]
+    pub expires_at: Timestamp,
 }
 
 /// Derive the opaque session id for a family: `ses_` + unpadded base64url of
@@ -344,13 +346,15 @@ pub struct Session {
     pub generation: u32,
     pub provider: String,
     /// Absolute family deadline; set at exchange and never moved by rotation.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "crate::time::serde_rfc3339")]
+    pub expires_at: Timestamp,
     /// When this generation was issued; `None` at generation 0.
     ///
     /// `#[serde(default)]` mirrors the nullable `rotated_at` column for
     /// pre-rotation rows, exactly as on `family_id` above.
     #[serde(default)]
-    pub rotated_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::time::serde_rfc3339::option")]
+    pub rotated_at: Option<Timestamp>,
     pub device_id: Option<String>,
     pub user_agent: Option<String>,
     pub ip_address: Option<String>,
@@ -378,7 +382,8 @@ pub struct Session {
     #[serde(default)]
     pub scopes: Vec<String>,
     /// When the family was created (not when this generation was issued).
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::time::serde_rfc3339")]
+    pub created_at: Timestamp,
 }
 
 impl Session {
@@ -417,10 +422,12 @@ pub struct RetiredRefreshToken {
     #[serde(default)]
     pub session_kind: SessionKind,
     /// When the retirement happened (the instant of its replacing rotation).
-    pub retired_at: DateTime<Utc>,
+    #[serde(with = "crate::time::serde_rfc3339")]
+    pub retired_at: Timestamp,
     /// `min(retired_at + refresh_reuse_retention, family expires_at)`; past
     /// this instant the record may be swept like any expired row.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "crate::time::serde_rfc3339")]
+    pub expires_at: Timestamp,
 }
 
 impl RetiredRefreshToken {
@@ -430,15 +437,15 @@ impl RetiredRefreshToken {
     /// mock store and each persistent adapter cannot drift apart on the one
     /// formula that bounds how long reuse stays detectable.
     pub fn retention_deadline(
-        retired_at: DateTime<Utc>,
+        retired_at: Timestamp,
         reuse_retention_secs: u64,
-        family_expires_at: DateTime<Utc>,
-    ) -> DateTime<Utc> {
+        family_expires_at: Timestamp,
+    ) -> Timestamp {
         assert!(
             reuse_retention_secs > 0,
             "reuse retention must be greater than zero"
         );
-        let by_retention = retired_at + chrono::Duration::seconds(reuse_retention_secs as i64);
+        let by_retention = retired_at + SignedDuration::from_secs(reuse_retention_secs as i64);
         if by_retention < family_expires_at {
             by_retention
         } else {
@@ -464,14 +471,14 @@ pub enum RefreshResolution {
     /// the presented hash was retired.
     Superseded {
         live: Session,
-        retired_at: DateTime<Utc>,
+        retired_at: Timestamp,
     },
     /// The hash is retired and its successor is no longer live — presenting it
     /// is reuse of an already-superseded credential.
     Retired {
         family_id: String,
         user_id: String,
-        retired_at: DateTime<Utc>,
+        retired_at: Timestamp,
     },
     /// No live generation and no retained retirement record matches the hash.
     Unknown,
@@ -597,7 +604,7 @@ mod tests {
             family_id: family_id.to_string(),
             generation: 0,
             provider: "mock".to_string(),
-            expires_at: Utc::now() + chrono::Duration::hours(1),
+            expires_at: Timestamp::now() + SignedDuration::from_hours(1),
             rotated_at: None,
             device_id: None,
             user_agent: None,
@@ -608,7 +615,7 @@ mod tests {
             client_id: None,
             client_name: None,
             scopes: Vec::new(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 
@@ -651,13 +658,13 @@ mod tests {
 
     #[test]
     fn retention_deadline_is_retention_capped_at_family_expiry() {
-        let retired_at = Utc::now();
-        let family_expires = retired_at + chrono::Duration::hours(24);
+        let retired_at = Timestamp::now();
+        let family_expires = retired_at + SignedDuration::from_hours(24);
 
         // Retention inside the family deadline: the retention deadline wins.
         assert_eq!(
             RetiredRefreshToken::retention_deadline(retired_at, 3600, family_expires),
-            retired_at + chrono::Duration::hours(1)
+            retired_at + SignedDuration::from_hours(1)
         );
 
         // Boundary: retention exactly equal to the remaining family life is
@@ -678,10 +685,10 @@ mod tests {
     #[test]
     #[should_panic(expected = "reuse retention must be greater than zero")]
     fn retention_deadline_rejects_zero_retention() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         // A zero-width window would retire and forget a generation in the
         // same instant, silently disarming reuse detection.
-        RetiredRefreshToken::retention_deadline(now, 0, now + chrono::Duration::hours(1));
+        RetiredRefreshToken::retention_deadline(now, 0, now + SignedDuration::from_hours(1));
     }
 }
 
@@ -734,9 +741,10 @@ impl std::fmt::Debug for Session {
 #[cfg(test)]
 mod debug_redaction_tests {
     use super::*;
+    use crate::time::Rfc3339;
 
     fn sample_session() -> Session {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Session {
             user_id: "usr_debug_test".to_string(),
             refresh_token_hash: Secret::new(
@@ -746,7 +754,7 @@ mod debug_redaction_tests {
             generation: 0,
             rotated_at: None,
             provider: "google".to_string(),
-            expires_at: now + chrono::Duration::hours(1),
+            expires_at: now + SignedDuration::from_hours(1),
             device_id: Some("device-1".to_string()),
             user_agent: Some("ua/1".to_string()),
             ip_address: Some("192.0.2.9".to_string()),
@@ -798,11 +806,11 @@ mod debug_redaction_tests {
             "user_id": session.user_id,
             "refresh_token_hash": HASH_SENTINEL,
             "provider": session.provider,
-            "expires_at": session.expires_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            "expires_at": session.expires_at.to_rfc3339_z(),
             "device_id": session.device_id,
             "user_agent": session.user_agent,
             "ip_address": session.ip_address,
-            "created_at": session.created_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            "created_at": session.created_at.to_rfc3339_z(),
         })
         .to_string();
         // Compare structurally rather than lexically: field order may differ, values must
@@ -826,14 +834,14 @@ mod multi_audience_tests {
     use super::*;
 
     fn session(kind: SessionKind, audience: &str) -> Session {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Session {
             user_id: "usr_x".into(),
             refresh_token_hash: Secret::new("h".repeat(64)),
             family_id: new_family_id(),
             generation: 0,
             provider: "mock".into(),
-            expires_at: now + chrono::Duration::hours(1),
+            expires_at: now + SignedDuration::from_hours(1),
             rotated_at: None,
             device_id: None,
             user_agent: None,

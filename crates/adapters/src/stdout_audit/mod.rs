@@ -68,14 +68,14 @@ fn write_line(mut writer: impl Write, line: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use oidc_exchange_core::domain::{AuditEventType, AuditOutcome, ClientAddrSource};
+    use oidc_exchange_core::time::Timestamp;
     use std::collections::HashMap;
 
     fn sample_event(severity: AuditSeverity) -> AuditEvent {
         AuditEvent {
             id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             severity,
             event_type: AuditEventType::TokenExchange,
             actor: Some("usr_abc123".to_string()),

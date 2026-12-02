@@ -4145,8 +4145,8 @@ mod stats_cache_ttl_tests {
 #[cfg(test)]
 mod postgres_bootstrap_tests {
     use super::*;
-    use chrono::{Duration, Utc};
     use oidc_exchange_core::domain::{NewUser, Session};
+    use oidc_exchange_core::time::{SignedDuration, Timestamp};
     use oidc_exchange_core::Secret;
     use uuid::Uuid;
 
@@ -4223,7 +4223,7 @@ mod postgres_bootstrap_tests {
                  the same database",
         );
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let refresh_token_hash = format!("bootstrap-test-hash-{}", Uuid::new_v4());
         let session = Session {
             user_id: created.id.clone(),
@@ -4231,7 +4231,7 @@ mod postgres_bootstrap_tests {
             family_id: oidc_exchange_core::domain::new_family_id(),
             generation: 0,
             provider: "bootstrap-test".to_string(),
-            expires_at: now + Duration::hours(1),
+            expires_at: now + SignedDuration::from_hours(1),
             rotated_at: None,
             device_id: None,
             user_agent: None,

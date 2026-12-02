@@ -1,3 +1,4 @@
+use oidc_exchange_core::time::{SignedDuration, Timestamp};
 use std::collections::HashMap;
 
 use axum::body::Body;
@@ -993,8 +994,8 @@ async fn cleanup_endpoint_sweeps_expired_rows_and_reports_the_combined_count() {
     // record (a past-expiry family rotated once, so its record inherits the
     // past family deadline).
     let base = sc::capture_base_instant();
-    let future = base + chrono::Duration::hours(2);
-    let past = base - chrono::Duration::hours(1);
+    let future = base + SignedDuration::from_hours(2);
+    let past = base - SignedDuration::from_hours(1);
 
     let live_family = sc::fixture_family_id("cleanup-endpoint:live");
     let live = sc::generation_session(
@@ -1143,13 +1144,13 @@ async fn seed_user_with_session(
         family_id: oidc_exchange_core::domain::new_family_id(),
         generation: 0,
         provider: "google".into(),
-        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        expires_at: Timestamp::now() + SignedDuration::from_hours(1),
         rotated_at: None,
         device_id: Some("device-secret-123".into()),
         user_agent: Some("agent/1".into()),
         ip_address: Some("203.0.113.9".into()),
         location: SessionLocation::new(Some("Cape Town".into()), None, Some("ZA".into())),
-        created_at: chrono::Utc::now(),
+        created_at: Timestamp::now(),
         session_kind: Default::default(),
         audience: String::new(),
         client_id: None,
@@ -1294,13 +1295,13 @@ async fn seed_extra_session(
         family_id: oidc_exchange_core::domain::new_family_id(),
         generation: 0,
         provider: "google".into(),
-        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        expires_at: Timestamp::now() + SignedDuration::from_hours(1),
         rotated_at: None,
         device_id: None,
         user_agent: None,
         ip_address: None,
         location: None,
-        created_at: chrono::Utc::now(),
+        created_at: Timestamp::now(),
         session_kind: Default::default(),
         audience: String::new(),
         client_id: None,
@@ -1455,7 +1456,7 @@ async fn revoke_one_rotated_session_removes_family_and_rejects_stale_token() {
     let gen1 = Session {
         refresh_token_hash: Secret::new("c".repeat(64)),
         generation: 1,
-        rotated_at: Some(chrono::Utc::now()),
+        rotated_at: Some(Timestamp::now()),
         ..gen0.clone()
     };
     assert!(repo
@@ -1622,7 +1623,7 @@ fn seed_extra_session_unstored(
         family_id: oidc_exchange_core::domain::new_family_id(),
         generation: 0,
         provider: "google".into(),
-        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        expires_at: Timestamp::now() + SignedDuration::from_hours(1),
         rotated_at: None,
         device_id: None,
         user_agent: None,
@@ -1633,7 +1634,7 @@ fn seed_extra_session_unstored(
         client_id: None,
         client_name: None,
         scopes: Vec::new(),
-        created_at: chrono::Utc::now(),
+        created_at: Timestamp::now(),
     }
 }
 

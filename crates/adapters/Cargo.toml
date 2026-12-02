@@ -29,12 +29,13 @@ sha2 = "0.11"
 heed = { version = "0.23", default-features = false }
 hex.workspace = true
 ulid.workspace = true
-chrono.workspace = true
+jiff.workspace = true
+jiff-sqlx.workspace = true
 fred = { version = "10", features = ["serde-json", "i-scripts"] }
 futures = "0.3"
 # Upstream authorization URL construction (query preservation + form encoding).
 url = "2"
-sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "sqlite", "chrono", "json"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "sqlite", "json"] }
 
 [dev-dependencies]
 oidc-exchange-test-utils.workspace = true

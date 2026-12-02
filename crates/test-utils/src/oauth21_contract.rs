@@ -57,7 +57,6 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use oidc_exchange_core::domain::{
     oauth21_digest, AuthCodeConsumeResult, AuthTransaction, AuthTransactionState,
     AuthTxDecisionResult, AuthorizationCode,
@@ -65,6 +64,7 @@ use oidc_exchange_core::domain::{
 use oidc_exchange_core::error::Error;
 use oidc_exchange_core::ports::SessionRepository;
 use oidc_exchange_core::secret::Secret;
+use oidc_exchange_core::time::{SignedDuration, Timestamp};
 use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 
@@ -114,12 +114,12 @@ pub const FIXTURE_OAUTH_CLIENT_ID: &str = "conformance-client";
 
 /// The current instant truncated to whole seconds, so stores that persist
 /// expiry as epoch seconds round-trip every fixture timestamp exactly.
-pub fn oauth21_base_instant() -> DateTime<Utc> {
-    DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("in-range timestamp")
+pub fn oauth21_base_instant() -> Timestamp {
+    Timestamp::from_second(Timestamp::now().as_second()).expect("in-range timestamp")
 }
 
-fn secs(n: i64) -> chrono::Duration {
-    chrono::Duration::seconds(n)
+fn secs(n: i64) -> SignedDuration {
+    SignedDuration::from_secs(n)
 }
 
 /// A well-formed `tx_` id derived deterministically from `seed`.
@@ -146,7 +146,7 @@ pub fn fixture_upstream_state(tx_id: &str) -> String {
 /// A `PendingUpstream` transaction namespaced by `tag`/`label`, created at
 /// `base` and expiring at `base + FIXTURE_TX_TTL_SECS`. Every optional
 /// client-supplied field is populated so round-trips are fully exercised.
-pub fn pending_transaction(tag: &str, label: &str, base: DateTime<Utc>) -> AuthTransaction {
+pub fn pending_transaction(tag: &str, label: &str, base: Timestamp) -> AuthTransaction {
     let tx_id = fixture_tx_id(&format!("{tag}:tx:{label}"));
     AuthTransaction {
         upstream_state_hash: oauth21_digest(&fixture_upstream_state(&tx_id)),
@@ -185,7 +185,7 @@ pub fn fixture_oauth_user_id(tag: &str) -> String {
 /// What `tx` looks like after a successful
 /// `set_auth_transaction_awaiting_consent` with the fixture arguments used by
 /// [`seed_awaiting_consent`].
-pub fn expected_awaiting(tx: &AuthTransaction, tag: &str, base: DateTime<Utc>) -> AuthTransaction {
+pub fn expected_awaiting(tx: &AuthTransaction, tag: &str, base: Timestamp) -> AuthTransaction {
     let mut expected = tx.clone();
     expected.state = AuthTransactionState::AwaitingConsent;
     expected.user_id = Some(fixture_oauth_user_id(tag));
@@ -203,7 +203,7 @@ pub async fn seed_awaiting_consent<S: SessionRepository + ?Sized>(
     repo: &S,
     tag: &str,
     label: &str,
-    base: DateTime<Utc>,
+    base: Timestamp,
 ) -> AuthTransaction {
     let tx = pending_transaction(tag, label, base);
     repo.put_auth_transaction(&tx)
@@ -235,7 +235,7 @@ pub async fn seed_awaiting_consent<S: SessionRepository + ?Sized>(
 
 /// An unconsumed authorization code for `tx`, namespaced by `seed`, created
 /// at `base`, redeemable until `base + FIXTURE_CODE_TTL_SECS`.
-pub fn fixture_code(seed: &str, tx: &AuthTransaction, base: DateTime<Utc>) -> AuthorizationCode {
+pub fn fixture_code(seed: &str, tx: &AuthTransaction, base: Timestamp) -> AuthorizationCode {
     let expires_at = base + secs(FIXTURE_CODE_TTL_SECS);
     AuthorizationCode {
         code_hash: fixture_digest(&format!("{seed}:code")),
@@ -263,7 +263,7 @@ async fn approve_ok<S: SessionRepository + ?Sized>(
     repo: &S,
     tx: &AuthTransaction,
     code: &AuthorizationCode,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) {
     let outcome = repo
         .approve_auth_transaction(&tx.tx_id, &fixture_nonce_hash(tx), code, now)

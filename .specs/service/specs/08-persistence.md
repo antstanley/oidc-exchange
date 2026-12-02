@@ -6,6 +6,19 @@ How the domain entities ([01-domain-model.md](01-domain-model.md)) are stored by
 repository adapter. The adapter-agnostic logical model is `schemas/datamodel.schema.json`; the
 DynamoDB physical layout is `schemas/dynamodb/table-design.json`.
 
+## Timestamp encoding
+
+Timestamps are `jiff::Timestamp` values. Stores that keep them as text (DynamoDB string
+attributes and GSI sort keys, SQLite `TEXT` columns, Valkey hash fields, LMDB values) write
+them through `oidc_exchange_core::time::Rfc3339::to_rfc3339`. It produces
+`2026-08-05T12:34:56.789+00:00`: a `+00:00` offset and 0, 3, 6 or 9 fractional digits. This is
+byte-for-byte the format chrono wrote before the move to jiff, so existing rows stay
+comparable. In this form, comparing two strings gives the same order as comparing the
+instants, and the SQLite range predicates and DynamoDB sort keys rely on that. Serialised
+domain types (JSON over the admin API, audit events, the binding wire) use the same digits
+with a `Z` suffix (`serde_rfc3339`). Reads accept any RFC 3339 offset. PostgreSQL stores
+`TIMESTAMPTZ` natively through `jiff-sqlx`, truncating to microseconds.
+
 ## DynamoDB (`adapters/dynamo`)
 
 Single-table design with one global secondary index (`GSI1`). Keys `pk`/`sk`, GSI keys

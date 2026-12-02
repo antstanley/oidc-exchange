@@ -2,12 +2,12 @@ use std::collections::HashMap;
 use std::future::Future;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use oidc_exchange_core::domain::{
     is_valid_family_id, AuthCodeConsumeResult, AuthTransaction, AuthTransactionState,
     AuthTxDecisionResult, AuthorizationCode, NewUser, RefreshResolution, RetiredRefreshToken,
     Session, SessionKind, User, UserPatch, UserStatus, INITIAL_USER_VERSION,
 };
+use oidc_exchange_core::time::{Rfc3339, Timestamp};
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
@@ -407,16 +407,16 @@ fn row_to_user(row: &sqlx::sqlite::SqliteRow) -> Result<User> {
         serde_json::from_str(&claims_str).map_err(|e| Error::StoreError {
             detail: format!("failed to parse claims: {e}"),
         })?;
-    let created_at: DateTime<Utc> =
+    let created_at: Timestamp =
         created_at_str
             .parse()
-            .map_err(|e: chrono::ParseError| Error::StoreError {
+            .map_err(|e: jiff::Error| Error::StoreError {
                 detail: format!("failed to parse created_at: {e}"),
             })?;
-    let updated_at: DateTime<Utc> =
+    let updated_at: Timestamp =
         updated_at_str
             .parse()
-            .map_err(|e: chrono::ParseError| Error::StoreError {
+            .map_err(|e: jiff::Error| Error::StoreError {
                 detail: format!("failed to parse updated_at: {e}"),
             })?;
 
@@ -439,16 +439,16 @@ fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> Result<Session> {
     let expires_at_str: String = row.get("expires_at");
     let created_at_str: String = row.get("created_at");
 
-    let expires_at: DateTime<Utc> =
+    let expires_at: Timestamp =
         expires_at_str
             .parse()
-            .map_err(|e: chrono::ParseError| Error::StoreError {
+            .map_err(|e: jiff::Error| Error::StoreError {
                 detail: format!("failed to parse expires_at: {e}"),
             })?;
-    let created_at: DateTime<Utc> =
+    let created_at: Timestamp =
         created_at_str
             .parse()
-            .map_err(|e: chrono::ParseError| Error::StoreError {
+            .map_err(|e: jiff::Error| Error::StoreError {
                 detail: format!("failed to parse created_at: {e}"),
             })?;
 
@@ -461,13 +461,10 @@ fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> Result<Session> {
     // writing a retirement record.
     let family_id: Option<String> = row.get("family_id");
 
-    let rotated_at: Option<DateTime<Utc>> = match row.get::<Option<String>, _>("rotated_at") {
-        Some(s) => Some(
-            s.parse()
-                .map_err(|e: chrono::ParseError| Error::StoreError {
-                    detail: format!("failed to parse rotated_at: {e}"),
-                })?,
-        ),
+    let rotated_at: Option<Timestamp> = match row.get::<Option<String>, _>("rotated_at") {
+        Some(s) => Some(s.parse().map_err(|e: jiff::Error| Error::StoreError {
+            detail: format!("failed to parse rotated_at: {e}"),
+        })?),
         None => None,
     };
 
@@ -532,12 +529,10 @@ fn decode_scopes(text: &str) -> Result<Vec<String>> {
     })
 }
 
-fn parse_rfc3339(value: &str, field: &str) -> Result<DateTime<Utc>> {
-    value
-        .parse()
-        .map_err(|e: chrono::ParseError| Error::StoreError {
-            detail: format!("failed to parse {field}: {e}"),
-        })
+fn parse_rfc3339(value: &str, field: &str) -> Result<Timestamp> {
+    value.parse().map_err(|e: jiff::Error| Error::StoreError {
+        detail: format!("failed to parse {field}: {e}"),
+    })
 }
 
 fn store_err(e: impl std::fmt::Display) -> Error {
@@ -562,7 +557,7 @@ fn decode_scope_list(text: &str, field: &str) -> Result<Vec<String>> {
     })
 }
 
-fn parse_optional_rfc3339(value: Option<String>, field: &str) -> Result<Option<DateTime<Utc>>> {
+fn parse_optional_rfc3339(value: Option<String>, field: &str) -> Result<Option<Timestamp>> {
     value.map(|v| parse_rfc3339(&v, field)).transpose()
 }
 
@@ -636,7 +631,7 @@ async fn take_consent_transaction(
     conn: &mut sqlx::SqliteConnection,
     tx_id: &str,
     nonce_hash: &Secret<String>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<std::result::Result<AuthTransaction, AuthTxDecisionResult>> {
     let row = sqlx::query(
         "DELETE FROM oauth_auth_transactions \
@@ -686,7 +681,7 @@ fn retirement_record(
     live: &Session,
     replacement: &Session,
     reuse_retention_secs: u64,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> RetiredRefreshToken {
     assert!(
         live.refresh_token_hash.expose() == live_hash,
@@ -816,7 +811,7 @@ impl UserRepository for SqliteRepository {
 
     #[instrument(skip(self, user), fields(external_id = %user.external_id, provider = %user.provider))]
     async fn create_user(&self, user: &NewUser) -> Result<User> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let id = format!("usr_{}", ulid::Ulid::generate().to_string().to_lowercase());
         let now_str = now.to_rfc3339();
         let metadata_str = "{}";
@@ -895,7 +890,7 @@ impl UserRepository for SqliteRepository {
             if let Some(ref status) = patch.status {
                 user.status = status.clone();
             }
-            user.updated_at = Utc::now();
+            user.updated_at = Timestamp::now();
             user.version += 1;
 
             let metadata_str =
@@ -1107,7 +1102,7 @@ impl SessionRepository for SqliteRepository {
         let Some(record) = self.get_retired_record(token_hash).await? else {
             return Ok(RefreshResolution::Unknown);
         };
-        if record.expires_at <= Utc::now() {
+        if record.expires_at <= Timestamp::now() {
             return Ok(RefreshResolution::Unknown);
         }
 
@@ -1214,7 +1209,7 @@ impl SessionRepository for SqliteRepository {
         }
 
         if !legacy_row {
-            let now = Utc::now();
+            let now = Timestamp::now();
             let record = retirement_record(
                 live_hash,
                 &live,
@@ -1299,7 +1294,7 @@ impl SessionRepository for SqliteRepository {
 
     #[instrument(skip(self))]
     async fn count_active_sessions(&self) -> Result<u64> {
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = Timestamp::now().to_rfc3339();
         let row = sqlx::query("SELECT COUNT(*) as count FROM sessions WHERE expires_at > ?1")
             .bind(&now_str)
             .fetch_one(&self.pool)
@@ -1316,7 +1311,7 @@ impl SessionRepository for SqliteRepository {
     async fn list_live_sessions(
         &self,
         user_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         limit: usize,
     ) -> Result<Vec<Session>> {
         // Retired generations live in their own table, so every `sessions` row
@@ -1452,7 +1447,7 @@ impl SessionRepository for SqliteRepository {
 
     #[instrument(skip(self))]
     async fn cleanup_expired_sessions(&self) -> Result<u64> {
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = Timestamp::now().to_rfc3339();
 
         // The sweep covers sessions, retirement records, expired single-use
         // records, and expired OAuth 2.1 transactions and codes alike, and
@@ -1507,7 +1502,7 @@ impl SessionRepository for SqliteRepository {
     }
 
     #[instrument(skip(self, key))]
-    async fn put_single_use(&self, key: &str, expires_at: DateTime<Utc>) -> Result<bool> {
+    async fn put_single_use(&self, key: &str, expires_at: Timestamp) -> Result<bool> {
         assert!(!key.is_empty(), "single-use key must be non-empty");
 
         // Insert-if-absent, with a live conflicting row overwritten only when it has
@@ -1521,7 +1516,7 @@ impl SessionRepository for SqliteRepository {
         )
         .bind(key)
         .bind(expires_at.to_rfc3339())
-        .bind(Utc::now().to_rfc3339())
+        .bind(Timestamp::now().to_rfc3339())
         .execute(&self.pool)
         .await
         .map_err(|e| Error::StoreError {
@@ -1540,7 +1535,7 @@ impl SessionRepository for SqliteRepository {
         let row =
             sqlx::query("DELETE FROM single_use WHERE key = ?1 AND expires_at > ?2 RETURNING 1")
                 .bind(key)
-                .bind(Utc::now().to_rfc3339())
+                .bind(Timestamp::now().to_rfc3339())
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(|e| Error::StoreError {
@@ -1613,7 +1608,7 @@ impl SessionRepository for SqliteRepository {
         &self,
         tx_id: &str,
         upstream_state_hash: &Secret<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<AuthTransaction>> {
         let row = sqlx::query(
             "UPDATE oauth_auth_transactions SET state = ?1 \
@@ -1640,8 +1635,8 @@ impl SessionRepository for SqliteRepository {
         email: Option<&str>,
         display_name: Option<&str>,
         nonce_hash: &Secret<String>,
-        expires_at: DateTime<Utc>,
-        now: DateTime<Utc>,
+        expires_at: Timestamp,
+        now: Timestamp,
     ) -> Result<bool> {
         let result = sqlx::query(
             "UPDATE oauth_auth_transactions SET state = ?1, user_id = ?2, email = ?3, \
@@ -1667,7 +1662,7 @@ impl SessionRepository for SqliteRepository {
     async fn get_auth_transaction(
         &self,
         tx_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Option<AuthTransaction>> {
         let row = sqlx::query(
             "SELECT * FROM oauth_auth_transactions \
@@ -1692,7 +1687,7 @@ impl SessionRepository for SqliteRepository {
         tx_id: &str,
         nonce_hash: &Secret<String>,
         code: &AuthorizationCode,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<AuthTxDecisionResult> {
         let scopes = encode_scope_list(&code.scopes, "scopes")?;
         let mut db_tx = self.pool.begin().await.map_err(store_err)?;
@@ -1749,7 +1744,7 @@ impl SessionRepository for SqliteRepository {
         &self,
         tx_id: &str,
         nonce_hash: &Secret<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<AuthTxDecisionResult> {
         let mut db_tx = self.pool.begin().await.map_err(store_err)?;
         match take_consent_transaction(&mut db_tx, tx_id, nonce_hash, now).await? {
@@ -1783,8 +1778,8 @@ impl SessionRepository for SqliteRepository {
     async fn consume_authorization_code(
         &self,
         code_hash: &Secret<String>,
-        now: DateTime<Utc>,
-        retain_until: DateTime<Utc>,
+        now: Timestamp,
+        retain_until: Timestamp,
     ) -> Result<AuthCodeConsumeResult> {
         let now_str = now.to_rfc3339();
         let mut db_tx = self.pool.begin().await.map_err(store_err)?;
@@ -1852,6 +1847,7 @@ impl SqliteRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oidc_exchange_core::time::SignedDuration;
 
     /// Reuse-retention window used by every test repository: one hour — short
     /// enough that deadline arithmetic stays inside a test's lifetime, and
@@ -1973,14 +1969,14 @@ mod tests {
     async fn sqlite_session_crud() {
         let repo = create_test_repo().await;
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let session = Session {
             user_id: "usr_test123".to_string(),
             refresh_token_hash: Secret::new("hash_abc123".to_string()),
             family_id: "fam_0000000000000000000000000a".to_string(),
             generation: 0,
             provider: "google".to_string(),
-            expires_at: now + chrono::Duration::hours(24),
+            expires_at: now + SignedDuration::from_hours(24),
             rotated_at: None,
             device_id: Some("device-1".to_string()),
             user_agent: Some("test-agent".to_string()),
@@ -2022,7 +2018,7 @@ mod tests {
             family_id: "fam_0000000000000000000000000b".to_string(),
             generation: 0,
             provider: "google".to_string(),
-            expires_at: now + chrono::Duration::hours(24),
+            expires_at: now + SignedDuration::from_hours(24),
             rotated_at: None,
             device_id: None,
             user_agent: None,
@@ -2133,7 +2129,7 @@ mod tests {
         .await
         .expect("create legacy users table");
 
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = Timestamp::now().to_rfc3339();
         sqlx::query(
             "INSERT INTO users (id, external_id, provider, status, created_at, updated_at) \
              VALUES (?1, ?2, ?3, 'active', ?4, ?4)",
@@ -2373,7 +2369,7 @@ mod tests {
     async fn is_unique_violation_reads_structured_code_not_message() {
         let repo = create_test_repo().await;
 
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = Timestamp::now().to_rfc3339();
         sqlx::query(
             "INSERT INTO users (id, external_id, provider, status, created_at, updated_at) \
              VALUES (?1, ?2, ?3, 'active', ?4, ?4)",
@@ -2578,8 +2574,8 @@ mod tests {
                     claims: HashMap::new(),
                     status: UserStatus::Active,
                     version: attempt_number as u64 + 1,
-                    created_at: Utc::now(),
-                    updated_at: Utc::now(),
+                    created_at: Timestamp::now(),
+                    updated_at: Timestamp::now(),
                 }))
             } else {
                 Ok(None)
@@ -2604,8 +2600,8 @@ mod tests {
     /// pre-migration schema would have written it: NULL `family_id`,
     /// generation 0, NULL `rotated_at`.
     async fn seed_legacy_session(repo: &SqliteRepository, token_hash: &str, user_id: &str) {
-        let now_str = Utc::now().to_rfc3339();
-        let expires_str = (Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+        let now_str = Timestamp::now().to_rfc3339();
+        let expires_str = (Timestamp::now() + SignedDuration::from_hours(24)).to_rfc3339();
         sqlx::query(
             "INSERT INTO sessions (refresh_token_hash, user_id, family_id, generation, provider, expires_at, rotated_at, device_id, user_agent, ip_address, created_at) \
              VALUES (?1, ?2, NULL, 0, 'google', ?3, NULL, NULL, NULL, NULL, ?4)",
@@ -2713,7 +2709,7 @@ mod tests {
         assert_eq!(legacy.generation, 0);
         assert_eq!(legacy.rotated_at, None);
 
-        let base = Utc::now();
+        let base = Timestamp::now();
         let new_family =
             oidc_exchange_test_utils::session_contract::fixture_family_id("sqlite-legacy:new-fam");
         assert!(is_valid_family_id(&new_family));
@@ -2722,7 +2718,7 @@ mod tests {
             family_id: new_family.clone(),
             generation: 0,
             rotated_at: None,
-            expires_at: base + chrono::Duration::hours(24),
+            expires_at: base + SignedDuration::from_hours(24),
             created_at: base,
             ..legacy.clone()
         };
@@ -2772,7 +2768,7 @@ mod tests {
             oidc_exchange_test_utils::session_contract::fixture_hash("sqlite-legacy:cas-failure");
         seed_legacy_session(&repo, &legacy_hash, "usr_legacy").await;
 
-        let base = Utc::now();
+        let base = Timestamp::now();
         let replacement = Session {
             refresh_token_hash: Secret::new(format!("{legacy_hash}-next")),
             family_id: oidc_exchange_test_utils::session_contract::fixture_family_id(
@@ -2780,7 +2776,7 @@ mod tests {
             ),
             user_id: "usr_legacy".to_string(),
             provider: "google".to_string(),
-            expires_at: base + chrono::Duration::hours(24),
+            expires_at: base + SignedDuration::from_hours(24),
             rotated_at: None,
             device_id: None,
             user_agent: None,
@@ -2915,8 +2911,8 @@ mod tests {
         .execute(&pool)
         .await
         .expect("create legacy sessions table");
-        let now_str = Utc::now().to_rfc3339();
-        let expires_str = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let now_str = Timestamp::now().to_rfc3339();
+        let expires_str = (Timestamp::now() + SignedDuration::from_hours(1)).to_rfc3339();
         sqlx::query(
             "INSERT INTO sessions (refresh_token_hash, user_id, provider, expires_at, created_at) \
              VALUES ('legacy-hash', 'usr_legacy', 'google', ?1, ?2)",
@@ -2965,8 +2961,8 @@ mod tests {
             ),
             0,
             "canonical-hash".to_string(),
-            Utc::now() + chrono::Duration::hours(1),
-            Utc::now(),
+            Timestamp::now() + SignedDuration::from_hours(1),
+            Timestamp::now(),
             None,
         );
         repo.store_refresh_token(&canonical)
@@ -2989,8 +2985,8 @@ mod tests {
     /// than NULL — the other pre-rotation shape `row_to_session` maps onto
     /// the empty sentinel — omitting every multi-audience column.
     async fn seed_empty_family_session(repo: &SqliteRepository, token_hash: &str, user_id: &str) {
-        let now_str = Utc::now().to_rfc3339();
-        let expires_str = (Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+        let now_str = Timestamp::now().to_rfc3339();
+        let expires_str = (Timestamp::now() + SignedDuration::from_hours(24)).to_rfc3339();
         sqlx::query(
             "INSERT INTO sessions (refresh_token_hash, user_id, family_id, generation, provider, expires_at, created_at) \
              VALUES (?1, ?2, '', 0, 'google', ?3, ?4)",
@@ -3040,8 +3036,8 @@ mod tests {
         .bind(oidc_exchange_test_utils::session_contract::fixture_family_id("sqlite-kind:legacy-fam"))
         .bind(user)
         .bind(fixture_hash("sqlite-kind:legacy-successor"))
-        .bind(Utc::now().to_rfc3339())
-        .bind((Utc::now() + chrono::Duration::hours(1)).to_rfc3339())
+        .bind(Timestamp::now().to_rfc3339())
+        .bind((Timestamp::now() + SignedDuration::from_hours(1)).to_rfc3339())
         .execute(&repo.pool)
         .await
         .expect("seed legacy retirement record");
@@ -3244,14 +3240,14 @@ mod tests {
                     .await
                     .expect("create pre-upgrade table");
             }
-            let now = Utc::now();
+            let now = Timestamp::now();
             sqlx::query(
                 "INSERT INTO sessions (refresh_token_hash, user_id, family_id, generation, provider, expires_at, created_at) \
                  VALUES (?1, 'usr_upgrade', ?2, 1, 'google', ?3, ?4)",
             )
             .bind(&legacy_live)
             .bind(&legacy_family)
-            .bind((now + chrono::Duration::hours(1)).to_rfc3339())
+            .bind((now + SignedDuration::from_hours(1)).to_rfc3339())
             .bind(now.to_rfc3339())
             .execute(&pool)
             .await
@@ -3264,7 +3260,7 @@ mod tests {
             .bind(&legacy_family)
             .bind(&legacy_live)
             .bind(now.to_rfc3339())
-            .bind((now + chrono::Duration::minutes(30)).to_rfc3339())
+            .bind((now + SignedDuration::from_mins(30)).to_rfc3339())
             .execute(&pool)
             .await
             .expect("insert pre-upgrade retirement record");
@@ -3314,7 +3310,7 @@ mod tests {
         let mut next = live.clone();
         next.refresh_token_hash = Secret::new(fixture_hash("sqlite-upgrade:next"));
         next.generation = 2;
-        next.rotated_at = Some(Utc::now());
+        next.rotated_at = Some(Timestamp::now());
         assert!(repo
             .rotate_refresh_token(&legacy_live, &next)
             .await
@@ -3366,7 +3362,7 @@ mod tests {
 
         // Force-expire everything by rewriting the timestamps in place: the
         // live generation, and the retention deadline of the retirement record.
-        let past = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        let past = (Timestamp::now() - SignedDuration::from_hours(2)).to_rfc3339();
         sqlx::query("UPDATE sessions SET expires_at = ?1 WHERE refresh_token_hash = ?2")
             .bind(past.clone())
             .bind(chain.gen1.refresh_token_hash.expose().clone())
@@ -3485,7 +3481,7 @@ mod tests {
         );
 
         // Expire only the retirement record; the successor stays live.
-        let past = (Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+        let past = (Timestamp::now() - SignedDuration::from_secs(1)).to_rfc3339();
         sqlx::query(
             "UPDATE retired_refresh_tokens SET expires_at = ?1 WHERE refresh_token_hash = ?2",
         )
@@ -3559,7 +3555,7 @@ mod tests {
 
         let key = "nonce:ddl_idempotency";
         let claimed = repo
-            .put_single_use(key, Utc::now() + chrono::Duration::minutes(5))
+            .put_single_use(key, Timestamp::now() + SignedDuration::from_mins(5))
             .await
             .expect("claim before migration replay");
         assert!(claimed);
@@ -3589,7 +3585,7 @@ mod tests {
     /// `create_user`'s clock, so ordering and `created_at` ties are
     /// deterministic in the assertions below.
     ///
-    /// The timestamp is stored through `DateTime::to_rfc3339()` — the same
+    /// The timestamp is stored through `Rfc3339::to_rfc3339()` — the same
     /// rendering `create_user` writes and the keyset predicate re-binds —
     /// because pagination compares stored text lexicographically: a row
     /// seeded in any other RFC 3339 spelling (e.g. a bare `Z` suffix) would
@@ -3601,7 +3597,7 @@ mod tests {
         created_at_rfc3339: &str,
     ) {
         let now = created_at_rfc3339
-            .parse::<DateTime<Utc>>()
+            .parse::<Timestamp>()
             .expect("seed timestamps are valid RFC 3339")
             .to_rfc3339();
         sqlx::query(

@@ -17,9 +17,9 @@
 
 use std::collections::HashMap;
 
+use crate::time::{SignedDuration, Timestamp};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::Utc;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -136,8 +136,8 @@ fn mint_secret() -> Secret<String> {
     Secret::new(URL_SAFE_NO_PAD.encode(rand::random::<[u8; OAUTH21_SECRET_BYTES]>()))
 }
 
-fn chrono_duration(duration: std::time::Duration) -> chrono::Duration {
-    chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::MAX)
+fn signed_duration(duration: std::time::Duration) -> SignedDuration {
+    SignedDuration::try_from(duration).unwrap_or(SignedDuration::MAX)
 }
 
 /// The parameters of one `GET /authorize` request.
@@ -509,7 +509,7 @@ impl AppService {
         };
 
         // ---- Phase 3: persist ----
-        let now = Utc::now();
+        let now = Timestamp::now();
         let tx_id = new_tx_id();
         let state_secret = mint_secret();
         let upstream_nonce = mint_secret();
@@ -534,7 +534,7 @@ impl AppService {
             display_name: None,
             nonce_hash: None,
             created_at: now,
-            expires_at: now + chrono_duration(self.config.oauth21.tx_ttl),
+            expires_at: now + signed_duration(self.config.oauth21.tx_ttl),
         };
         self.session_repo.put_auth_transaction(&tx).await?;
 
@@ -656,7 +656,7 @@ impl AppService {
         if !is_valid_tx_id(tx_id) {
             return Err(invalid_request("malformed state"));
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         let upstream_state_hash = oauth21_digest(state);
         let tx = self
             .session_repo
@@ -876,7 +876,7 @@ impl AppService {
         // ---- 6. Bind the browser consent cookie and transition ----
         let tx_nonce = mint_secret();
         let nonce_hash = oauth21_digest(tx_nonce.expose());
-        let now = Utc::now();
+        let now = Timestamp::now();
         let transitioned = self
             .session_repo
             .set_auth_transaction_awaiting_consent(
@@ -885,7 +885,7 @@ impl AppService {
                 user.email.as_deref(),
                 user.display_name.as_deref(),
                 &nonce_hash,
-                now + chrono_duration(self.config.oauth21.tx_ttl),
+                now + signed_duration(self.config.oauth21.tx_ttl),
                 now,
             )
             .await?;
@@ -971,7 +971,7 @@ impl AppService {
         }
         let tx = self
             .session_repo
-            .get_auth_transaction(tx_id, Utc::now())
+            .get_auth_transaction(tx_id, Timestamp::now())
             .await?
             .ok_or_else(missing)?;
         OAuthTransactionDetailsResponse::from_awaiting_consent(&tx).ok_or_else(missing)
@@ -999,7 +999,7 @@ impl AppService {
         if !is_valid_tx_id(tx_id) {
             return Err(missing());
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         let tx = self
             .session_repo
             .get_auth_transaction(tx_id, now)
@@ -1027,7 +1027,7 @@ impl AppService {
         assert!(is_valid_family_id(&family_id));
         let session_id = session_id_for_family(&family_id);
         let code = mint_secret();
-        let expires_at = now + chrono_duration(self.config.oauth21.auth_code_ttl);
+        let expires_at = now + signed_duration(self.config.oauth21.auth_code_ttl);
         let auth_code = AuthorizationCode {
             code_hash: oauth21_digest(code.expose()),
             family_id,
@@ -1120,7 +1120,7 @@ impl AppService {
         let nonce_hash = oauth21_digest(request.nonce.expose());
         let tx = match self
             .session_repo
-            .deny_auth_transaction(tx_id, &nonce_hash, Utc::now())
+            .deny_auth_transaction(tx_id, &nonce_hash, Timestamp::now())
             .await?
         {
             AuthTxDecisionResult::Applied(applied) => applied,
@@ -1196,17 +1196,17 @@ impl AppService {
         }
 
         // ---- 2. Consume ----
-        let now = Utc::now();
+        let now = Timestamp::now();
         let code_hash = oauth21_digest(request.code.expose());
         let refresh_ttl = resource.effective_refresh_token_ttl(&self.config.token);
-        let family_expires_at = now + chrono_duration(refresh_ttl);
+        let family_expires_at = now + signed_duration(refresh_ttl);
         // Never earlier than any live code's `expires_at` (port precondition).
         let retain_until = RetiredRefreshToken::retention_deadline(
             now,
             self.config.token.refresh_reuse_retention_secs(),
             family_expires_at,
         )
-        .max(now + chrono_duration(self.config.oauth21.auth_code_ttl));
+        .max(now + signed_duration(self.config.oauth21.auth_code_ttl));
         let auth_code = match self
             .session_repo
             .consume_authorization_code(&code_hash, now, retain_until)

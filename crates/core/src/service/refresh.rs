@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
+use crate::time::{SignedDuration, Timestamp};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -162,9 +162,9 @@ impl AppService {
     /// slightly-future `retired_at` (clock jitter between writer and reader)
     /// compares as inside the window, which is the safe direction: the record
     /// is brand-new, not stale.
-    fn within_grace(retired_at: DateTime<Utc>, grace_secs: u64) -> bool {
-        let window = Duration::seconds(grace_secs as i64);
-        Utc::now() - retired_at <= window
+    fn within_grace(retired_at: Timestamp, grace_secs: u64) -> bool {
+        let window = SignedDuration::from_secs(grace_secs as i64);
+        Timestamp::now() - retired_at <= window
     }
 
     /// Shared refusal path for unknown / expired / missing-user / disabled-
@@ -404,7 +404,7 @@ impl AppService {
             generation: live.generation + 1,
             provider: live.provider.clone(),
             expires_at: live.expires_at,
-            rotated_at: Some(Utc::now()),
+            rotated_at: Some(Timestamp::now()),
             device_id: live.device_id.clone(),
             user_agent: live.user_agent.clone(),
             ip_address: live.ip_address.clone(),
@@ -454,7 +454,7 @@ impl AppService {
         );
 
         // Expiry gate before any write: the family deadline is absolute.
-        if live.expires_at < Utc::now() {
+        if live.expires_at < Timestamp::now() {
             return self
                 .refuse_with_validation_failed(
                     EXPIRED_REFRESH_TOKEN_REASON,
@@ -563,7 +563,7 @@ impl AppService {
             "refresh_without_rotation: stored session must carry a hash"
         );
 
-        if session.expires_at < Utc::now() {
+        if session.expires_at < Timestamp::now() {
             return self
                 .refuse_with_validation_failed(
                     EXPIRED_REFRESH_TOKEN_REASON,

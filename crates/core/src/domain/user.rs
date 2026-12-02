@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -74,8 +74,10 @@ pub struct User {
     /// Store-managed optimistic-concurrency counter; never caller-supplied.
     /// `create_user` writes [`INITIAL_USER_VERSION`]; every `update_user` increments it.
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "crate::time::serde_rfc3339")]
+    pub created_at: Timestamp,
+    #[serde(with = "crate::time::serde_rfc3339")]
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

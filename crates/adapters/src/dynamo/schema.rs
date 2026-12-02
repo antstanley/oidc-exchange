@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
 use aws_sdk_dynamodb::types::AttributeValue;
-use chrono::{DateTime, Utc};
 use oidc_exchange_core::domain::{
     AuthTransaction, AuthTransactionState, AuthorizationCode, RetiredRefreshToken, Session,
     SessionKind, User, UserStatus, INITIAL_USER_VERSION,
 };
 use oidc_exchange_core::error::{Error, Result};
+use oidc_exchange_core::time::{Rfc3339, Timestamp};
 use oidc_exchange_core::Secret;
 
 // ---------------------------------------------------------------------------
@@ -263,7 +263,7 @@ pub fn session_to_item(session: &Session) -> HashMap<String, AttributeValue> {
     // TTL for DynamoDB automatic expiration (epoch seconds)
     item.insert(
         "ttl".to_string(),
-        AttributeValue::N(session.expires_at.timestamp().to_string()),
+        AttributeValue::N(session.expires_at.as_second().to_string()),
     );
 
     item
@@ -391,7 +391,7 @@ pub fn retired_to_item(record: &RetiredRefreshToken) -> HashMap<String, Attribut
     // TTL for DynamoDB automatic expiration (epoch seconds).
     item.insert(
         "ttl".to_string(),
-        AttributeValue::N(record.expires_at.timestamp().to_string()),
+        AttributeValue::N(record.expires_at.as_second().to_string()),
     );
 
     item
@@ -432,7 +432,7 @@ pub fn single_use_pk(key: &str) -> String {
 /// `expires_at` as epoch seconds (what the claim condition compares) and the duplicate
 /// numeric `ttl` attribute so DynamoDB's native expiry reaps the item. Storage holds
 /// only the namespaced digest and the expiry — never raw nonce/assertion material.
-pub fn single_use_to_item(key: &str, expires_at: DateTime<Utc>) -> HashMap<String, AttributeValue> {
+pub fn single_use_to_item(key: &str, expires_at: Timestamp) -> HashMap<String, AttributeValue> {
     let mut item = HashMap::new();
     item.insert("pk".to_string(), AttributeValue::S(single_use_pk(key)));
     item.insert(
@@ -441,18 +441,18 @@ pub fn single_use_to_item(key: &str, expires_at: DateTime<Utc>) -> HashMap<Strin
     );
     item.insert(
         "expires_at".to_string(),
-        AttributeValue::N(expires_at.timestamp().to_string()),
+        AttributeValue::N(expires_at.as_second().to_string()),
     );
     item.insert(
         "ttl".to_string(),
-        AttributeValue::N(expires_at.timestamp().to_string()),
+        AttributeValue::N(expires_at.as_second().to_string()),
     );
     item
 }
 
 /// Reads back the numeric `expires_at` (epoch seconds) from a returned single-use item,
 /// re-validating stored data rather than trusting it (dev-guidelines §Store read).
-pub fn item_single_use_expiry(item: &HashMap<String, AttributeValue>) -> Result<DateTime<Utc>> {
+pub fn item_single_use_expiry(item: &HashMap<String, AttributeValue>) -> Result<Timestamp> {
     let epoch = item
         .get("expires_at")
         .and_then(|v| v.as_n().ok())
@@ -464,9 +464,11 @@ pub fn item_single_use_expiry(item: &HashMap<String, AttributeValue>) -> Result<
             detail: format!("invalid expires_at epoch seconds: {e}"),
         })?;
 
-    DateTime::from_timestamp(epoch, 0).ok_or_else(|| Error::StoreError {
-        detail: format!("expires_at epoch seconds out of range: {epoch}"),
-    })
+    Timestamp::from_second(epoch)
+        .ok()
+        .ok_or_else(|| Error::StoreError {
+            detail: format!("expires_at epoch seconds out of range: {epoch}"),
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -495,8 +497,8 @@ pub fn auth_code_pk(code_hash: &str) -> String {
 /// convention), so condition expressions compare numbers rather than
 /// RFC 3339 strings. Sub-second precision is truncated, which only ever
 /// shortens a deadline.
-pub fn epoch_seconds_attribute(instant: DateTime<Utc>) -> AttributeValue {
-    AttributeValue::N(instant.timestamp().to_string())
+pub fn epoch_seconds_attribute(instant: Timestamp) -> AttributeValue {
+    AttributeValue::N(instant.as_second().to_string())
 }
 
 /// Builds the transaction item: `pk = AUTH_TX#<tx_id>`, `sk = AUTH_TX`, no GSI
@@ -690,7 +692,7 @@ pub fn item_to_auth_code(item: &HashMap<String, AttributeValue>) -> Result<Autho
 
 /// Reads a required numeric epoch-seconds attribute. Missing, non-`N`,
 /// non-integer, or unrepresentable values are store errors.
-fn get_epoch_seconds(item: &HashMap<String, AttributeValue>, key: &str) -> Result<DateTime<Utc>> {
+fn get_epoch_seconds(item: &HashMap<String, AttributeValue>, key: &str) -> Result<Timestamp> {
     let raw = item
         .get(key)
         .and_then(|v| v.as_n().ok())
@@ -700,9 +702,11 @@ fn get_epoch_seconds(item: &HashMap<String, AttributeValue>, key: &str) -> Resul
     let epoch = raw.parse::<i64>().map_err(|e| Error::StoreError {
         detail: format!("invalid {key} epoch seconds: {e}"),
     })?;
-    DateTime::from_timestamp(epoch, 0).ok_or_else(|| Error::StoreError {
-        detail: format!("{key} epoch seconds out of range: {epoch}"),
-    })
+    Timestamp::from_second(epoch)
+        .ok()
+        .ok_or_else(|| Error::StoreError {
+            detail: format!("{key} epoch seconds out of range: {epoch}"),
+        })
 }
 
 /// Reads a required `L`-of-`S` attribute. A missing attribute, a non-list,
@@ -980,8 +984,8 @@ impl UserRoster {
     }
 }
 
-fn parse_datetime(s: &str) -> Result<DateTime<Utc>> {
-    s.parse::<DateTime<Utc>>().map_err(|e| Error::StoreError {
+fn parse_datetime(s: &str) -> Result<Timestamp> {
+    s.parse::<Timestamp>().map_err(|e| Error::StoreError {
         detail: format!("invalid datetime: {e}"),
     })
 }
@@ -1012,11 +1016,11 @@ fn string_to_status(s: &str) -> Result<UserStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use oidc_exchange_core::time::{Rfc3339, SignedDuration, Timestamp};
     use std::collections::HashMap;
 
     fn sample_user() -> User {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut metadata = HashMap::new();
         metadata.insert(
             "role".to_string(),
@@ -1044,14 +1048,14 @@ mod tests {
     }
 
     fn sample_session() -> Session {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Session {
             user_id: "usr_01abc".to_string(),
             refresh_token_hash: Secret::new("sha256_deadbeef".to_string()),
             family_id: "fam_0000000000000000000000000a".to_string(),
             generation: 0,
             provider: "google".to_string(),
-            expires_at: now + chrono::Duration::hours(24),
+            expires_at: now + SignedDuration::from_hours(24),
             rotated_at: None,
             device_id: Some("device_1".to_string()),
             user_agent: Some("Mozilla/5.0".to_string()),
@@ -1083,18 +1087,18 @@ mod tests {
         assert_eq!(user.version, restored.version);
         // Datetime round-trip may lose sub-nanosecond precision, compare timestamps
         assert_eq!(
-            user.created_at.timestamp_millis(),
-            restored.created_at.timestamp_millis()
+            user.created_at.as_millisecond(),
+            restored.created_at.as_millisecond()
         );
         assert_eq!(
-            user.updated_at.timestamp_millis(),
-            restored.updated_at.timestamp_millis()
+            user.updated_at.as_millisecond(),
+            restored.updated_at.as_millisecond()
         );
     }
 
     #[test]
     fn user_round_trip_no_optional_fields() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let user = User {
             id: "usr_02xyz".to_string(),
             external_id: "apple|99999".to_string(),
@@ -1204,12 +1208,12 @@ mod tests {
         assert_eq!(session.user_agent, restored.user_agent);
         assert_eq!(session.ip_address, restored.ip_address);
         assert_eq!(
-            session.expires_at.timestamp_millis(),
-            restored.expires_at.timestamp_millis()
+            session.expires_at.as_millisecond(),
+            restored.expires_at.as_millisecond()
         );
         assert_eq!(
-            session.created_at.timestamp_millis(),
-            restored.created_at.timestamp_millis()
+            session.created_at.as_millisecond(),
+            restored.created_at.as_millisecond()
         );
     }
 
@@ -1220,7 +1224,7 @@ mod tests {
     fn session_round_trip_preserves_family_fields() {
         let mut session = sample_session();
         session.generation = 7;
-        session.rotated_at = Some(Utc::now());
+        session.rotated_at = Some(Timestamp::now());
 
         let item = session_to_item(&session);
         let restored = item_to_session(&item).expect("should parse session from item");
@@ -1228,8 +1232,8 @@ mod tests {
         assert_eq!(session.family_id, restored.family_id);
         assert_eq!(session.generation, restored.generation);
         assert_eq!(
-            session.rotated_at.map(|ts| ts.timestamp_millis()),
-            restored.rotated_at.map(|ts| ts.timestamp_millis())
+            session.rotated_at.map(|ts| ts.as_millisecond()),
+            restored.rotated_at.map(|ts| ts.as_millisecond())
         );
     }
 
@@ -1244,7 +1248,7 @@ mod tests {
         // simulate the pre-rotation record.
         let mut rotated = sample_session();
         rotated.generation = 3;
-        rotated.rotated_at = Some(Utc::now());
+        rotated.rotated_at = Some(Timestamp::now());
         let mut item = session_to_item(&rotated);
         assert!(item.remove("family_id").is_some());
         assert!(item.remove("generation").is_some());
@@ -1282,14 +1286,14 @@ mod tests {
 
     #[test]
     fn session_round_trip_no_optional_fields() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let session = Session {
             user_id: "usr_01abc".to_string(),
             refresh_token_hash: Secret::new("sha256_cafe".to_string()),
             family_id: "fam_0000000000000000000000000b".to_string(),
             generation: 0,
             provider: "atproto".to_string(),
-            expires_at: now + chrono::Duration::hours(1),
+            expires_at: now + SignedDuration::from_hours(1),
             rotated_at: None,
             device_id: None,
             user_agent: None,
@@ -1323,7 +1327,7 @@ mod tests {
             .expect("ttl should be N")
             .parse()
             .expect("ttl should be valid i64");
-        assert_eq!(ttl_val, session.expires_at.timestamp());
+        assert_eq!(ttl_val, session.expires_at.as_second());
     }
 
     #[test]
@@ -1347,14 +1351,14 @@ mod tests {
     }
 
     fn sample_retired() -> RetiredRefreshToken {
-        let now = Utc::now();
+        let now = Timestamp::now();
         RetiredRefreshToken {
             refresh_token_hash: "sha256_retired_gen0".to_string(),
             family_id: "fam_0000000000000000000000000a".to_string(),
             user_id: "usr_01abc".to_string(),
             successor_hash: "sha256_live_gen1".to_string(),
             retired_at: now,
-            expires_at: now + chrono::Duration::hours(24),
+            expires_at: now + SignedDuration::from_hours(24),
             session_kind: Default::default(),
         }
     }
@@ -1373,12 +1377,12 @@ mod tests {
         assert_eq!(record.user_id, restored.user_id);
         assert_eq!(record.successor_hash, restored.successor_hash);
         assert_eq!(
-            record.retired_at.timestamp_millis(),
-            restored.retired_at.timestamp_millis()
+            record.retired_at.as_millisecond(),
+            restored.retired_at.as_millisecond()
         );
         assert_eq!(
-            record.expires_at.timestamp_millis(),
-            restored.expires_at.timestamp_millis()
+            record.expires_at.as_millisecond(),
+            restored.expires_at.as_millisecond()
         );
     }
 
@@ -1415,7 +1419,7 @@ mod tests {
             .expect("ttl should be N")
             .parse()
             .expect("ttl should be valid i64");
-        assert_eq!(ttl_val, record.expires_at.timestamp());
+        assert_eq!(ttl_val, record.expires_at.as_second());
     }
 
     /// Negative-space: a retirement item missing any attribute reuse
@@ -1772,7 +1776,7 @@ mod tests {
 
     #[test]
     fn single_use_item_round_trips_expiry_and_keys_on_the_digest() {
-        let expires_at = Utc::now() + chrono::Duration::minutes(10);
+        let expires_at = Timestamp::now() + SignedDuration::from_mins(10);
         let key = "nonce:deadbeef01";
 
         let item = single_use_to_item(key, expires_at);
@@ -1786,8 +1790,8 @@ mod tests {
 
         let restored = item_single_use_expiry(&item).expect("expiry parses back");
         assert_eq!(
-            restored.timestamp(),
-            expires_at.timestamp(),
+            restored.as_second(),
+            expires_at.as_second(),
             "the stored expiry must round-trip at epoch-second precision"
         );
 
@@ -1799,7 +1803,7 @@ mod tests {
             .unwrap()
             .parse()
             .expect("ttl is numeric");
-        assert_eq!(ttl, expires_at.timestamp());
+        assert_eq!(ttl, expires_at.as_second());
     }
 
     /// Negative-space: a missing or malformed `expires_at` must be a typed StoreError,
@@ -1835,13 +1839,13 @@ mod tests {
         );
         let parsed = item_single_use_expiry(&negative).expect("negative epoch is representable");
         assert!(
-            parsed < Utc::now(),
+            parsed < Timestamp::now(),
             "a pre-1970-plus-one-second timestamp parses as firmly expired"
         );
     }
 
     fn sample_auth_tx() -> AuthTransaction {
-        let created_at = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+        let created_at = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
         AuthTransaction {
             tx_id: "tx_01hzzzzzzzzzzzzzzzzzzzzzzz".to_string(),
             state: AuthTransactionState::AwaitingConsent,
@@ -1862,12 +1866,12 @@ mod tests {
             display_name: Some("User".to_string()),
             nonce_hash: Some(Secret::new("c".repeat(64))),
             created_at,
-            expires_at: created_at + chrono::Duration::minutes(10),
+            expires_at: created_at + SignedDuration::from_mins(10),
         }
     }
 
     fn sample_auth_code() -> AuthorizationCode {
-        let created_at = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+        let created_at = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
         AuthorizationCode {
             code_hash: Secret::new("d".repeat(64)),
             family_id: "fam_01hzzzzzzzzzzzzzzzzzzzzzzz".to_string(),
@@ -1880,9 +1884,9 @@ mod tests {
             code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".to_string(),
             provider: "google".to_string(),
             created_at,
-            expires_at: created_at + chrono::Duration::seconds(60),
+            expires_at: created_at + SignedDuration::from_secs(60),
             consumed_at: None,
-            retain_until: created_at + chrono::Duration::seconds(60),
+            retain_until: created_at + SignedDuration::from_secs(60),
         }
     }
 
@@ -1896,7 +1900,7 @@ mod tests {
         );
         assert_eq!(item.get("sk").unwrap().as_s().unwrap(), AUTH_TX_SK);
         assert!(!item.contains_key("GSI1pk"), "transactions never use GSI1");
-        let expires = tx.expires_at.timestamp().to_string();
+        let expires = tx.expires_at.as_second().to_string();
         assert_eq!(item.get("expires_at").unwrap().as_n().unwrap(), &expires);
         assert_eq!(item.get("ttl").unwrap().as_n().unwrap(), &expires);
         assert_eq!(item_to_auth_tx(&item).unwrap(), tx);
@@ -1973,12 +1977,12 @@ mod tests {
         assert_eq!(item_to_auth_code(&item).unwrap(), code);
 
         let mut consumed = sample_auth_code();
-        consumed.consumed_at = Some(Utc::now());
-        consumed.retain_until = consumed.expires_at + chrono::Duration::hours(1);
+        consumed.consumed_at = Some(Timestamp::now());
+        consumed.retain_until = consumed.expires_at + SignedDuration::from_hours(1);
         let item = auth_code_to_item(&consumed);
         assert_eq!(
             item.get("ttl").unwrap().as_n().unwrap(),
-            &consumed.retain_until.timestamp().to_string()
+            &consumed.retain_until.as_second().to_string()
         );
         assert_eq!(item_to_auth_code(&item).unwrap(), consumed);
     }

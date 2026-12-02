@@ -18,7 +18,7 @@
 //! function that computes them. Digests are always carried as
 //! [`Secret<String>`], so they cannot reach a formatter or span field.
 
-use chrono::{DateTime, Utc};
+use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -227,10 +227,12 @@ pub struct AuthTransaction {
     /// populated on `AwaitingConsent`.
     #[serde(default)]
     pub nonce_hash: Option<Secret<String>>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::time::serde_rfc3339")]
+    pub created_at: Timestamp,
     /// Hard deadline for every state; reset to `now + tx_ttl` on entering
     /// `AwaitingConsent`.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "crate::time::serde_rfc3339")]
+    pub expires_at: Timestamp,
 }
 
 impl std::fmt::Debug for AuthTransaction {
@@ -294,15 +296,19 @@ pub struct AuthorizationCode {
     pub code_challenge: String,
     /// Upstream provider name.
     pub provider: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::time::serde_rfc3339")]
+    pub created_at: Timestamp,
     /// Redemption deadline (`created_at + auth_code_ttl`).
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "crate::time::serde_rfc3339")]
+    pub expires_at: Timestamp,
     /// `None` until first redemption.
     #[serde(default)]
-    pub consumed_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::time::serde_rfc3339::option")]
+    pub consumed_at: Option<Timestamp>,
     /// Storage / reap deadline; equals `expires_at` at approval and is
     /// extended on consumption for replay detection.
-    pub retain_until: DateTime<Utc>,
+    #[serde(with = "crate::time::serde_rfc3339")]
+    pub retain_until: Timestamp,
 }
 
 impl std::fmt::Debug for AuthorizationCode {
@@ -398,7 +404,8 @@ pub struct OAuthTransactionDetailsResponse {
     /// SHA-256 hex of the consent cookie value, so the host application can
     /// check the browser it is talking to before rendering consent.
     pub nonce_hash: Secret<String>,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "crate::time::serde_rfc3339")]
+    pub expires_at: Timestamp,
 }
 
 impl OAuthTransactionDetailsResponse {
@@ -624,11 +631,12 @@ impl OAuthServerMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::time::SignedDuration;
 
     const DIGEST: &str = "deadbeefcafe0123456789abcdef7890deadbeefcafe0123456789abcdef7890";
 
     fn sample_tx() -> AuthTransaction {
-        let now = Utc::now();
+        let now = Timestamp::now();
         AuthTransaction {
             tx_id: new_tx_id(),
             state: AuthTransactionState::AwaitingConsent,
@@ -649,7 +657,7 @@ mod tests {
             display_name: None,
             nonce_hash: Some(Secret::new(format!("{DIGEST}-nonce"))),
             created_at: now,
-            expires_at: now + chrono::Duration::minutes(10),
+            expires_at: now + SignedDuration::from_mins(10),
         }
     }
 

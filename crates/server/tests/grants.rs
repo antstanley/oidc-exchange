@@ -11,12 +11,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use chrono::Utc;
 use http_body_util::BodyExt;
 use oidc_exchange_core::config::{Config, RawConfig};
 use oidc_exchange_core::domain::IdentityClaims;
 use oidc_exchange_core::ports::IdentityProvider;
 use oidc_exchange_core::service::AppService;
+use oidc_exchange_core::time::Timestamp;
 use oidc_exchange_test_utils::{
     MockAuditLog, MockIdentityProvider, MockKeyManager, MockRepository, MockUserSync,
 };
@@ -37,7 +37,7 @@ fn unique_jti() -> String {
 /// an `exp` ten minutes out (inside the default ceiling) and a fresh `jti`.
 fn passing_raw_claims(nonce: &str) -> serde_json::Map<String, Value> {
     let mut raw = serde_json::Map::new();
-    raw.insert("exp".to_string(), json!(Utc::now().timestamp() + 600));
+    raw.insert("exp".to_string(), json!(Timestamp::now().as_second() + 600));
     raw.insert("jti".to_string(), json!(unique_jti()));
     raw.insert("sub".to_string(), json!("grant-subject"));
     raw.insert("nonce".to_string(), json!(nonce));

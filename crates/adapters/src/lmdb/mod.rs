@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use heed::types::{Bytes, Str};
 use heed::{CommitOrAbort, Database, Env, EnvOpenOptions, RwTxn};
 use oidc_exchange_core::domain::{
@@ -10,6 +9,7 @@ use oidc_exchange_core::domain::{
 use oidc_exchange_core::error::Error;
 use oidc_exchange_core::ports::SessionRepository;
 use oidc_exchange_core::secret::Secret;
+use oidc_exchange_core::time::{Rfc3339, Timestamp};
 use std::fs;
 use tracing::instrument;
 
@@ -160,7 +160,7 @@ fn commit_deletion_batch(
     env: &Env,
     dbs: &Dbs,
     batch: &[Expired],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<u64, heed::Error> {
     let mut wtxn = env.write_txn()?;
     let mut removed: u64 = 0;
@@ -199,7 +199,7 @@ fn retirement_record(
     live: &Session,
     replacement: &Session,
     reuse_retention_secs: u64,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> RetiredRefreshToken {
     assert!(
         live.refresh_token_hash.expose() == live_hash,
@@ -227,14 +227,14 @@ fn retirement_record(
 
 /// Whether the sweep may reclaim `tx`: its `expires_at` is strictly before
 /// `now` (the port's `expires_at < now`).
-fn oauth_tx_reapable(tx: &AuthTransaction, now: DateTime<Utc>) -> bool {
+fn oauth_tx_reapable(tx: &AuthTransaction, now: Timestamp) -> bool {
     tx.expires_at < now
 }
 
 /// Whether the sweep may reclaim `code`: its `retain_until` is strictly
 /// before `now`. Keyed on `retain_until`, never `expires_at`, so a consumed
 /// code inside its replay-retention window survives.
-fn oauth_code_reapable(code: &AuthorizationCode, now: DateTime<Utc>) -> bool {
+fn oauth_code_reapable(code: &AuthorizationCode, now: Timestamp) -> bool {
     code.retain_until < now
 }
 
@@ -270,7 +270,7 @@ fn encode_oauth_row<T: serde::Serialize>(row: &T) -> oidc_exchange_core::error::
 fn decide_auth_transaction(
     stored: Option<&[u8]>,
     nonce_hash: &Secret<String>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> oidc_exchange_core::error::Result<Result<AuthTransaction, AuthTxDecisionResult>> {
     let Some(bytes) = stored else {
         return Ok(Err(AuthTxDecisionResult::NotFoundOrExpired));
@@ -566,7 +566,7 @@ impl SessionRepository for LmdbSessionRepository {
             };
             let record: RetiredRefreshToken =
                 serde_json::from_slice(bytes).map_err(Dbs::store_err)?;
-            if record.expires_at <= Utc::now() {
+            if record.expires_at <= Timestamp::now() {
                 return Ok(RefreshResolution::Unknown);
             }
 
@@ -703,7 +703,7 @@ impl SessionRepository for LmdbSessionRepository {
                     &live,
                     &replacement,
                     reuse_retention_secs,
-                    Utc::now(),
+                    Timestamp::now(),
                 );
                 let record_json = serde_json::to_vec(&record).map_err(Dbs::store_err)?;
                 dbs.retired_tokens
@@ -805,7 +805,7 @@ impl SessionRepository for LmdbSessionRepository {
     async fn list_live_sessions(
         &self,
         user_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         limit: usize,
     ) -> oidc_exchange_core::error::Result<Vec<Session>> {
         let env = self.env.clone();
@@ -853,7 +853,7 @@ impl SessionRepository for LmdbSessionRepository {
         let sessions_db = self.sessions;
 
         tokio::task::spawn_blocking(move || {
-            let now = Utc::now();
+            let now = Timestamp::now();
             let rtxn = env.read_txn().map_err(Dbs::store_err)?;
 
             let mut count: u64 = 0;
@@ -893,7 +893,7 @@ impl SessionRepository for LmdbSessionRepository {
         let single_use_db = self.single_use;
 
         tokio::task::spawn_blocking(move || {
-            let now = Utc::now();
+            let now = Timestamp::now();
 
             // Read phase: collect the expired entries carrying everything the
             // delete phase needs to unhook their index filings.
@@ -987,8 +987,8 @@ impl SessionRepository for LmdbSessionRepository {
                 let iter = single_use_db.iter(&rtxn).map_err(Dbs::store_err)?;
                 for result in iter {
                     let (key, expires_at_str) = result.map_err(Dbs::store_err)?;
-                    match DateTime::parse_from_rfc3339(expires_at_str) {
-                        Ok(expires_at) if expires_at.with_timezone(&Utc) <= now => {
+                    match expires_at_str.parse::<Timestamp>() {
+                        Ok(expires_at) if expires_at <= now => {
                             single_use_to_delete.push(key.to_owned());
                         }
                         Ok(_) => {}
@@ -1248,7 +1248,7 @@ impl SessionRepository for LmdbSessionRepository {
     async fn put_single_use(
         &self,
         key: &str,
-        expires_at: DateTime<Utc>,
+        expires_at: Timestamp,
     ) -> oidc_exchange_core::error::Result<bool> {
         assert!(!key.is_empty(), "single-use key must be non-empty");
 
@@ -1272,17 +1272,18 @@ impl SessionRepository for LmdbSessionRepository {
                         detail: e.to_string(),
                     })?
             {
-                let existing_expiry = DateTime::parse_from_rfc3339(existing)
-                    .map_err(|e| Error::StoreError {
-                        detail: format!("single_use record has unparsable expiry: {e}"),
-                    })?
-                    .with_timezone(&Utc);
-                if existing_expiry > Utc::now() {
+                let existing_expiry =
+                    existing
+                        .parse::<Timestamp>()
+                        .map_err(|e| Error::StoreError {
+                            detail: format!("single_use record has unparsable expiry: {e}"),
+                        })?;
+                if existing_expiry > Timestamp::now() {
                     // A live record holds the key; abort the (read-only so far) txn.
                     return Ok(false);
                 }
                 // Expired-is-absent: fall through and overwrite the dead record.
-                debug_assert!(existing_expiry <= Utc::now());
+                debug_assert!(existing_expiry <= Timestamp::now());
             }
 
             single_use_db
@@ -1317,11 +1318,12 @@ impl SessionRepository for LmdbSessionRepository {
 
             let was_live = match single_use_db.get(&wtxn, &key) {
                 Ok(Some(expires_at_str)) => {
-                    let expires_at = DateTime::parse_from_rfc3339(expires_at_str)
-                        .map_err(|e| Error::StoreError {
-                            detail: format!("single_use record has unparsable expiry: {e}"),
-                        })?
-                        .with_timezone(&Utc);
+                    let expires_at =
+                        expires_at_str
+                            .parse::<Timestamp>()
+                            .map_err(|e| Error::StoreError {
+                                detail: format!("single_use record has unparsable expiry: {e}"),
+                            })?;
                     // Delete whatever is present (live or expired): burning is the only
                     // path here, so reclaiming a dead record while reporting false is
                     // free space reclamation with no semantic difference to the caller.
@@ -1330,7 +1332,7 @@ impl SessionRepository for LmdbSessionRepository {
                         .map_err(|e| Error::StoreError {
                             detail: e.to_string(),
                         })?;
-                    expires_at > Utc::now()
+                    expires_at > Timestamp::now()
                 }
                 Ok(None) => false,
                 Err(e) => {
@@ -1400,7 +1402,7 @@ impl SessionRepository for LmdbSessionRepository {
         &self,
         tx_id: &str,
         upstream_state_hash: &Secret<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> oidc_exchange_core::error::Result<Option<AuthTransaction>> {
         let tx_id = tx_id.to_owned();
         let upstream_state_hash = upstream_state_hash.clone();
@@ -1440,8 +1442,8 @@ impl SessionRepository for LmdbSessionRepository {
         email: Option<&str>,
         display_name: Option<&str>,
         nonce_hash: &Secret<String>,
-        expires_at: DateTime<Utc>,
-        now: DateTime<Utc>,
+        expires_at: Timestamp,
+        now: Timestamp,
     ) -> oidc_exchange_core::error::Result<bool> {
         let tx_id = tx_id.to_owned();
         let user_id = user_id.to_owned();
@@ -1481,7 +1483,7 @@ impl SessionRepository for LmdbSessionRepository {
     async fn get_auth_transaction(
         &self,
         tx_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> oidc_exchange_core::error::Result<Option<AuthTransaction>> {
         let tx_id = tx_id.to_owned();
         self.oauth_blocking(move |env, dbs| {
@@ -1508,7 +1510,7 @@ impl SessionRepository for LmdbSessionRepository {
         tx_id: &str,
         nonce_hash: &Secret<String>,
         code: &AuthorizationCode,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> oidc_exchange_core::error::Result<AuthTxDecisionResult> {
         assert!(
             !code.code_hash.expose().is_empty(),
@@ -1557,7 +1559,7 @@ impl SessionRepository for LmdbSessionRepository {
         &self,
         tx_id: &str,
         nonce_hash: &Secret<String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> oidc_exchange_core::error::Result<AuthTxDecisionResult> {
         let tx_id = tx_id.to_owned();
         let nonce_hash = nonce_hash.clone();
@@ -1597,8 +1599,8 @@ impl SessionRepository for LmdbSessionRepository {
     async fn consume_authorization_code(
         &self,
         code_hash: &Secret<String>,
-        now: DateTime<Utc>,
-        retain_until: DateTime<Utc>,
+        now: Timestamp,
+        retain_until: Timestamp,
     ) -> oidc_exchange_core::error::Result<AuthCodeConsumeResult> {
         let code_hash = code_hash.clone();
         self.oauth_blocking(move |env, dbs| {
@@ -1640,6 +1642,7 @@ impl SessionRepository for LmdbSessionRepository {
 mod tests {
     use super::*;
     use oidc_exchange_core::domain::Session;
+    use oidc_exchange_core::time::SignedDuration;
     use std::sync::Arc;
 
     async fn create_test_repo() -> LmdbSessionRepository {
@@ -1653,7 +1656,7 @@ mod tests {
     }
 
     fn sample_session(user_id: &str, hash: &str, ttl_seconds: i64) -> Session {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Session {
             user_id: user_id.to_string(),
             family_id: oidc_exchange_core::domain::new_family_id(),
@@ -1661,7 +1664,7 @@ mod tests {
             rotated_at: None,
             refresh_token_hash: Secret::new(hash.to_string()),
             provider: "google".to_string(),
-            expires_at: now + chrono::Duration::seconds(ttl_seconds),
+            expires_at: now + SignedDuration::from_secs(ttl_seconds),
             device_id: None,
             user_agent: None,
             ip_address: None,
@@ -1710,14 +1713,14 @@ mod tests {
         let claimed_live = repo
             .put_single_use(
                 "nonce:su_cleanup_live",
-                Utc::now() + chrono::Duration::hours(1),
+                Timestamp::now() + SignedDuration::from_hours(1),
             )
             .await
             .expect("put live record");
         assert!(claimed_live);
         let claimed_dead = repo.put_single_use(
             "nonce:su_cleanup_dead",
-            Utc::now() - chrono::Duration::minutes(1),
+            Timestamp::now() - SignedDuration::from_mins(1),
         );
         // An already-expired claim writes fine; the sweep is what reclaims it.
         claimed_dead.await.expect("put expired record");
@@ -1759,7 +1762,7 @@ mod tests {
                     .expect("store in race");
                 repo.put_single_use(
                     &format!("nonce:race_{i}"),
-                    Utc::now() + chrono::Duration::minutes(10),
+                    Timestamp::now() + SignedDuration::from_mins(10),
                 )
                 .await
                 .expect("put in race")
@@ -1925,6 +1928,7 @@ fn revoke_family_wtxn(
 #[cfg(test)]
 mod single_use_tests {
     use super::*;
+    use oidc_exchange_core::time::SignedDuration;
     use oidc_exchange_test_utils::session_contract::{self, family_chain, fixture_family_id};
     use tempfile::TempDir;
 
@@ -1990,7 +1994,7 @@ mod single_use_tests {
         repo: &LmdbSessionRepository,
         index: usize,
     ) -> oidc_exchange_core::error::Result<()> {
-        let base = Utc::now() - chrono::Duration::hours(2);
+        let base = Timestamp::now() - SignedDuration::from_hours(2);
         let session = session_contract::generation_session(
             "usr_fill",
             &fixture_family_id(&format!("lmdb-fill:{index}")),
@@ -2018,7 +2022,7 @@ mod single_use_tests {
     /// directly because the port has no expiry-editing operation.
     fn expire_everything_in_place(repo: &LmdbSessionRepository) {
         let dbs = repo.databases();
-        let past = Utc::now() - chrono::Duration::hours(2);
+        let past = Timestamp::now() - SignedDuration::from_hours(2);
         let mut wtxn = repo.env.write_txn().expect("write txn");
 
         let mut sessions: Vec<(String, Session)> = Vec::new();
@@ -2143,7 +2147,7 @@ mod single_use_tests {
         let test = create_test_repo().await;
         let repo = &test.repo;
         let legacy_hash = session_contract::fixture_hash("lmdb-legacy:first-redemption");
-        let base = Utc::now();
+        let base = Timestamp::now();
 
         let legacy = Session {
             refresh_token_hash: Secret::new(legacy_hash.clone()),
@@ -2152,7 +2156,7 @@ mod single_use_tests {
             rotated_at: None,
             user_id: "usr_legacy".to_string(),
             provider: "google".to_string(),
-            expires_at: base + chrono::Duration::hours(24),
+            expires_at: base + SignedDuration::from_hours(24),
             created_at: base,
             device_id: None,
             user_agent: None,
@@ -2232,7 +2236,7 @@ mod single_use_tests {
         let test = create_test_repo().await;
         let repo = &test.repo;
         let legacy_hash = session_contract::fixture_hash("lmdb-legacy:cas-failure");
-        let base = Utc::now();
+        let base = Timestamp::now();
 
         let legacy = Session {
             refresh_token_hash: Secret::new(legacy_hash.clone()),
@@ -2241,7 +2245,7 @@ mod single_use_tests {
             rotated_at: None,
             user_id: "usr_legacy".to_string(),
             provider: "google".to_string(),
-            expires_at: base + chrono::Duration::hours(24),
+            expires_at: base + SignedDuration::from_hours(24),
             created_at: base,
             device_id: None,
             user_agent: None,
@@ -2338,8 +2342,8 @@ mod single_use_tests {
             &fixture_family_id("lmdb:cleanup-live:dead-fam"),
             0,
             dead_hash.clone(),
-            Utc::now() - chrono::Duration::hours(1),
-            Utc::now(),
+            Timestamp::now() - SignedDuration::from_hours(1),
+            Timestamp::now(),
             None,
         );
         repo.store_refresh_token(&dead)
@@ -2386,7 +2390,7 @@ mod single_use_tests {
         }
 
         let listed = repo
-            .list_live_sessions("usr_list_stale", Utc::now(), 50)
+            .list_live_sessions("usr_list_stale", Timestamp::now(), 50)
             .await
             .expect("list");
         assert_eq!(listed.len(), 1, "the orphaned index member is skipped");
@@ -2531,8 +2535,8 @@ mod single_use_tests {
             &fixture_family_id("lmdb-fill:after"),
             0,
             "after-cleanup-hash".to_string(),
-            Utc::now() + chrono::Duration::hours(1),
-            Utc::now(),
+            Timestamp::now() + SignedDuration::from_hours(1),
+            Timestamp::now(),
             None,
         );
         repo.store_refresh_token(&survivor)
@@ -2663,13 +2667,13 @@ mod single_use_tests {
     async fn pre_rotation_row_matches_first_party_and_survives_oauth_client() {
         let test = create_test_repo().await;
         let repo = &test.repo;
-        let base = Utc::now();
+        let base = Timestamp::now();
         let mut legacy = session_contract::generation_session(
             "usr_pre_rotation",
             &fixture_family_id("lmdb:pre-rotation"),
             0,
             session_contract::fixture_hash("lmdb:pre-rotation:row"),
-            base + chrono::Duration::hours(1),
+            base + SignedDuration::from_hours(1),
             base,
             None,
         );
@@ -2701,7 +2705,7 @@ mod single_use_tests {
             RefreshResolution::Unknown
         );
         assert!(repo
-            .list_live_sessions("usr_pre_rotation", Utc::now(), 50)
+            .list_live_sessions("usr_pre_rotation", Timestamp::now(), 50)
             .await
             .expect("list")
             .is_empty());
@@ -2711,7 +2715,7 @@ mod single_use_tests {
 #[cfg(test)]
 mod leak_span_tests_2 {
     use super::*;
-    use chrono::Duration;
+    use oidc_exchange_core::time::{SignedDuration, Timestamp};
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
@@ -2860,7 +2864,7 @@ mod leak_span_tests_2 {
     }
 
     fn sentinel_session() -> Session {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Session {
             user_id: USER_ID_SENTINEL.to_string(),
             refresh_token_hash: Secret::new(HASH_SENTINEL.to_string()),
@@ -2868,7 +2872,7 @@ mod leak_span_tests_2 {
             generation: 0,
             rotated_at: None,
             provider: "google".to_string(),
-            expires_at: now + Duration::hours(1),
+            expires_at: now + SignedDuration::from_hours(1),
             device_id: Some(DEVICE_SENTINEL.to_string()),
             user_agent: Some(USER_AGENT_SENTINEL.to_string()),
             ip_address: Some(IP_SENTINEL.to_string()),

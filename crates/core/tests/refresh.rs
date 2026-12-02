@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{Duration, Utc};
+use oidc_exchange_core::time::{SignedDuration, Timestamp};
 use sha2::{Digest, Sha256};
 
 use oidc_exchange_core::config::{
@@ -251,7 +251,7 @@ async fn refresh_expired_token_returns_invalid_token() {
         .expect("revoke should succeed");
 
     let expired_session = Session {
-        expires_at: Utc::now() - Duration::hours(1),
+        expires_at: Timestamp::now() - SignedDuration::from_hours(1),
         ..original_session.clone()
     };
     repo.store_refresh_token(&expired_session)
@@ -458,7 +458,7 @@ async fn refresh_expired_token_under_debug_threshold_emits_validation_failed_wit
         .await
         .expect("revoke should succeed");
     let expired_session = Session {
-        expires_at: Utc::now() - Duration::hours(1),
+        expires_at: Timestamp::now() - SignedDuration::from_hours(1),
         ..original_session.clone()
     };
     repo.store_refresh_token(&expired_session)
@@ -975,11 +975,7 @@ async fn concurrent_loser_refuses_without_revocation_or_alarm() {
 
     #[async_trait::async_trait]
     impl SessionRepository for LosingCasRepo {
-        async fn put_single_use(
-            &self,
-            key: &str,
-            expires_at: chrono::DateTime<Utc>,
-        ) -> Result<bool> {
+        async fn put_single_use(&self, key: &str, expires_at: Timestamp) -> Result<bool> {
             self.inner.put_single_use(key, expires_at).await
         }
         async fn take_single_use(&self, key: &str) -> Result<bool> {
@@ -1036,7 +1032,7 @@ async fn concurrent_loser_refuses_without_revocation_or_alarm() {
         async fn list_live_sessions(
             &self,
             user_id: &str,
-            now: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
             limit: usize,
         ) -> oidc_exchange_core::error::Result<Vec<oidc_exchange_core::domain::Session>> {
             self.inner.list_live_sessions(user_id, now, limit).await
@@ -1057,7 +1053,7 @@ async fn concurrent_loser_refuses_without_revocation_or_alarm() {
             &self,
             tx_id: &str,
             upstream_state_hash: &oidc_exchange_core::secret::Secret<String>,
-            now: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
         ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
         {
             self.inner
@@ -1071,8 +1067,8 @@ async fn concurrent_loser_refuses_without_revocation_or_alarm() {
             email: Option<&str>,
             display_name: Option<&str>,
             nonce_hash: &oidc_exchange_core::secret::Secret<String>,
-            expires_at: chrono::DateTime<chrono::Utc>,
-            now: chrono::DateTime<chrono::Utc>,
+            expires_at: Timestamp,
+            now: Timestamp,
         ) -> oidc_exchange_core::error::Result<bool> {
             self.inner
                 .set_auth_transaction_awaiting_consent(
@@ -1089,7 +1085,7 @@ async fn concurrent_loser_refuses_without_revocation_or_alarm() {
         async fn get_auth_transaction(
             &self,
             tx_id: &str,
-            now: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
         ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
         {
             self.inner.get_auth_transaction(tx_id, now).await
@@ -1099,7 +1095,7 @@ async fn concurrent_loser_refuses_without_revocation_or_alarm() {
             tx_id: &str,
             nonce_hash: &oidc_exchange_core::secret::Secret<String>,
             code: &oidc_exchange_core::domain::AuthorizationCode,
-            now: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
         ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult>
         {
             self.inner
@@ -1110,7 +1106,7 @@ async fn concurrent_loser_refuses_without_revocation_or_alarm() {
             &self,
             tx_id: &str,
             nonce_hash: &oidc_exchange_core::secret::Secret<String>,
-            now: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
         ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult>
         {
             self.inner
@@ -1126,8 +1122,8 @@ async fn concurrent_loser_refuses_without_revocation_or_alarm() {
         async fn consume_authorization_code(
             &self,
             code_hash: &oidc_exchange_core::secret::Secret<String>,
-            now: chrono::DateTime<chrono::Utc>,
-            retain_until: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
+            retain_until: Timestamp,
         ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthCodeConsumeResult>
         {
             self.inner
@@ -1310,13 +1306,13 @@ async fn legacy_row_first_redemption_mints_family_without_retirement_record() {
         family_id: String::new(),
         generation: 0,
         provider: "mock".to_string(),
-        expires_at: Utc::now() + Duration::hours(1),
+        expires_at: Timestamp::now() + SignedDuration::from_hours(1),
         rotated_at: None,
         device_id: None,
         user_agent: None,
         ip_address: None,
         location: None,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         session_kind: Default::default(),
         audience: String::new(),
         client_id: None,
@@ -1385,7 +1381,7 @@ async fn expired_live_generation_is_refused_before_any_write() {
         .await
         .expect("swap out live row");
     let expired = Session {
-        expires_at: Utc::now() - Duration::hours(1),
+        expires_at: Timestamp::now() - SignedDuration::from_hours(1),
         ..original.clone()
     };
     repo.store_refresh_token(&expired)
@@ -1466,11 +1462,7 @@ async fn missing_user_is_refused_before_any_write() {
 
     #[async_trait::async_trait]
     impl SessionRepository for UserlessRepo {
-        async fn put_single_use(
-            &self,
-            key: &str,
-            expires_at: chrono::DateTime<Utc>,
-        ) -> Result<bool> {
+        async fn put_single_use(&self, key: &str, expires_at: Timestamp) -> Result<bool> {
             self.inner.put_single_use(key, expires_at).await
         }
         async fn take_single_use(&self, key: &str) -> Result<bool> {
@@ -1526,7 +1518,7 @@ async fn missing_user_is_refused_before_any_write() {
         async fn list_live_sessions(
             &self,
             user_id: &str,
-            now: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
             limit: usize,
         ) -> oidc_exchange_core::error::Result<Vec<oidc_exchange_core::domain::Session>> {
             self.inner.list_live_sessions(user_id, now, limit).await
@@ -1547,7 +1539,7 @@ async fn missing_user_is_refused_before_any_write() {
             &self,
             tx_id: &str,
             upstream_state_hash: &oidc_exchange_core::secret::Secret<String>,
-            now: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
         ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
         {
             self.inner
@@ -1561,8 +1553,8 @@ async fn missing_user_is_refused_before_any_write() {
             email: Option<&str>,
             display_name: Option<&str>,
             nonce_hash: &oidc_exchange_core::secret::Secret<String>,
-            expires_at: chrono::DateTime<chrono::Utc>,
-            now: chrono::DateTime<chrono::Utc>,
+            expires_at: Timestamp,
+            now: Timestamp,
         ) -> oidc_exchange_core::error::Result<bool> {
             self.inner
                 .set_auth_transaction_awaiting_consent(
@@ -1579,7 +1571,7 @@ async fn missing_user_is_refused_before_any_write() {
         async fn get_auth_transaction(
             &self,
             tx_id: &str,
-            now: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
         ) -> oidc_exchange_core::error::Result<Option<oidc_exchange_core::domain::AuthTransaction>>
         {
             self.inner.get_auth_transaction(tx_id, now).await
@@ -1589,7 +1581,7 @@ async fn missing_user_is_refused_before_any_write() {
             tx_id: &str,
             nonce_hash: &oidc_exchange_core::secret::Secret<String>,
             code: &oidc_exchange_core::domain::AuthorizationCode,
-            now: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
         ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult>
         {
             self.inner
@@ -1600,7 +1592,7 @@ async fn missing_user_is_refused_before_any_write() {
             &self,
             tx_id: &str,
             nonce_hash: &oidc_exchange_core::secret::Secret<String>,
-            now: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
         ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthTxDecisionResult>
         {
             self.inner
@@ -1616,8 +1608,8 @@ async fn missing_user_is_refused_before_any_write() {
         async fn consume_authorization_code(
             &self,
             code_hash: &oidc_exchange_core::secret::Secret<String>,
-            now: chrono::DateTime<chrono::Utc>,
-            retain_until: chrono::DateTime<chrono::Utc>,
+            now: Timestamp,
+            retain_until: Timestamp,
         ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::AuthCodeConsumeResult>
         {
             self.inner

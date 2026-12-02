@@ -1,3 +1,4 @@
+use oidc_exchange_core::time::Timestamp;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -78,7 +79,7 @@ fn verified_raw_claims() -> HashMap<String, serde_json::Value> {
     let mut raw = HashMap::new();
     raw.insert(
         "exp".to_string(),
-        serde_json::json!(chrono::Utc::now().timestamp() + 600),
+        serde_json::json!(Timestamp::now().as_second() + 600),
     );
     raw.insert("jti".to_string(), serde_json::json!(unique_jti()));
     raw

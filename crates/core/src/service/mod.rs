@@ -10,9 +10,9 @@ pub mod user_admin;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::time::Timestamp;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::Utc;
 use serde_json::Value;
 
 use crate::config::Config;
@@ -163,7 +163,7 @@ impl AppService {
             "build_access_token: user id must not be empty"
         );
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let selection = self.select_token_binding(session, effective_scopes)?;
         let access_ttl_secs = selection.ttl.as_secs();
 
@@ -172,8 +172,8 @@ impl AppService {
             iss: selection.issuer,
             aud: selection.audience,
             sid: selection.sid,
-            iat: now.timestamp() as u64,
-            exp: (now.timestamp() as u64) + access_ttl_secs,
+            iat: now.as_second() as u64,
+            exp: (now.as_second() as u64) + access_ttl_secs,
             client_id: selection.client_id,
             scope: selection.scope,
             custom: claims::resolve_custom_claims(&self.config.token.custom_claims, user),
@@ -286,7 +286,7 @@ impl AppService {
     ) -> std::result::Result<AccessTokenClaims, &'static str> {
         // One captured timestamp for every comparison in this validation, so
         // the exp/iat/nbf checks cannot disagree about "now".
-        let now_secs = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
+        let now_secs = u64::try_from(Timestamp::now().as_second()).unwrap_or(0);
 
         let (header_seg, payload_seg, signature_seg) = split_jws_segments(token)?;
 
@@ -463,7 +463,7 @@ pub fn create_audit_event(
 ) -> AuditEvent {
     AuditEvent {
         id: ulid::Ulid::generate().to_string(),
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         severity,
         event_type,
         actor,
@@ -830,10 +830,10 @@ mod parse_duration_secs_tests {
 mod validate_access_token_tests {
     use std::collections::HashMap;
 
+    use crate::time::Timestamp;
     use async_trait::async_trait;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
-    use chrono::Utc;
     use serde_json::{json, Value};
 
     use super::{
@@ -885,7 +885,7 @@ mod validate_access_token_tests {
         async fn store_refresh_token(&self, _: &Session) -> Result<()> {
             unreachable!("validate_access_token must not write sessions")
         }
-        async fn put_single_use(&self, _: &str, _: chrono::DateTime<Utc>) -> Result<bool> {
+        async fn put_single_use(&self, _: &str, _: Timestamp) -> Result<bool> {
             unreachable!("validate_access_token must not write single-use markers")
         }
         async fn resolve_refresh_token(&self, _: &str) -> Result<crate::domain::RefreshResolution> {
@@ -934,7 +934,7 @@ mod validate_access_token_tests {
         async fn list_live_sessions(
             &self,
             _: &str,
-            _: chrono::DateTime<chrono::Utc>,
+            _: Timestamp,
             _: usize,
         ) -> crate::error::Result<Vec<crate::domain::Session>> {
             unreachable!("list_live_sessions is not exercised by this fixture")
@@ -952,7 +952,7 @@ mod validate_access_token_tests {
             &self,
             _: &str,
             _: &crate::secret::Secret<String>,
-            _: chrono::DateTime<Utc>,
+            _: Timestamp,
         ) -> Result<Option<crate::domain::AuthTransaction>> {
             unreachable!("validate_access_token must not claim OAuth transactions")
         }
@@ -963,15 +963,15 @@ mod validate_access_token_tests {
             _: Option<&str>,
             _: Option<&str>,
             _: &crate::secret::Secret<String>,
-            _: chrono::DateTime<Utc>,
-            _: chrono::DateTime<Utc>,
+            _: Timestamp,
+            _: Timestamp,
         ) -> Result<bool> {
             unreachable!("validate_access_token must not transition OAuth transactions")
         }
         async fn get_auth_transaction(
             &self,
             _: &str,
-            _: chrono::DateTime<Utc>,
+            _: Timestamp,
         ) -> Result<Option<crate::domain::AuthTransaction>> {
             unreachable!("validate_access_token must not read OAuth transactions")
         }
@@ -980,7 +980,7 @@ mod validate_access_token_tests {
             _: &str,
             _: &crate::secret::Secret<String>,
             _: &crate::domain::AuthorizationCode,
-            _: chrono::DateTime<Utc>,
+            _: Timestamp,
         ) -> Result<crate::domain::AuthTxDecisionResult> {
             unreachable!("validate_access_token must not approve OAuth transactions")
         }
@@ -988,7 +988,7 @@ mod validate_access_token_tests {
             &self,
             _: &str,
             _: &crate::secret::Secret<String>,
-            _: chrono::DateTime<Utc>,
+            _: Timestamp,
         ) -> Result<crate::domain::AuthTxDecisionResult> {
             unreachable!("validate_access_token must not deny OAuth transactions")
         }
@@ -998,8 +998,8 @@ mod validate_access_token_tests {
         async fn consume_authorization_code(
             &self,
             _: &crate::secret::Secret<String>,
-            _: chrono::DateTime<Utc>,
-            _: chrono::DateTime<Utc>,
+            _: Timestamp,
+            _: Timestamp,
         ) -> Result<crate::domain::AuthCodeConsumeResult> {
             unreachable!("validate_access_token must not consume authorization codes")
         }
@@ -1185,7 +1185,7 @@ mod validate_access_token_tests {
     #[tokio::test]
     async fn accepts_a_correctly_signed_current_token() {
         let svc = test_service();
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
 
         let claims = svc
             .validate_access_token(&valid_token(&svc, now).await)
@@ -1226,7 +1226,7 @@ mod validate_access_token_tests {
     #[tokio::test]
     async fn rejects_a_header_typ_other_than_at_jwt() {
         let svc = test_service();
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
 
         // Correctly signed generic-JWT header: the type pin fires.
         let token = signed_token(
@@ -1259,7 +1259,7 @@ mod validate_access_token_tests {
     #[tokio::test]
     async fn rejects_headers_pinned_to_other_keys_or_algorithms() {
         let svc = test_service();
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
 
         let token = signed_token(
             &svc,
@@ -1305,7 +1305,7 @@ mod validate_access_token_tests {
     #[tokio::test]
     async fn rejects_tampered_payloads_and_forged_signatures() {
         let svc = test_service();
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
 
         // A payload modified after signing no longer matches the signature
         // computed over the original bytes.
@@ -1340,7 +1340,7 @@ mod validate_access_token_tests {
     #[tokio::test]
     async fn rejects_missing_required_registered_claims() {
         let svc = test_service();
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
 
         let mut no_exp = valid_claims(now);
         no_exp
@@ -1372,7 +1372,7 @@ mod validate_access_token_tests {
     #[tokio::test]
     async fn rejects_foreign_issuer_and_audience() {
         let svc = test_service();
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
 
         let mut foreign_iss = valid_claims(now);
         foreign_iss["iss"] = json!("https://evil.example.com");
@@ -1396,7 +1396,7 @@ mod validate_access_token_tests {
     #[tokio::test]
     async fn rejects_expired_beyond_skew_but_accepts_exact_skew_edge() {
         let svc = test_service();
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
 
         let mut boundary = valid_claims(now);
         boundary["exp"] = json!((now - CLOCK_SKEW_SECS) as u64);
@@ -1418,7 +1418,7 @@ mod validate_access_token_tests {
     #[tokio::test]
     async fn rejects_future_iat_beyond_skew_but_accepts_exact_skew_edge() {
         let svc = test_service();
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
 
         let mut boundary = valid_claims(now);
         boundary["iat"] = json!((now + CLOCK_SKEW_SECS) as u64);
@@ -1440,7 +1440,7 @@ mod validate_access_token_tests {
     #[tokio::test]
     async fn optional_nbf_is_checked_with_the_same_skew_window() {
         let svc = test_service();
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
 
         let mut boundary = valid_claims(now);
         boundary["nbf"] = json!((now + CLOCK_SKEW_SECS) as u64);
@@ -1481,7 +1481,7 @@ mod validate_access_token_tests {
     #[tokio::test]
     async fn rejects_blank_subject_and_blank_session_identifiers() {
         let svc = test_service();
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
 
         let mut blank_sub = valid_claims(now);
         blank_sub["sub"] = json!("   ");

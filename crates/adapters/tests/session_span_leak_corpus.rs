@@ -24,7 +24,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{Duration, Utc};
+use oidc_exchange_core::time::{SignedDuration, Timestamp};
 
 use oidc_exchange_adapters::lmdb::LmdbSessionRepository;
 use oidc_exchange_core::domain::{NewUser, Session};
@@ -57,7 +57,7 @@ struct Sentinels {
 }
 
 fn sentinel_session(s: &Sentinels, user_id: &str) -> Session {
-    let now = Utc::now();
+    let now = Timestamp::now();
     Session {
         user_id: user_id.to_string(),
         family_id: oidc_exchange_core::domain::new_family_id(),
@@ -65,7 +65,7 @@ fn sentinel_session(s: &Sentinels, user_id: &str) -> Session {
         rotated_at: None,
         refresh_token_hash: Secret::new(s.hash.to_string()),
         provider: "google".to_string(),
-        expires_at: now + Duration::hours(1),
+        expires_at: now + SignedDuration::from_hours(1),
         device_id: Some(s.device.to_string()),
         user_agent: Some(s.user_agent.to_string()),
         ip_address: Some(s.ip.to_string()),

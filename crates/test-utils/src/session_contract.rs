@@ -67,12 +67,12 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use oidc_exchange_core::domain::{
     is_valid_family_id, RefreshResolution, Session, SessionKind, SessionLocation,
 };
 use oidc_exchange_core::ports::SessionRepository;
 use oidc_exchange_core::secret::Secret;
+use oidc_exchange_core::time::{SignedDuration, Timestamp};
 use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 
@@ -126,8 +126,8 @@ pub fn fixture_family_id(seed: &str) -> String {
 /// computed by explicit offsets. Callers capture it once per assertion; no
 /// assertion reads the wall clock twice, so timestamp *relationships* are
 /// exact even though the base itself is "now".
-pub fn capture_base_instant() -> DateTime<Utc> {
-    Utc::now()
+pub fn capture_base_instant() -> Timestamp {
+    Timestamp::now()
 }
 
 /// Build one generation of a fixture family. `expires_at` and `created_at`
@@ -139,9 +139,9 @@ pub fn generation_session(
     family_id: &str,
     generation: u32,
     token_hash: String,
-    expires_at: DateTime<Utc>,
-    created_at: DateTime<Utc>,
-    issued_at: Option<DateTime<Utc>>,
+    expires_at: Timestamp,
+    created_at: Timestamp,
+    issued_at: Option<Timestamp>,
 ) -> Session {
     debug_assert!(
         is_valid_family_id(family_id),
@@ -200,9 +200,9 @@ pub fn family_chain(tag: &str, index: usize, user_id: &str) -> FamilyChain {
     let family_id = fixture_family_id(&format!("{tag}:family:{index}"));
     let base = capture_base_instant();
     let created_at = base;
-    let expires_at = base + chrono::Duration::seconds(FIXTURE_FAMILY_TTL_SECS);
+    let expires_at = base + SignedDuration::from_secs(FIXTURE_FAMILY_TTL_SECS);
     let hash = |label: &str| fixture_hash(&format!("{tag}:family:{index}:{label}"));
-    let issued = |gen: u32| (gen > 0).then(|| base + chrono::Duration::seconds(gen as i64));
+    let issued = |gen: u32| (gen > 0).then(|| base + SignedDuration::from_secs(gen as i64));
 
     FamilyChain {
         family_id: family_id.clone(),
@@ -876,7 +876,7 @@ fn listing_family(
     tag: &str,
     label: &str,
     user_id: &str,
-    base: DateTime<Utc>,
+    base: Timestamp,
     age_secs: i64,
     ttl_secs: i64,
 ) -> Session {
@@ -885,8 +885,8 @@ fn listing_family(
         &fixture_family_id(&format!("{tag}:list:{label}")),
         0,
         fixture_hash(&format!("{tag}:list:{label}:gen0")),
-        base + chrono::Duration::seconds(ttl_secs),
-        base - chrono::Duration::seconds(age_secs),
+        base + SignedDuration::from_secs(ttl_secs),
+        base - SignedDuration::from_secs(age_secs),
         None,
     )
 }
@@ -919,7 +919,7 @@ pub async fn assert_listing_returns_live_generations_newest_first<S: SessionRepo
     }
 
     // Evaluate the listing after the short-lived family's expiry.
-    let at = base + chrono::Duration::seconds(60);
+    let at = base + SignedDuration::from_secs(60);
 
     // Rotate the middle family: the listing must show only generation 1.
     let rotated = generation_session(
@@ -1224,7 +1224,7 @@ fn successor_of(live: &Session, generation: u32, token_hash: String) -> Session 
     let mut next = live.clone();
     next.refresh_token_hash = Secret::new(token_hash);
     next.generation = generation;
-    next.rotated_at = Some(live.created_at + chrono::Duration::seconds(generation as i64));
+    next.rotated_at = Some(live.created_at + SignedDuration::from_secs(generation as i64));
     next
 }
 
