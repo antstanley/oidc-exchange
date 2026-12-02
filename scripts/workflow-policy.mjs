@@ -49,6 +49,17 @@ function isPinnedActionRef(uses) {
   return ACTION_TAG.test(uses) || LOCKED_NON_SEMVER_REFS.some((pattern) => pattern.test(uses));
 }
 
+/**
+ * A job-level `uses:` calls a reusable workflow: code that runs with the
+ * caller's token and secrets but declares no `steps` for the step-level pin,
+ * permission, and lockfile checks to inspect. None is used here, and the
+ * step-level rules cannot vouch for one, so every such reference is refused
+ * outright rather than slipping past them.
+ */
+function reusableWorkflowError(key, uses) {
+  return `${key}: job-level reusable workflow calls are not permitted: ${uses}`;
+}
+
 /** Lowercase the owner/repo part of a pin key; the lockfile records it lowercased. */
 function pinKey(uses) {
   const at = uses.indexOf("@");
@@ -92,6 +103,10 @@ export function validateWorkflow(text, workflowName) {
     errors.push(`${workflowName}: workflow permissions forbidden`);
   for (const [jobName, job] of Object.entries(workflow.jobs)) {
     const key = `${workflowName}:${jobName}`;
+    if (job.uses !== undefined) {
+      errors.push(reusableWorkflowError(key, job.uses));
+      continue;
+    }
     const permissions = job.permissions;
     if (typeof permissions !== "object" || permissions === null) {
       errors.push(`${key}: explicit job permissions required`);
@@ -265,6 +280,8 @@ export function validateLockfileCoverage(text, workflowName, lockText) {
   const locked = new Set(lock?.workflows?.[lockPath] ?? []);
   if (locked.size === 0) errors.push(`${workflowName}: not recorded in actions.lock`);
   for (const [jobName, job] of Object.entries(workflow.jobs ?? {})) {
+    if (job.uses !== undefined)
+      errors.push(reusableWorkflowError(`${workflowName}:${jobName}`, job.uses));
     for (const step of job.steps ?? []) {
       if (!step.uses) continue;
       const key = pinKey(step.uses);

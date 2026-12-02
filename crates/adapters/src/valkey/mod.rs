@@ -28,6 +28,89 @@ const SINGLE_USE_TTL_SECONDS_MIN: i64 = 1;
 /// visited (the client keeps paging until the cursor returns to 0).
 const SCAN_BATCH_COUNT: u32 = 256;
 
+/// The whole of `revoke_family` as one script, so it is atomic with respect
+/// to [`ROTATION_SCRIPT`]: a rotation either committed before it (then the
+/// replacement is already a member of the family set and is removed) or runs
+/// after it (then the live row it would swap is gone and its CAS fails). No
+/// interleaving can leave a generation of the family alive.
+///
+/// KEYS[1] `{prefix}family:{family_id}`. ARGV[1] `{prefix}session:` ·
+/// ARGV[2] `{prefix}retired:` · ARGV[3] `{prefix}user_sessions:`.
+///
+/// Each member is classified by which of its two keys still exists: a live
+/// session (deleted and unhooked from its owner's user set) or a retirement
+/// record (deleted); a member with neither is stale. The family set is then
+/// dropped. Returns `{records removed, live sessions deleted}`; the caller
+/// applies the clamped counter decrement for the latter.
+const REVOKE_FAMILY_SCRIPT: &str = r#"
+local removed = 0
+local live = 0
+for _, hash in ipairs(redis.call('SMEMBERS', KEYS[1])) do
+  local session_key = ARGV[1] .. hash
+  local user_id = redis.call('HGET', session_key, 'user_id')
+  if redis.call('DEL', session_key) == 1 then
+    removed = removed + 1
+    live = live + 1
+    if user_id then
+      redis.call('SREM', ARGV[3] .. user_id, hash)
+    end
+  elseif redis.call('DEL', ARGV[2] .. hash) == 1 then
+    removed = removed + 1
+  end
+end
+redis.call('DEL', KEYS[1])
+return {removed, live}
+"#;
+
+/// The live half of `revoke_all_user_sessions` (ARGV[3] empty) and
+/// `revoke_user_sessions_by_kind` (ARGV[3] the kind's stored spelling) as one
+/// script, atomic with respect to [`ROTATION_SCRIPT`] for the same reason as
+/// [`REVOKE_FAMILY_SCRIPT`]: once it returns, no live session it was asked to
+/// remove exists for a rotation to swap.
+///
+/// KEYS[1] `{prefix}user_sessions:{user_id}`. ARGV[1] `{prefix}session:` ·
+/// ARGV[2] `{prefix}family:` · ARGV[3] the kind filter.
+///
+/// A member whose session key is gone is stale index state, never a session
+/// of either kind. An absent or empty `session_kind` reads as `first_party`;
+/// with a filter, any other unrecognised value is an error raised before
+/// anything is deleted. Every removed session is unhooked from the user set
+/// and its family set (an emptied set key disappears on its own); without a
+/// filter the whole user set is dropped. Returns the number of live session
+/// keys deleted; the caller applies the clamped counter decrement.
+const REVOKE_USER_SESSIONS_SCRIPT: &str = r#"
+local filter = ARGV[3]
+local doomed = {}
+for _, hash in ipairs(redis.call('SMEMBERS', KEYS[1])) do
+  local session_key = ARGV[1] .. hash
+  if redis.call('EXISTS', session_key) == 1 then
+    local kind = redis.call('HGET', session_key, 'session_kind')
+    if (not kind) or kind == '' then
+      kind = 'first_party'
+    end
+    if filter ~= '' and kind ~= 'first_party' and kind ~= 'oauth_client' then
+      return redis.error_reply('unrecognized session_kind field')
+    end
+    if filter == '' or kind == filter then
+      doomed[#doomed + 1] = hash
+    end
+  end
+end
+for _, hash in ipairs(doomed) do
+  local session_key = ARGV[1] .. hash
+  local family_id = redis.call('HGET', session_key, 'family_id')
+  redis.call('DEL', session_key)
+  redis.call('SREM', KEYS[1], hash)
+  if family_id and family_id ~= '' then
+    redis.call('SREM', ARGV[2] .. family_id, hash)
+  end
+end
+if filter == '' then
+  redis.call('DEL', KEYS[1])
+end
+return #doomed
+"#;
+
 /// The conditional rotation swap, run as one `EVAL`'d script (a pipeline
 /// batches without atomicity or a condition; this operation's writes are
 /// conditional, so it gets a script).
@@ -709,6 +792,40 @@ impl ValkeySessionRepository {
         self.drop_set_if_empty(&family_key).await
     }
 
+    /// One `EVAL` of [`REVOKE_USER_SESSIONS_SCRIPT`] for `user_id`, with
+    /// `kind_filter` empty (every session) or a `SessionKind` spelling, then
+    /// the clamped counter decrement for what it deleted. Returns the number
+    /// of live sessions removed.
+    async fn revoke_live_user_sessions(&self, user_id: &str, kind_filter: &str) -> Result<u64> {
+        let deleted_count: u64 = self
+            .client
+            .eval(
+                REVOKE_USER_SESSIONS_SCRIPT,
+                vec![self.user_sessions_key(user_id)],
+                vec![
+                    format!("{}session:", self.key_prefix),
+                    format!("{}family:", self.key_prefix),
+                    kind_filter.to_string(),
+                ],
+            )
+            .await
+            .map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })?;
+        if deleted_count > 0 {
+            let deleted_count_i64 =
+                i64::try_from(deleted_count).map_err(|_| Error::StoreError {
+                    detail: format!(
+                        "deleted session-key count {deleted_count} overflows i64 for DECRBY"
+                    ),
+                })?;
+            // Reconciled state, not an invariant: clamped, never asserted
+            // (see `decr_counter_clamped`).
+            self.decr_counter_clamped(deleted_count_i64).await?;
+        }
+        Ok(deleted_count)
+    }
+
     fn single_use_key(&self, key: &str) -> String {
         format!("{}single_use:{}", self.key_prefix, key)
     }
@@ -1227,7 +1344,8 @@ impl SessionRepository for ValkeySessionRepository {
 
     /// Remove the family's live generation and every retained retirement
     /// record, returning the combined count (SR5), enumerating through the
-    /// `{prefix}family:{family_id}` set. Each member is classified by which
+    /// `{prefix}family:{family_id}` set in one atomic
+    /// [`REVOKE_FAMILY_SCRIPT`]. Each member is classified by which
     /// of its two keys still exists — a live session (deleted with full
     /// `revoke_session` bookkeeping) or a retirement record (deleted without
     /// touching the counter, which never counted it). Idempotent: an unknown
@@ -1239,107 +1357,37 @@ impl SessionRepository for ValkeySessionRepository {
             "revoke_family: malformed family id {family_id:?}"
         );
 
-        let family_key = self.family_key(family_id);
-        let members: Vec<String> =
-            self.client
-                .smembers(&family_key)
-                .await
-                .map_err(|e| Error::StoreError {
-                    detail: e.to_string(),
-                })?;
-
-        let mut removed: u64 = 0;
-        let mut live_deleted: i64 = 0;
-        for hash in &members {
-            // Capture the owner before deleting so the user set stays
-            // consistent with the removal.
-            let user_id: Option<String> = self
-                .client
-                .hget(self.session_key(hash), "user_id")
-                .await
-                .map_err(|e| Error::StoreError {
-                    detail: e.to_string(),
-                })?;
-
-            let deleted_live: u64 =
-                self.client
-                    .del(self.session_key(hash))
-                    .await
-                    .map_err(|e| Error::StoreError {
-                        detail: e.to_string(),
-                    })?;
-            assert!(
-                deleted_live <= 1,
-                "DEL of a single key must return 0 or 1, got {deleted_live}"
-            );
-            if deleted_live == 1 {
-                removed += 1;
-                live_deleted += 1;
-                if let Some(user_id) = user_id {
-                    self.client
-                        .srem::<(), _, _>(self.user_sessions_key(&user_id), hash)
-                        .await
-                        .map_err(|e| Error::StoreError {
-                            detail: e.to_string(),
-                        })?;
-                }
-                self.client
-                    .srem::<(), _, _>(&family_key, hash.as_str())
-                    .await
-                    .map_err(|e| Error::StoreError {
-                        detail: e.to_string(),
-                    })?;
-                continue;
-            }
-
-            // Not live: either a retained retirement record or a stale
-            // membership whose keys expired natively.
-            let deleted_retired: u64 =
-                self.client
-                    .del(self.retired_key(hash))
-                    .await
-                    .map_err(|e| Error::StoreError {
-                        detail: e.to_string(),
-                    })?;
-            assert!(
-                deleted_retired <= 1,
-                "DEL of a single key must return 0 or 1, got {deleted_retired}"
-            );
-            if deleted_retired == 1 {
-                removed += 1;
-            }
-            self.client
-                .srem::<(), _, _>(&family_key, hash.as_str())
-                .await
-                .map_err(|e| Error::StoreError {
-                    detail: e.to_string(),
-                })?;
-        }
+        let outcome: Vec<i64> = self
+            .client
+            .eval(
+                REVOKE_FAMILY_SCRIPT,
+                vec![self.family_key(family_id)],
+                vec![
+                    format!("{}session:", self.key_prefix),
+                    format!("{}retired:", self.key_prefix),
+                    format!("{}user_sessions:", self.key_prefix),
+                ],
+            )
+            .await
+            .map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })?;
+        let [removed, live_deleted] = outcome[..] else {
+            return Err(Error::StoreError {
+                detail: "REVOKE_FAMILY_SCRIPT returned an unexpected shape".to_string(),
+            });
+        };
+        assert!(
+            0 <= live_deleted && live_deleted <= removed,
+            "REVOKE_FAMILY_SCRIPT: live={live_deleted} must lie within removed={removed}"
+        );
 
         // One clamped decrement for the whole family, not per delete.
         if live_deleted > 0 {
             self.decr_counter_clamped(live_deleted).await?;
         }
 
-        // The sweep empties the family; drop the set when nothing remains so
-        // an idle family's index does not linger forever as an empty key.
-        let remaining: u64 =
-            self.client
-                .scard(&family_key)
-                .await
-                .map_err(|e| Error::StoreError {
-                    detail: e.to_string(),
-                })?;
-        if remaining == 0 {
-            self.client
-                .del::<(), _>(&family_key)
-                .await
-                .map_err(|e| Error::StoreError {
-                    detail: e.to_string(),
-                })?;
-        }
-
-        Ok(removed)
+        Ok(removed.unsigned_abs())
     }
 
     #[instrument(skip(self))]
@@ -1587,56 +1635,10 @@ impl SessionRepository for ValkeySessionRepository {
 
     #[instrument(skip(self))]
     async fn revoke_all_user_sessions(&self, user_id: &str) -> Result<u64> {
-        let user_set_key = self.user_sessions_key(user_id);
-
-        let token_hashes: Vec<String> =
-            self.client
-                .smembers(&user_set_key)
-                .await
-                .map_err(|e| Error::StoreError {
-                    detail: e.to_string(),
-                })?;
-
-        // Delete every session key the user set names, then DECR the counter by exactly
-        // the number of keys that actually existed (a stale/already-expired member in the
-        // set must not decrement the counter). A single multi-key DEL both avoids an
-        // unbounded round-trip loop and returns the live-key count directly.
-        let deleted_count: u64 = if token_hashes.is_empty() {
-            0
-        } else {
-            let keys: Vec<String> = token_hashes
-                .iter()
-                .map(|token_hash| self.session_key(token_hash))
-                .collect();
-            self.client.del(keys).await.map_err(|e| Error::StoreError {
-                detail: e.to_string(),
-            })?
-        };
-        assert!(
-            deleted_count <= token_hashes.len() as u64,
-            "deleted session-key count must not exceed the number of member hashes read, \
-             got deleted={deleted_count} members={}",
-            token_hashes.len()
-        );
-
-        if deleted_count > 0 {
-            let deleted_count_i64 =
-                i64::try_from(deleted_count).map_err(|_| Error::StoreError {
-                    detail: format!(
-                        "deleted session-key count {deleted_count} overflows i64 for DECRBY"
-                    ),
-                })?;
-            // Reconciled state, not an invariant: clamped, never asserted
-            // (see `decr_counter_clamped`).
-            self.decr_counter_clamped(deleted_count_i64).await?;
-        }
-
-        self.client
-            .del::<(), _>(&user_set_key)
-            .await
-            .map_err(|e| Error::StoreError {
-                detail: e.to_string(),
-            })?;
+        // The live half is one atomic script; nothing of this user is left
+        // for a rotation to swap once it returns, so the retirement records
+        // swept below are final.
+        let deleted_count = self.revoke_live_user_sessions(user_id, "").await?;
 
         // The SR5 removal guarantee applied across all of the user's families:
         // their retained retirement records leave too. Retirement records are
@@ -1696,11 +1698,11 @@ impl SessionRepository for ValkeySessionRepository {
     }
 
     /// The kind-filtered sibling of `revoke_all_user_sessions` (SR5 scoped to
-    /// `session_kind`), with the same read-then-delete shape: inspect every
-    /// session the user set names, multi-key `DEL` only the matching live
-    /// keys, decrement the counter by what was actually deleted, unhook only
-    /// the matching hashes from the user and family sets, and sweep
-    /// `{prefix}retired:*` for this user's matching retirement records. A
+    /// `session_kind`): one atomic [`REVOKE_USER_SESSIONS_SCRIPT`] inspects
+    /// every session the user set names, deletes only the matching live
+    /// keys, and unhooks only the matching hashes from the user and family
+    /// sets; the counter is then decremented by what was actually deleted and
+    /// `{prefix}retired:*` swept for this user's matching retirement records. A
     /// missing or expired key is skipped (never treated as a live
     /// `first_party` session); absent/empty `session_kind` reads as
     /// `FirstParty`, so legacy and pre-rotation rows match only `FirstParty`.
@@ -1714,88 +1716,12 @@ impl SessionRepository for ValkeySessionRepository {
             !user_id.is_empty(),
             "revoke_user_sessions_by_kind: user_id must not be empty"
         );
-        let user_set_key = self.user_sessions_key(user_id);
-
-        let token_hashes: Vec<String> =
-            self.client
-                .smembers(&user_set_key)
-                .await
-                .map_err(|e| Error::StoreError {
-                    detail: e.to_string(),
-                })?;
-
-        // Classify each named session by its stored kind. A member whose key
-        // is gone (expired natively or already revoked) is stale index state,
-        // not a session of either kind.
-        let mut matching: Vec<(String, String)> = Vec::new();
-        for token_hash in &token_hashes {
-            let fields: std::collections::HashMap<String, String> = self
-                .client
-                .hgetall(self.session_key(token_hash))
-                .await
-                .map_err(|e| Error::StoreError {
-                    detail: e.to_string(),
-                })?;
-            if fields.is_empty() {
-                continue;
-            }
-            if decode_session_kind(fields.get("session_kind"))? != session_kind {
-                continue;
-            }
-            let family_id = fields.get("family_id").cloned().unwrap_or_default();
-            matching.push((token_hash.clone(), family_id));
-        }
-
-        // One multi-key DEL of the matching live keys; its return value is
-        // the number that still existed, which is both the counter decrement
-        // and the session count.
-        let deleted_count: u64 = if matching.is_empty() {
-            0
-        } else {
-            let keys: Vec<String> = matching
-                .iter()
-                .map(|(token_hash, _)| self.session_key(token_hash))
-                .collect();
-            self.client.del(keys).await.map_err(|e| Error::StoreError {
-                detail: e.to_string(),
-            })?
-        };
-        assert!(
-            deleted_count <= matching.len() as u64,
-            "deleted session-key count must not exceed the matching hashes read, \
-             got deleted={deleted_count} matching={}",
-            matching.len()
-        );
-
-        if deleted_count > 0 {
-            let deleted_count_i64 =
-                i64::try_from(deleted_count).map_err(|_| Error::StoreError {
-                    detail: format!(
-                        "deleted session-key count {deleted_count} overflows i64 for DECRBY"
-                    ),
-                })?;
-            // Reconciled state, not an invariant: clamped, never asserted
-            // (see `decr_counter_clamped`).
-            self.decr_counter_clamped(deleted_count_i64).await?;
-        }
-
-        if !matching.is_empty() {
-            let hashes: Vec<&str> = matching.iter().map(|(h, _)| h.as_str()).collect();
-            self.client
-                .srem::<(), _, _>(&user_set_key, hashes)
-                .await
-                .map_err(|e| Error::StoreError {
-                    detail: e.to_string(),
-                })?;
-            self.drop_set_if_empty(&user_set_key).await?;
-        }
-        for (token_hash, family_id) in &matching {
-            // A pre-rotation row belongs to no family and has no membership.
-            if family_id.is_empty() {
-                continue;
-            }
-            self.remove_family_member(family_id, token_hash).await?;
-        }
+        // The live half is one atomic script; no matching session is left
+        // for a rotation to swap once it returns, so the matching retirement
+        // records swept below are final.
+        let deleted_count = self
+            .revoke_live_user_sessions(user_id, session_kind.as_str())
+            .await?;
 
         // The same removal guarantee for retained retirement records: sweep
         // this prefix's `{prefix}retired:*` keys and remove only records of
@@ -3714,6 +3640,66 @@ mod tests {
             Err(Error::StoreError { .. })
         ));
 
+        cleanup_prefix(&repo).await;
+    }
+
+    /// A rotation swaps a fresh hash into the same index sets a revocation
+    /// enumerates. Each revocation's live half is one script, atomic against
+    /// the rotation script, so whichever of the two reaches the server first
+    /// (both `join!` orders are exercised) no generation of the family may be
+    /// left alive: a multi-round-trip revocation loses the replacement when
+    /// the rotation lands between its index read and its deletes.
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn revocation_racing_a_rotation_never_leaves_the_replacement_live() {
+        let repo = create_test_repo().await;
+        for round in 0..20_usize {
+            for method in ["family", "all", "kind"] {
+                let user = format!("usr_valkey_race_{method}_{round}");
+                let chain =
+                    session_contract::family_chain(&format!("valkey-race:{method}"), round, &user);
+                let gen0 = session_contract::as_oauth_client(chain.gen0.clone(), &[]);
+                let gen1 = session_contract::as_oauth_client(chain.gen1.clone(), &[]);
+                repo.store_refresh_token(&gen0).await.expect("store gen0");
+
+                let rotate = repo.rotate_refresh_token(gen0.refresh_token_hash.expose(), &gen1);
+                let revoke = async {
+                    match method {
+                        "family" => repo.revoke_family(&chain.family_id).await,
+                        "all" => repo.revoke_all_user_sessions(&user).await,
+                        _ => {
+                            repo.revoke_user_sessions_by_kind(&user, SessionKind::OauthClient)
+                                .await
+                        }
+                    }
+                };
+                // Alternate which side reaches the wire first.
+                let revoked = if round % 2 == 0 {
+                    tokio::join!(revoke, rotate).0
+                } else {
+                    tokio::join!(rotate, revoke).1
+                };
+                revoked.expect("revocation is one atomic script and never contends");
+
+                for session in [&gen0, &gen1] {
+                    assert!(
+                        repo.get_session_by_refresh_token(&session.refresh_token_hash)
+                            .await
+                            .expect("read after revoke")
+                            .is_none(),
+                        "{method} round {round}: generation {} survived the revocation",
+                        session.generation
+                    );
+                }
+                assert!(
+                    repo.list_live_sessions(&user, Timestamp::now(), 50)
+                        .await
+                        .expect("list")
+                        .is_empty(),
+                    "{method} round {round}: the user still lists a live session"
+                );
+            }
+        }
         cleanup_prefix(&repo).await;
     }
 

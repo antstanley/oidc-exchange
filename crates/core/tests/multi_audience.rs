@@ -583,35 +583,34 @@ async fn oauth_session_with_no_mintable_scopes_omits_scope() {
     assert_eq!(json["client_id"], CLIENT_ID);
 }
 
+/// OAuth 2.1 public clients always rotate: the rotation switch cannot be
+/// combined with the authorization server at load, and a `Config` that
+/// carries both anyway fails closed instead of answering an `oauth_client`
+/// refresh with a reusable token.
 #[tokio::test]
-async fn rotation_disabled_enforces_binding_and_returns_scope() {
+async fn rotation_disabled_never_serves_an_oauth_client_session() {
+    assert!(matches!(
+        Config::resolve(raw_config(Some(ALL_SCOPES), false)),
+        Err(Error::ConfigError { .. })
+    ));
+
     let repo = MockRepository::new();
     let audit = MockAuditLog::new();
-    let svc = service(
-        &repo,
-        &audit,
-        Config::resolve(raw_config(Some(ALL_SCOPES), false)).unwrap(),
-    );
+    let mut unvalidated = config(Some(ALL_SCOPES));
+    unvalidated.token.refresh_rotation = false;
+    let svc = service(&repo, &audit, unvalidated);
     let (user_id, _) = first_party_sign_in(&svc, &repo).await;
-    let (raw, family_id) = seed_oauth_session(&repo, &user_id, "norot", ALL_SCOPES).await;
+    let (raw, _) = seed_oauth_session(&repo, &user_id, "norot", ALL_SCOPES).await;
 
     let err = svc
-        .refresh(refresh(&raw))
+        .refresh(oauth_refresh(&raw))
         .await
-        .expect_err("client_id required");
-    assert!(matches!(err, Error::InvalidGrant { .. }));
-    let response = svc
-        .refresh(RefreshRequest {
-            scope: Some("mcp:write".into()),
-            ..oauth_refresh(&raw)
-        })
-        .await
-        .expect("refresh");
-    assert!(response.refresh_token.is_none());
-    assert_eq!(response.scope.as_deref(), Some("mcp:write"));
-    let (claims, _) = decode_claims(&response.access_token);
-    assert_eq!(claims.sid, session_id_for_family(&family_id));
-    assert_eq!(claims.aud, MCP_URI);
+        .expect_err("fails closed");
+    assert!(matches!(err, Error::ConfigError { .. }), "{err:?}");
+    assert!(
+        live(&repo, &raw).await.is_some(),
+        "the refusal neither rotates nor revokes the family"
+    );
 }
 
 #[tokio::test]

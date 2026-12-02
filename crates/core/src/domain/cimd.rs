@@ -733,11 +733,12 @@ struct LoopbackParts<'a> {
 
 fn loopback_ip_parts(uri: &str) -> Option<LoopbackParts<'_>> {
     // Scheme compared case-insensitively ("same scheme" = http).
-    let scheme_end = "http://".len();
-    if uri.len() < scheme_end || !uri[..scheme_end].eq_ignore_ascii_case("http://") {
+    // `get`/`split_at_checked`, not slicing: `uri` is caller-controlled and
+    // a multi-byte character may straddle the prefix boundary.
+    let (scheme, after) = uri.split_at_checked("http://".len())?;
+    if !scheme.eq_ignore_ascii_case("http://") {
         return None;
     }
-    let after = &uri[scheme_end..];
     if uri.contains('#') {
         return None;
     }
@@ -1409,5 +1410,20 @@ mod tests {
             &[],
             "https://client.example.com/cb"
         ));
+    }
+
+    /// `redirect_uri` is caller-controlled UTF-8: a multi-byte character
+    /// straddling the `http://` prefix boundary must not panic the slice.
+    #[test]
+    fn non_ascii_requested_uri_never_matches_and_never_panics() {
+        let r = reg(&["http://127.0.0.1/cb"]);
+        for requested in [
+            "http:/\u{e9}127.0.0.1/cb",
+            "http:\u{20ac}/127.0.0.1/cb",
+            "\u{1f600}\u{1f600}127.0.0.1/cb",
+            "http://127.0.0.1/c\u{e9}",
+        ] {
+            assert!(!match_cimd_redirect_uri(&r, requested), "{requested}");
+        }
     }
 }

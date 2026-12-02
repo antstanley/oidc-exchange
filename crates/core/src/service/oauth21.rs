@@ -92,6 +92,17 @@ const ERR_ACCESS_DENIED: &str = "access_denied";
 const ERR_SERVER_ERROR: &str = "server_error";
 const ERR_TEMPORARILY_UNAVAILABLE: &str = "temporarily_unavailable";
 
+/// Namespace of the single-use marker a code replay leaves for the family
+/// the code issued ([`code_replay_marker_key`]).
+const CODE_REPLAY_MARKER_PREFIX: &str = "oauth_code_replay:";
+
+/// The single-use key under which a replayed authorization code marks the
+/// session family it issued as revoked-on-arrival. See
+/// [`AppService::oauth_exchange_code`] for the protocol.
+pub fn code_replay_marker_key(family_id: &str) -> String {
+    format!("{CODE_REPLAY_MARKER_PREFIX}{family_id}")
+}
+
 /// Fixed reason for every redeem-time refusal; the client sees only the
 /// `invalid_grant` class, so a wrong verifier, an unknown code, and a replay
 /// are indistinguishable.
@@ -1183,6 +1194,16 @@ impl AppService {
     /// guessed online against one code. A replayed code revokes the family
     /// it issued and emits `OauthCodeReplayDetected`. Every refusal of a
     /// presented code is the same `InvalidGrant`.
+    ///
+    /// Replay revocation holds even when the replay races the first
+    /// redemption between its consume and its session store. Both sides
+    /// write the family's single-use replay marker
+    /// ([`code_replay_marker_key`]) and then act: the replay marks, then
+    /// revokes the family; the redemption stores the session, then tries to
+    /// claim the marker and revokes its own session if the claim fails.
+    /// Whichever order the two interleave in, either the replay's revocation
+    /// runs after the store (and removes the session) or its mark precedes
+    /// the redemption's claim (and the redemption removes it).
     pub async fn oauth_exchange_code(
         &self,
         request: OAuthCodeExchangeRequest,
@@ -1231,8 +1252,21 @@ impl AppService {
                 resource,
                 scopes,
             } => {
-                // Revoke first so an enforce-mode audit failure cannot leave
-                // the replayed family alive.
+                // Mark the family *before* revoking it: the first redemption
+                // may have consumed the code but not yet stored its session,
+                // in which case this revocation finds nothing. That
+                // redemption re-checks the marker after its store, so one of
+                // the two always removes the session (see the method docs).
+                // The result is irrelevant: `false` means an earlier replay
+                // already marked the family.
+                self.session_repo
+                    .put_single_use(
+                        &code_replay_marker_key(&family_id),
+                        self.code_replay_marker_deadline(now),
+                    )
+                    .await?;
+                // Revoke before auditing so an enforce-mode audit failure
+                // cannot leave the replayed family alive.
                 let sessions_revoked = self.session_repo.revoke_family(&family_id).await?;
                 let mut detail = oauth_detail(&client_id, &resource, &scopes);
                 detail.insert(
@@ -1332,6 +1366,30 @@ impl AppService {
         };
         self.session_repo.store_refresh_token(&session).await?;
 
+        // A replay that arrived after this request consumed the code but
+        // before the store above revoked a family that did not exist yet. It
+        // left the marker first, so claiming the marker here fails exactly
+        // when that happened: the session just stored is the replayed one
+        // and must not survive. (Winning the claim is harmless: a replay
+        // from now on finds the session stored and revokes it itself.)
+        let unreplayed = self
+            .session_repo
+            .put_single_use(
+                &code_replay_marker_key(&session.family_id),
+                self.code_replay_marker_deadline(now),
+            )
+            .await?;
+        if !unreplayed {
+            self.session_repo.revoke_family(&session.family_id).await?;
+            return self
+                .refuse_code(
+                    Some(auth_code.user_id.clone()),
+                    Some(auth_code.provider.clone()),
+                    &request,
+                )
+                .await;
+        }
+
         // ---- 6. Sign ----
         let effective_scopes: Vec<String> = auth_code
             .scopes
@@ -1380,6 +1438,19 @@ impl AppService {
             expires_in,
             scope: (!effective_scopes.is_empty()).then(|| effective_scopes.join(" ")),
         })
+    }
+
+    /// How long a code-replay marker must outlive `now`: long enough to cover
+    /// any redemption of the same code still in flight — the code's own
+    /// redemption window, and never less than one request's lifetime.
+    fn code_replay_marker_deadline(&self, now: Timestamp) -> Timestamp {
+        deadline_after(
+            now,
+            self.config
+                .oauth21
+                .auth_code_ttl
+                .max(self.config.server.request_timeout),
+        )
     }
 
     /// Audit `AuthenticationFailed` and refuse a presented code with the one

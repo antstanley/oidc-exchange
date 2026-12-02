@@ -235,7 +235,8 @@ impl Config {
     /// configured `adapter = "oidc"` provider; the effective issuer carries no
     /// query or fragment (RFC 8414 §2 — `oauth21.issuer` is checked at field
     /// level, this covers the `server.issuer` fallback); at least one
-    /// resource is configured; and every static `client_id` is distinct.
+    /// resource is configured; every static `client_id` is distinct; and
+    /// `token.refresh_rotation` is on (public clients must rotate).
     /// (The `consent_url`-derived cookie path is validated during
     /// [`OAuth21Config::resolve`], and per-client `redirect_uris` rules at
     /// field level.)
@@ -253,6 +254,17 @@ impl Config {
         }
         if oauth21.consent_url.is_none() {
             return Err(missing("consent_url"));
+        }
+        // Every OAuth 2.1 client is a public client, whose refresh tokens
+        // must rotate (OAuth 2.1 §4.3.1). The rotation switch is global, so
+        // the two cannot be combined.
+        if !self.token.refresh_rotation {
+            return Err(Error::ConfigError {
+                detail: "token.refresh_rotation = false cannot be combined with \
+                         oauth21.enabled = true: OAuth 2.1 public clients require \
+                         refresh-token rotation (OAuth 2.1 §4.3.1)"
+                    .to_string(),
+            });
         }
         match self.providers.get(upstream_provider) {
             Some(provider) if provider.adapter == IdentityProviderAdapter::Oidc => {}
@@ -957,8 +969,8 @@ pub struct RawOAuth21ClientConfig {
 
 /// Resolved `[oauth21]`: the opt-in OAuth 2.1 Authorization Server settings,
 /// its named resource/audience profiles (which live alongside the `[token]`
-/// first-party profile and are honoured by refresh even while the server is
-/// disabled), and its static clients.
+/// first-party profile; an `oauth_client` family refreshes against them only
+/// while the server is enabled), and its static clients.
 ///
 /// Every field is validated against its closed domain at load whether or not
 /// `enabled` is set; the cross-field completeness rules (required fields,
@@ -5458,6 +5470,21 @@ blocked_hosts = ["admin.example.com"]
         raw.oauth21.cimd.cache_ttl = "24h".into();
         raw.oauth21.cimd.max_cache_entries = 4096;
         Config::resolve(raw).expect("upper bounds are inclusive");
+    }
+
+    /// OAuth 2.1 public clients must rotate refresh tokens, and the switch
+    /// is global: the combination is refused at load, while the switch stays
+    /// available to a first-party-only deployment.
+    #[test]
+    fn oauth21_enabled_requires_refresh_rotation() {
+        let mut raw = enabled_raw();
+        raw.token.refresh_rotation = false;
+        assert_rejected(raw, "token.refresh_rotation = false cannot be combined");
+
+        let mut raw = default_raw_config();
+        raw.token.refresh_rotation = false;
+        let config = Config::resolve(raw).expect("first-party-only may disable rotation");
+        assert!(!config.token.refresh_rotation && !config.oauth21.enabled);
     }
 
     #[test]
