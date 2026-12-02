@@ -376,3 +376,27 @@ signature itself is unchanged):
 ### Noop
 
 The noop adapter disables user synchronization. It is the default when `user_sync.enabled` is `false` or the section is omitted.
+
+## OAuth 2.1 client resolution
+
+`GET /authorize` resolves the request's `client_id` through the `ClientResolver` port. `POST /token` never consults it, because the code already records the client and redirect URI it was issued to. Three adapters are available, and the server selects them from the `[oauth21]` configuration.
+
+### Static
+
+The static resolver looks the `client_id` up among the clients registered under `[oauth21.clients.<name>]`. That map is validated at startup, so the lookup never fails. An unregistered `client_id` is an unknown client. See [OAuth 2.1 Authorization Server](/guides/configuration/#oauth-21-authorization-server).
+
+### CIMD
+
+When `[oauth21.cimd] enabled = true`, a `client_id` that is an HTTPS URL and is not a registered client is resolved by fetching its Client ID Metadata Document. Registered clients are always checked first. The fetch is hardened against server-side request forgery:
+- The URL is validated before any network call.
+- Private and loopback ranges are blocked.
+- DNS is resolved once, and the connection is pinned to the validated addresses.
+- Redirects are refused.
+- The response body size and the fetch time are limited.
+- Optional host allow and block lists restrict which hosts can be fetched.
+
+Verified documents are cached for `cache_ttl`. Failures are never cached. See [Client ID Metadata Documents](/guides/configuration/#client-id-metadata-documents).
+
+### Noop
+
+The noop resolver knows no clients. It is used when `oauth21.enabled` is `false` or `server.role` is `"admin"`.
