@@ -224,6 +224,11 @@ named OAuth 2.1 resource profiles define separate audiences under
 `refresh_rotation` (bool, default `true`), `refresh_rotation_grace` (duration string,
 default `"10s"`) and `refresh_reuse_retention` (duration string, default `"24h"`).
 
+`refresh_rotation = false` is a first-party compatibility switch only. Every OAuth 2.1 client
+is a public client, whose refresh tokens must rotate (OAuth 2.1 §4.3.1), and the switch is
+global, so config resolution rejects `token.refresh_rotation = false` together with
+`oauth21.enabled = true` (`ConfigError`).
+
 `refresh_rotation_grace` is the window in which the immediately-preceding generation is
 still redeemable; config resolution rejects a value above `60s`, because the window is a
 deliberate weakening and an unbounded one is indistinguishable from no rotation.
@@ -476,6 +481,7 @@ Seven cross-field checks run in the same pass:
   from every other resource's `uri`, distinct from `token.audience`, and — whenever
   `internal_api` serves `operator_token` — distinct from `internal_api.token_audience`.
 - **OAuth 2.1 server completeness** (only when `oauth21.enabled = true`). `upstream_provider`, `upstream_redirect_uri`, and `consent_url` must be present; `upstream_provider` must name a configured `[providers.<name>]` with `adapter = "oidc"`; the effective issuer (`oauth21.issuer` or fallback `server.issuer`) must carry no query or fragment (RFC 8414 §2); when `consent_cookie_path` is omitted, `consent_url`'s URL path component must satisfy the `CookiePath` domain (rejecting `;`, paths longer than 256 bytes, or any other `CookiePath` violation before emitting `Set-Cookie`); at least one `[oauth21.resources.<name>]` entry must be configured; all `[oauth21.clients.*].client_id` values must be distinct; each client's `redirect_uris` must be non-empty, valid, and free of duplicates. At bootstrap on exchange-serving roles, `upstream_provider` must resolve an `authorization_endpoint` (configured or discovered). If `oauth21.clients` is empty when no dynamic client resolver is configured, bootstrap logs a structured startup warning; if `server.role` is `admin` or `all` with `internal_api.enabled = false`, bootstrap logs a structured startup warning that `/internal/oauth/transactions/*` is unmounted.
+- **OAuth 2.1 requires refresh rotation.** `token.refresh_rotation = false` together with `oauth21.enabled = true` is rejected at load: OAuth 2.1 clients are public clients, whose refresh tokens must rotate (OAuth 2.1 §4.3.1). The switch remains available to deployments that do not enable the authorization server.
 - **CIMD requires OAuth 2.1.** Setting `oauth21.cimd.enabled = true` while `oauth21.enabled = false` is rejected at load.
 - **CIMD timeout within request timeout.** When `oauth21.cimd.enabled = true`, `oauth21.cimd.timeout_ms` must not exceed `server.request_timeout`; an outbound metadata fetch that outlives the HTTP request layer is a misconfiguration. When `oauth21.cimd.enabled = false`, this cross-field check does not run so deployments with short `server.request_timeout` values are unaffected.
 

@@ -234,7 +234,8 @@ pub trait SessionRepository: Send + Sync {
     ///
     /// `key` must be a namespaced digest (`"nonce:<sha256hex>"` or
     /// `"assertion:<provider>:[d:]<sha256hex>"`) — storage never holds raw nonce or raw
-    /// assertion material.
+    /// assertion material — or the OAuth 2.1 code-replay marker
+    /// `"oauth_code_replay:<family_id>"`, which carries only the non-secret family id.
     async fn put_single_use(&self, key: &str, expires_at: Timestamp) -> Result<bool>;
 
     /// Atomically burn a single-use key: remove-and-report.

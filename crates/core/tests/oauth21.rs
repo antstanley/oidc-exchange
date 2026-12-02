@@ -3,7 +3,7 @@
 //! the `oauth21.enabled` refresh gate, and issuer/audience validation — all
 //! over the shared mocks.
 
-use oidc_exchange_core::time::SignedDuration;
+use oidc_exchange_core::time::{SignedDuration, Timestamp};
 use std::collections::{BTreeSet, HashMap};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -14,16 +14,17 @@ use sha2::{Digest, Sha256};
 use oidc_exchange_core::config::{Config, RawConfig};
 use oidc_exchange_core::domain::{
     is_valid_session_id, oauth21_digest, session_id_for_family, AccessTokenClaims, AuditEvent,
-    AuditEventType, AuditFailure, AuditOutcome, AuditSeverity, AuthTransactionState,
-    IdentityClaims, NewUser, OAuthApproveRequest, OAuthApproveResponse, OAuthDenyError,
-    OAuthDenyRequest, OperatorAuthMechanism, OperatorPrincipal, SessionKind, UserPatch, UserStatus,
+    AuditEventType, AuditFailure, AuditOutcome, AuditSeverity, AuthCodeConsumeResult,
+    AuthTransactionState, IdentityClaims, NewUser, OAuthApproveRequest, OAuthApproveResponse,
+    OAuthDenyError, OAuthDenyRequest, OperatorAuthMechanism, OperatorPrincipal, SessionKind,
+    UserPatch, UserStatus,
 };
 use oidc_exchange_core::error::Error;
-use oidc_exchange_core::ports::{IdentityProvider, UserRepository};
+use oidc_exchange_core::ports::{IdentityProvider, SessionRepository, UserRepository};
 use oidc_exchange_core::secret::Secret;
 use oidc_exchange_core::service::oauth21::{
-    parse_query, AuthorizeOutcome, AuthorizeRequest, CallbackOutcome, CallbackRequest,
-    ConsentRedirect, OAuthCodeExchangeRequest,
+    code_replay_marker_key, parse_query, AuthorizeOutcome, AuthorizeRequest, CallbackOutcome,
+    CallbackRequest, ConsentRedirect, OAuthCodeExchangeRequest,
 };
 use oidc_exchange_core::service::refresh::RefreshRequest;
 use oidc_exchange_core::service::revoke::RevokeRequest;
@@ -1407,6 +1408,81 @@ async fn code_is_single_use_and_replay_revokes_the_issued_family() {
         })
         .await;
     assert!(refreshed.is_err());
+}
+
+/// The replay half of the race protocol: a replay that arrives after the
+/// first redemption consumed the code but before it stored its session finds
+/// no session to revoke, and must leave the family's replay marker behind.
+#[tokio::test]
+async fn replay_before_the_first_session_is_stored_marks_the_family() {
+    let h = Harness::new(config());
+    let (code, _) = issued_code(&h, &["mcp:read"]).await;
+    let family_id = h.repo.get_all_authorization_codes().await[0]
+        .family_id
+        .clone();
+
+    // The first redemption, stopped between its consume and its store.
+    let now = Timestamp::now();
+    let consumed = h
+        .repo
+        .consume_authorization_code(
+            &oauth21_digest(&code),
+            now,
+            now + SignedDuration::from_hours(1),
+        )
+        .await
+        .expect("consume");
+    assert!(matches!(consumed, AuthCodeConsumeResult::Consumed(_)));
+
+    let replay = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await;
+    assert!(matches!(replay, Err(Error::InvalidGrant { .. })));
+    let replays = h.events_of(AuditEventType::OauthCodeReplayDetected).await;
+    assert_eq!(replays[0].detail["sessions_revoked"], 0);
+
+    let marker = h
+        .repo
+        .get_single_use_record(&code_replay_marker_key(&family_id))
+        .await
+        .expect("the replay marks the family before revoking it");
+    assert!(marker.expires_at > now);
+}
+
+/// The redemption half: a redemption that finds the family already marked by
+/// a replay revokes the session it just stored and is refused, so a replay
+/// landing inside the consume-to-store window can never leave a live session.
+#[tokio::test]
+async fn redemption_of_a_family_marked_by_a_replay_stores_no_surviving_session() {
+    let h = Harness::new(config());
+    let (code, _) = issued_code(&h, &["mcp:read"]).await;
+    let family_id = h.repo.get_all_authorization_codes().await[0]
+        .family_id
+        .clone();
+    // What the racing replay leaves behind before its (empty) revocation.
+    assert!(h
+        .repo
+        .put_single_use(
+            &code_replay_marker_key(&family_id),
+            Timestamp::now() + SignedDuration::from_mins(5),
+        )
+        .await
+        .expect("mark"));
+
+    let redeemed = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await;
+    assert!(matches!(redeemed, Err(Error::InvalidGrant { .. })));
+    assert!(
+        h.repo.get_all_sessions().await.is_empty(),
+        "the session stored for a replayed code must not survive"
+    );
+    assert!(h
+        .events_of(AuditEventType::OauthCodeExchanged)
+        .await
+        .is_empty());
 }
 
 #[tokio::test]

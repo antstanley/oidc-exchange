@@ -492,13 +492,33 @@ pub fn auth_code_pk(code_hash: &str) -> String {
     format!("AUTH_CODE#{code_hash}")
 }
 
-/// Encode an instant as the numeric epoch-seconds attribute OAuth 2.1 items
-/// carry for `expires_at`, `retain_until`, and `ttl` (the `SINGLEUSE`
-/// convention), so condition expressions compare numbers rather than
-/// RFC 3339 strings. Sub-second precision is truncated, which only ever
-/// shortens a deadline.
-pub fn epoch_seconds_attribute(instant: Timestamp) -> AttributeValue {
-    AttributeValue::N(instant.as_second().to_string())
+/// Encode an instant as the numeric attribute OAuth 2.1 items carry for
+/// `expires_at` and `retain_until`, and that their condition expressions
+/// compare `:now` against: decimal epoch seconds with all nine fractional
+/// digits (`1767225600.123456789`). A DynamoDB number holds 38 significant
+/// digits, so the instant round-trips exactly and compares numerically — the
+/// deadline a caller wrote is the deadline every store read and condition
+/// sees, as on the other stores.
+pub fn epoch_precise_attribute(instant: Timestamp) -> AttributeValue {
+    let nanos = instant.as_nanosecond();
+    assert!(nanos >= 0, "OAuth 2.1 deadlines never precede the epoch");
+    AttributeValue::N(format!(
+        "{}.{:09}",
+        nanos / NANOS_PER_SECOND,
+        nanos % NANOS_PER_SECOND
+    ))
+}
+
+const NANOS_PER_SECOND: i128 = 1_000_000_000;
+
+/// Encode an instant as the whole-epoch-seconds `ttl` attribute DynamoDB's
+/// native expiry requires, rounded **up** so the table never reaps an item
+/// before the precise deadline stored beside it.
+pub fn epoch_ttl_attribute(instant: Timestamp) -> AttributeValue {
+    let nanos = instant.as_nanosecond();
+    let ceil =
+        nanos.div_euclid(NANOS_PER_SECOND) + i128::from(nanos.rem_euclid(NANOS_PER_SECOND) != 0);
+    AttributeValue::N(ceil.to_string())
 }
 
 /// Builds the transaction item: `pk = AUTH_TX#<tx_id>`, `sk = AUTH_TX`, no GSI
@@ -561,9 +581,9 @@ pub fn auth_tx_to_item(tx: &AuthTransaction) -> HashMap<String, AttributeValue> 
     );
     item.insert(
         "expires_at".to_string(),
-        epoch_seconds_attribute(tx.expires_at),
+        epoch_precise_attribute(tx.expires_at),
     );
-    item.insert("ttl".to_string(), epoch_seconds_attribute(tx.expires_at));
+    item.insert("ttl".to_string(), epoch_ttl_attribute(tx.expires_at));
     item
 }
 
@@ -652,16 +672,13 @@ pub fn auth_code_to_item(code: &AuthorizationCode) -> HashMap<String, AttributeV
     }
     item.insert(
         "expires_at".to_string(),
-        epoch_seconds_attribute(code.expires_at),
+        epoch_precise_attribute(code.expires_at),
     );
     item.insert(
         "retain_until".to_string(),
-        epoch_seconds_attribute(code.retain_until),
+        epoch_precise_attribute(code.retain_until),
     );
-    item.insert(
-        "ttl".to_string(),
-        epoch_seconds_attribute(code.retain_until),
-    );
+    item.insert("ttl".to_string(), epoch_ttl_attribute(code.retain_until));
     item
 }
 
@@ -699,14 +716,23 @@ fn get_epoch_seconds(item: &HashMap<String, AttributeValue>, key: &str) -> Resul
         .ok_or_else(|| Error::StoreError {
             detail: format!("missing or invalid attribute: {key}"),
         })?;
-    let epoch = raw.parse::<i64>().map_err(|e| Error::StoreError {
-        detail: format!("invalid {key} epoch seconds: {e}"),
-    })?;
-    Timestamp::from_second(epoch)
-        .ok()
-        .ok_or_else(|| Error::StoreError {
-            detail: format!("{key} epoch seconds out of range: {epoch}"),
-        })
+    parse_epoch_precise(raw).ok_or_else(|| Error::StoreError {
+        detail: format!("invalid {key} epoch seconds"),
+    })
+}
+
+/// Parse the decimal epoch seconds [`epoch_precise_attribute`] writes: a
+/// non-negative integer part and an optional fraction of at most nine
+/// digits (DynamoDB normalizes trailing zeros away).
+fn parse_epoch_precise(raw: &str) -> Option<Timestamp> {
+    let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || !digits(whole) || !digits(fraction) || fraction.len() > 9 {
+        return None;
+    }
+    let seconds = whole.parse::<i64>().ok()?;
+    let nanos = format!("{fraction:0<9}").parse::<i32>().ok()?;
+    Timestamp::new(seconds, nanos).ok()
 }
 
 /// Reads a required `L`-of-`S` attribute. A missing attribute, a non-list,
@@ -1904,7 +1930,10 @@ mod tests {
         assert_eq!(item.get("sk").unwrap().as_s().unwrap(), AUTH_TX_SK);
         assert!(!item.contains_key("GSI1pk"), "transactions never use GSI1");
         let expires = tx.expires_at.as_second().to_string();
-        assert_eq!(item.get("expires_at").unwrap().as_n().unwrap(), &expires);
+        assert_eq!(
+            item.get("expires_at").unwrap().as_n().unwrap(),
+            &format!("{expires}.000000000")
+        );
         assert_eq!(item.get("ttl").unwrap().as_n().unwrap(), &expires);
         assert_eq!(item_to_auth_tx(&item).unwrap(), tx);
 
@@ -1943,7 +1972,12 @@ mod tests {
                 "expires_at",
                 Some(AttributeValue::S("2030-01-01T00:00:00Z".to_string())),
             ),
-            ("expires_at", Some(AttributeValue::N("1.5".to_string()))),
+            ("expires_at", Some(AttributeValue::N("-1.5".to_string()))),
+            ("expires_at", Some(AttributeValue::N("1.5E3".to_string()))),
+            (
+                "expires_at",
+                Some(AttributeValue::N("1.0000000001".to_string())),
+            ),
             ("email", Some(AttributeValue::N("1".to_string()))),
             (
                 "requested_scopes",
@@ -1988,6 +2022,42 @@ mod tests {
             &consumed.retain_until.as_second().to_string()
         );
         assert_eq!(item_to_auth_code(&item).unwrap(), consumed);
+    }
+
+    /// OAuth 2.1 deadlines round-trip to the nanosecond (as DynamoDB hands
+    /// them back, trailing zeros trimmed, too), while the native `ttl` is the
+    /// deadline rounded up to a whole second so the table never reaps early.
+    #[test]
+    fn oauth_deadlines_keep_sub_second_precision_and_ttl_rounds_up() {
+        let whole = Timestamp::from_second(1_900_000_000).unwrap();
+        let precise = whole + SignedDuration::from_nanos(123_456_789);
+        let mut tx = sample_auth_tx();
+        tx.expires_at = precise;
+        let item = auth_tx_to_item(&tx);
+        assert_eq!(
+            item.get("expires_at").unwrap().as_n().unwrap(),
+            "1900000000.123456789"
+        );
+        assert_eq!(item.get("ttl").unwrap().as_n().unwrap(), "1900000001");
+        assert_eq!(item_to_auth_tx(&item).unwrap().expires_at, precise);
+
+        let mut code = sample_auth_code();
+        code.expires_at = precise;
+        code.retain_until = precise + SignedDuration::from_millis(500);
+        let item = auth_code_to_item(&code);
+        assert_eq!(item.get("ttl").unwrap().as_n().unwrap(), "1900000001");
+        let restored = item_to_auth_code(&item).unwrap();
+        assert_eq!(restored.expires_at, code.expires_at);
+        assert_eq!(restored.retain_until, code.retain_until);
+
+        assert_eq!(epoch_ttl_attribute(whole).as_n().unwrap(), "1900000000");
+        for (raw, nanos) in [("1900000000", 0), ("1900000000.5", 500_000_000)] {
+            assert_eq!(
+                parse_epoch_precise(raw),
+                Some(whole + SignedDuration::from_nanos(nanos)),
+                "{raw}"
+            );
+        }
     }
 
     #[test]

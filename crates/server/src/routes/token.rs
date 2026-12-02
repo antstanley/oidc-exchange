@@ -315,7 +315,12 @@ impl TokenGrant {
                 if code_verifier.is_some() {
                     return Err(cross_grant("code_verifier", REFRESH_TOKEN));
                 }
-                let refresh_token = form.refresh_token.ok_or_else(|| missing("refresh_token"))?;
+                // An empty value is as unusable as an absent one, and
+                // `AppService::refresh` asserts a non-empty token.
+                let refresh_token = form
+                    .refresh_token
+                    .filter(|token| !token.is_empty())
+                    .ok_or_else(|| missing("refresh_token"))?;
                 Ok(TokenGrant::RefreshToken {
                     refresh_token,
                     resource: form.resource,
@@ -604,6 +609,10 @@ mod tests {
         }
 
         expect_missing(form_with_grant("refresh_token"), "refresh_token");
+        // `refresh_token=` (present but empty) is missing, not a panic.
+        let mut empty = form_with_grant("refresh_token");
+        empty.refresh_token = Some(String::new());
+        expect_missing(empty, "refresh_token");
     }
 
     #[test]

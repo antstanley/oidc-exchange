@@ -144,6 +144,37 @@ test("actions are referenced by exact release tag, with reviewed non-semver exce
   }
 });
 
+test("job-level reusable workflow calls are refused by both validators", () => {
+  const lock = [
+    "version: 'v0.0.3'",
+    "workflows:",
+    "  '.github/workflows/fixture.yml':",
+    "    - 'actions/setup-node@v7.1.0'",
+    "dependencies:",
+    "  'actions/setup-node@v7.1.0':",
+    "    commit: 'sha1-949feb2413d6458794dcd2491c4babbbce0c15c1'",
+    "",
+  ].join("\n");
+  for (const uses of [
+    "octo-org/shared/.github/workflows/build.yml@v1.2.3",
+    "octo-org/shared/.github/workflows/build.yml@main",
+    "octo-org/shared/.github/workflows/build.yml@949feb2413d6458794dcd2491c4babbbce0c15c1",
+    "./.github/workflows/ci.yml",
+  ]) {
+    const workflow = [
+      oneStep("actions/setup-node@v7.1.0").trimEnd(),
+      "  delegated:",
+      "    permissions:",
+      "      contents: read",
+      `    uses: ${uses}`,
+      "",
+    ].join("\n");
+    const expected = `fixture.yml:delegated: job-level reusable workflow calls are not permitted: ${uses}`;
+    assert.deepEqual(validateWorkflow(workflow, "fixture.yml"), [expected], uses);
+    assert.deepEqual(validateLockfileCoverage(workflow, "fixture.yml", lock), [expected], uses);
+  }
+});
+
 test("every referenced action must be locked to a full commit in actions.lock", () => {
   const workflow = oneStep("actions/setup-node@v7.1.0").replace(
     "    steps:\n",

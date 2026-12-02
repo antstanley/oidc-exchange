@@ -563,6 +563,18 @@ impl AppService {
             "refresh_without_rotation: stored session must carry a hash"
         );
 
+        // Public OAuth 2.1 clients must rotate (OAuth 2.1 §4.3.1). Config
+        // validation refuses `oauth21.enabled` with rotation off; a `Config`
+        // built any other way fails closed here rather than handing a public
+        // client a reusable refresh token. (With the server disabled, the
+        // binding check below refuses the family as `InvalidToken`.)
+        if session.session_kind == SessionKind::OauthClient && self.config.oauth21.enabled {
+            return Err(Error::ConfigError {
+                detail: "token.refresh_rotation = false cannot serve oauth_client sessions"
+                    .to_string(),
+            });
+        }
+
         if session.expires_at < Timestamp::now() {
             return self
                 .refuse_with_validation_failed(
