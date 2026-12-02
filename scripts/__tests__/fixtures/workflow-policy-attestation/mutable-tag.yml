@@ -3,17 +3,17 @@ jobs:
   build-binaries:
     permissions: {contents: read, id-token: write, attestations: write}
     steps:
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+      - uses: actions/attest-build-provenance@v4.2.2
         with: {subject-checksums: "target/${{ matrix.target }}/${{ matrix.artifact }}.sha256"}
   build-docker:
     permissions: {contents: read, packages: write, id-token: write, attestations: write}
     steps:
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+      - uses: actions/attest-build-provenance@v4.2.2
         with: {subject-name: "ghcr.io/${{ github.repository }}:latest", subject-digest: "${{ steps.build.outputs.digest }}"}
   docker-manifest:
     permissions: {contents: read, packages: write, id-token: write, attestations: write}
     steps:
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+      - uses: actions/attest-build-provenance@v4.2.2
         with: {subject-name: "ghcr.io/${{ github.repository }}", subject-digest: "${{ steps.manifest.outputs.digest }}"}
   create-release:
     needs: [build-binaries, docker-manifest]

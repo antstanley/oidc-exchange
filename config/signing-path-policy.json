@@ -25,26 +25,5 @@
     "signature",
     "sha2"
   ],
-  "exceptions": [
-    {
-      "mode": "workspace-all-targets",
-      "package": "rsa",
-      "version": "0.10.0-rc.20",
-      "path": ["oidc-exchange-adapters@0.6.0", "rsa@0.10.0-rc.20"],
-      "rationale": "Existing direct KMS public-key parse and verification dependency; private-key operations remain test-only. Detection lands without a broad cryptography upgrade.",
-      "owner": "Ant Stanley",
-      "expires": "2027-01-15",
-      "review_date": "2026-12-01"
-    },
-    {
-      "mode": "linux-release-target",
-      "package": "rsa",
-      "version": "0.10.0-rc.20",
-      "path": ["oidc-exchange-adapters@0.6.0", "rsa@0.10.0-rc.20"],
-      "rationale": "Existing direct KMS verification dependency on the release target; no broad cryptography upgrade is performed.",
-      "owner": "Ant Stanley",
-      "expires": "2027-01-15",
-      "review_date": "2026-12-01"
-    }
-  ]
+  "exceptions": []
 }

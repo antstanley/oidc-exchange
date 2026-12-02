@@ -232,6 +232,17 @@ The codebase uses the hexagonal architecture to make testing straightforward:
 - Use the mock implementations from `test-utils` — do not duplicate mock logic.
 - Tests that need external services must be `#[ignore]` so the default `cargo nextest run` works without Docker.
 
+### GitHub Actions workflows
+
+Reference actions by exact release tag (`owner/repo@vX.Y.Z`), never a floating major, branch, or SHA. After adding a workflow or changing any `uses:`, refresh the lockfile and commit it with the workflow change:
+
+```bash
+gh extension install github/gh-actions-lock   # once
+gh actions-lock                               # pins every action in .github/workflows/actions.lock
+```
+
+CI verifies the lockfile upstream, and `pnpm test:supply-chain` checks that every `uses:` is locked.
+
 ## Code Organization
 
 ### Crate structure

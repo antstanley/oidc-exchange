@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import YAML from "yaml";
-import { validateWorkflow, validateWorkflowFile } from "../workflow-policy.mjs";
+import { validateLockfileCoverage, validateWorkflow, validateWorkflowFile } from "../workflow-policy.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const WORKFLOW_DIRECTORY = join(REPO_ROOT, ".github/workflows");
@@ -107,5 +107,74 @@ test("attestation policy fixtures reject broken subject and authority handoff", 
       "release.yml",
     ),
     [],
+  );
+});
+
+function oneStep(uses) {
+  return [
+    "jobs:",
+    "  build:",
+    "    runs-on: ubuntu-latest",
+    "    permissions:",
+    "      contents: read",
+    "    steps:",
+    `      - uses: ${uses}`,
+    "",
+  ].join("\n");
+}
+
+test("actions are referenced by exact release tag, with reviewed non-semver exceptions", () => {
+  for (const uses of [
+    "actions/setup-node@v7.1.0",
+    "dtolnay/rust-toolchain@stable",
+    "github/gh-actions-lock@verify/v0.5.1",
+  ])
+    assert.deepEqual(validateWorkflow(oneStep(uses), "fixture.yml"), [], uses);
+  for (const uses of [
+    "actions/setup-node@v7",
+    "actions/setup-node@v7.1",
+    "actions/setup-node@main",
+    "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
+    "actions/setup-node@v7.1.0-rc.1",
+    "dtolnay/rust-toolchain@master",
+    "github/gh-actions-lock@verify/v0",
+  ]) {
+    const errors = validateWorkflow(oneStep(uses), "fixture.yml");
+    assert.ok(errors.some((e) => e.includes("action is not pinned to an exact release tag")), uses);
+  }
+});
+
+test("every referenced action must be locked to a full commit in actions.lock", () => {
+  const workflow = oneStep("actions/setup-node@v7.1.0").replace(
+    "    steps:\n",
+    "    steps:\n      - uses: Swatinem/rust-cache@v2.9.3\n",
+  );
+  const lock = (commit) =>
+    [
+      "version: 'v0.0.3'",
+      "workflows:",
+      "  '.github/workflows/fixture.yml':",
+      "    - 'actions/setup-node@v7.1.0'",
+      "    - 'swatinem/rust-cache@v2.9.3'",
+      "dependencies:",
+      "  'actions/setup-node@v7.1.0':",
+      `    commit: '${commit}'`,
+      "  'swatinem/rust-cache@v2.9.3':",
+      "    commit: 'sha1-d1527c8f67ef9af357290475d4af4b0fab8f12e0'",
+      "",
+    ].join("\n");
+  const full = "sha1-949feb2413d6458794dcd2491c4babbbce0c15c1";
+  assert.deepEqual(validateLockfileCoverage(workflow, "fixture.yml", lock(full)), []);
+  assert.ok(
+    validateLockfileCoverage(workflow, "fixture.yml", lock("sha1-949feb2"))
+      .some((e) => e.includes("not locked to a full commit")),
+  );
+  assert.ok(
+    validateLockfileCoverage(workflow.replace("v7.1.0", "v7.2.0"), "fixture.yml", lock(full))
+      .some((e) => e.includes("actions/setup-node@v7.2.0 has no actions.lock entry")),
+  );
+  assert.ok(
+    validateLockfileCoverage(workflow, "other.yml", lock(full))
+      .some((e) => e.includes("other.yml: not recorded in actions.lock")),
   );
 });

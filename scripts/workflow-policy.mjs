@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import YAML from "yaml";
 
 const ROOT = resolve(import.meta.dirname, "..");
+const ACTIONS_LOCK = resolve(ROOT, ".github/workflows/actions.lock");
 const PYPROJECT = resolve(ROOT, "bindings/python/pyproject.toml");
 const UV_LOCK = resolve(ROOT, "bindings/python/uv.lock");
 
@@ -30,7 +31,29 @@ export const ALLOWED_WRITE_PERMISSIONS = new Map([
   ["preview.yml:destroy", new Set(["id-token", "pull-requests"])],
 ]);
 
-const ACTION_SHA = /^[^\s@]+@[0-9a-f]{40}$/;
+// Workflows reference actions by exact stable release tag; the commit each tag
+// resolved to is recorded in .github/workflows/actions.lock (gh actions-lock),
+// which CI re-verifies upstream and the runner checks at job start. Floating
+// majors (`@v4`), branches, and raw SHAs are rejected so every reference reads
+// as a reviewed release and every pin lives in the one lockfile.
+const ACTION_TAG = /^[\w.-]+\/[\w.-]+@v\d+\.\d+\.\d+$/;
+// Reviewed exceptions with no `vX.Y.Z` release tag. Their commits are still
+// locked in actions.lock; `gh actions-lock --relock` advances the branch pin.
+const LOCKED_NON_SEMVER_REFS = [
+  /^dtolnay\/rust-toolchain@stable$/, // publishes toolchain branches, not release tags
+  /^github\/gh-actions-lock@verify\/v\d+\.\d+\.\d+$/, // the verify action's own tag scheme
+];
+const LOCKED_COMMIT = /^sha1-[0-9a-f]{40}$/;
+
+function isPinnedActionRef(uses) {
+  return ACTION_TAG.test(uses) || LOCKED_NON_SEMVER_REFS.some((pattern) => pattern.test(uses));
+}
+
+/** Lowercase the owner/repo part of a pin key; the lockfile records it lowercased. */
+function pinKey(uses) {
+  const at = uses.indexOf("@");
+  return `${uses.slice(0, at).toLowerCase()}${uses.slice(at)}`;
+}
 const EXACT_STABLE_VERSION = /^\d+\.\d+\.\d+$/;
 const MATURIN_ACTION = /^PyO3\/maturin-action@/;
 const COSIGN_ACTION = /^sigstore\/cosign-installer@/;
@@ -81,8 +104,8 @@ export function validateWorkflow(text, workflowName) {
     }
     assert.ok(Array.isArray(job.steps));
     for (const step of job.steps) {
-      if (step.uses && !ACTION_SHA.test(step.uses))
-        errors.push(`${key}: action is not pinned: ${step.uses}`);
+      if (step.uses && !isPinnedActionRef(step.uses))
+        errors.push(`${key}: action is not pinned to an exact release tag: ${step.uses}`);
       if (MATURIN_ACTION.test(String(step.uses ?? ""))) {
         const version = step.with?.["maturin-version"];
         if (typeof version !== "string" || !EXACT_STABLE_VERSION.test(version))
@@ -158,8 +181,7 @@ export function validateWorkflow(text, workflowName) {
   }
 
   if (workflowName === "release.yml") {
-    const attestAction =
-      "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8";
+    const attestAction = "actions/attest-build-provenance@v4.2.2";
     const binaryJob = workflow.jobs["build-binaries"];
     const dockerJob = workflow.jobs["build-docker"];
     const manifestJob = workflow.jobs["docker-manifest"];
@@ -229,9 +251,38 @@ export function validateWorkflow(text, workflowName) {
   return errors;
 }
 
+/**
+ * Every action a workflow references must be recorded for that workflow in the
+ * Actions lockfile, and every recorded pin must resolve to a full commit. The
+ * upstream check (did the tag move, does the commit still exist) is
+ * `gh actions-lock --verify` in CI; this is the offline coverage half.
+ */
+export function validateLockfileCoverage(text, workflowName, lockText) {
+  const workflow = YAML.parse(text);
+  const lock = YAML.parse(lockText);
+  const errors = [];
+  const lockPath = `.github/workflows/${workflowName}`;
+  const locked = new Set(lock?.workflows?.[lockPath] ?? []);
+  if (locked.size === 0) errors.push(`${workflowName}: not recorded in actions.lock`);
+  for (const [jobName, job] of Object.entries(workflow.jobs ?? {})) {
+    for (const step of job.steps ?? []) {
+      if (!step.uses) continue;
+      const key = pinKey(step.uses);
+      if (!locked.has(key))
+        errors.push(`${workflowName}:${jobName}: ${step.uses} has no actions.lock entry`);
+      else if (!LOCKED_COMMIT.test(String(lock.dependencies?.[key]?.commit ?? "")))
+        errors.push(`${workflowName}:${jobName}: ${step.uses} is not locked to a full commit`);
+    }
+  }
+  return errors;
+}
+
 export function validateWorkflowFile(path, workflowName) {
   const text = readFileSync(path, "utf8");
   assert.ok(text.length > 0);
   assert.ok(workflowName.endsWith(".yml"));
-  return validateWorkflow(text, workflowName);
+  return [
+    ...validateWorkflow(text, workflowName),
+    ...validateLockfileCoverage(text, workflowName, readFileSync(ACTIONS_LOCK, "utf8")),
+  ];
 }

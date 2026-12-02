@@ -96,7 +96,7 @@ Download a binary from the project download host, `https://dl.oidc-exchange.iams
 
 ## From source
 
-Install a recent stable [Rust](https://rustup.rs/) toolchain. Continuous integration (CI) uses the `stable` toolchain and the Docker image builds with `rust:1.99`. Build the binary with:
+Install a recent stable [Rust](https://rustup.rs/) toolchain. Continuous integration (CI) uses the `stable` toolchain and the Docker image builds with `rust:1.100`. Build the binary with:
 
 ```bash
 git clone https://github.com/antstanley/oidc-exchange.git
