@@ -75,6 +75,7 @@ Ports are asynchronous Rust traits defined in `crates/core/src/ports/`. They spe
 | Identity provider | `IdentityProvider` | Code exchange, ID token validation, revocation | Standard OIDC, Apple, atproto (planned) |
 | User sync | `UserSync` | Notify external systems of user lifecycle events | Webhook, Noop |
 | Rate limiting | `RateLimiter` | Request and failed-authentication budgets | In-process fixed window, Noop |
+| OAuth 2.1 clients | `ClientResolver` | Resolve an OAuth 2.1 `client_id` to verified client metadata for `/authorize` | Static (`[oauth21.clients]`), CIMD (HTTPS metadata documents), Noop |
 
 All ports return `Result<T>` with a core error type. Adapters convert their internal errors to this type before returning them. The core does not depend on adapter-specific error types.
 

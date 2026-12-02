@@ -4,6 +4,93 @@ Upgrade and migration notes for each release. The full per-change log is
 [`bindings/nodejs/CHANGELOG.md`](bindings/nodejs/CHANGELOG.md), which also feeds the GitHub
 Release text.
 
+## 0.7.0
+
+0.7.0 adds an opt-in OAuth 2.1 Authorization Server, so the service can issue tokens to
+downstream resource servers such as remote MCP servers. All the new features are off by default,
+and existing first-party deployments need no configuration changes. Before upgrading, read
+**Behaviour changes**, and if you maintain your own adapters, **Changes for custom adapters**.
+
+### Features
+
+- **OAuth 2.1 resource profiles.** `[oauth21.resources.<name>]` defines a named audience: its
+  exact `aud` URI, optional access and refresh token lifetimes, and the most scopes a session may
+  be granted. Sessions are isolated per audience. A refresh token issued for one audience never
+  mints tokens for another, and `POST /revoke` acts on the audience the token was issued for.
+- **OAuth 2.1 Authorization Server** (`[oauth21] enabled = true`). It serves `GET /authorize`,
+  `GET /callback`, the authorization-code grant on `POST /token`, and RFC 8414 metadata at
+  `/.well-known/oauth-authorization-server`, for public clients registered under
+  `[oauth21.clients]`.
+  - Users sign in through an upstream OIDC provider (`upstream_provider`).
+  - PKCE is required, and `S256` is the only method accepted.
+  - Codes are single use. Replaying a code revokes the session family it issued.
+  - Consent is handed to your app at `consent_url`, which approves or denies through
+    `GET /internal/oauth/transactions/{txId}` and its `approve` and `deny` routes.
+- **Client ID Metadata Documents** (`[oauth21.cimd] enabled = true`). An HTTPS URL `client_id`
+  that isn't registered under `[oauth21.clients]` is resolved by fetching its metadata document.
+  - The URL is validated before any network call.
+  - Private, loopback and other special-purpose addresses are blocked, including IPv4-mapped and
+    NAT64 forms.
+  - DNS is resolved once and the connection is pinned to the validated address.
+  - Redirects are not followed, and the body size and fetch time are limited.
+  - Optional host allow and block lists restrict which hosts can be fetched.
+- **Session management for OAuth clients.** Sessions record their kind (`first_party` or
+  `oauth_client`), audience, client and granted scopes, and `GET /internal/users/{id}/sessions`
+  returns these.
+  - `DELETE /internal/users/{id}/sessions?session_kind=…` revokes only one kind of session.
+  - `PATCH /internal/users/{id}/sessions/{sessionId}/scopes` permanently narrows a session's
+    scopes.
+
+### Behaviour changes
+
+- **Configured durations are capped at 1000 years** (`"365000d"`). A larger value is now a
+  startup error that names the field. Previously a "never expires" value such as `"9999999d"` was
+  accepted, and depending on the store it then failed or misbehaved at runtime.
+- **`token.refresh_rotation = false` can't be combined with `oauth21.enabled = true`.** OAuth 2.1
+  requires refresh-token rotation for public clients, so this pairing is now a startup error.
+  First-party-only deployments can still turn rotation off.
+- **Stored timestamps are parsed strictly.** Timestamps read from the stores and the paging cursor
+  must be RFC 3339 with a `Z` or `±HH:MM` offset, which is the only form this service has ever
+  written. Rows written by earlier versions read back unchanged.
+- **An empty `refresh_token=` on `POST /token`** now returns `400 invalid_request`. It previously
+  caused a `500`.
+- **Session-store race fixes.**
+  - Valkey: a revocation that ran during a refresh could leave the newly issued token live. Family
+    and user revocations are now atomic with respect to refresh-token rotation.
+  - DynamoDB: a refresh no longer drops another of the same user's sessions from their session
+    list.
+  - DynamoDB: a rotation that conflicts with another transaction is retried instead of returning
+    a `500`.
+
+### Changes for custom adapters
+
+- **Timestamps are `jiff::Timestamp`.** The Rust crates moved from `chrono`, which is no longer
+  maintained (RUSTSEC-2026-0543), to `jiff`. Every port signature and domain field that used
+  `DateTime<Utc>` now uses `Timestamp`, re-exported from `oidc_exchange_core::time`. Write
+  timestamps through `Rfc3339::to_rfc3339`, and read them with `time::parse_rfc3339`, so new rows
+  keep the existing text format.
+- **New `SessionRepository` methods.** Adapters must implement:
+  - the OAuth 2.1 transaction and code methods: `put_auth_transaction`,
+    `claim_auth_transaction_for_callback`, `set_auth_transaction_awaiting_consent`,
+    `get_auth_transaction`, `approve_auth_transaction`, `deny_auth_transaction`,
+    `delete_auth_transaction` and `consume_authorization_code`
+  - `revoke_user_sessions_by_kind`
+  - `update_session_scopes`
+- **New session fields.** `Session` and `SessionSummary` carry `session_kind`, `audience`,
+  `client_id`, `client_name` and `scopes`, and `RetiredRefreshToken` carries `session_kind`.
+  Stores must persist them.
+  Rows written before this release, which lack these fields, read back as `first_party` sessions
+  for the default audience.
+- **New `IdentityProvider::authorization_url` method.** It is used when a provider is the OAuth
+  2.1 upstream.
+- **New `ClientResolver` port** for CIMD clients.
+
+### Toolchain
+
+- The container image builds with Rust 1.100.
+- The Node.js tooling and CI use Node 26.14 and pnpm 12.25.
+- Every GitHub Actions workflow is pinned through `.github/workflows/actions.lock`.
+
 ## 0.6.0
 
 - **Revoke sessions through the internal API.** Two routes act on the list
