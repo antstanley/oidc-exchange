@@ -90,7 +90,7 @@ To upgrade, rebuild the auth service so it picks up the updated `config/oidc-exc
 
 - **Brief sign-in and refresh errors:** IAM permissions move to the new key slightly before the Lambda function finishes updating, so sign-in and token refresh can fail briefly during the deploy.
 - **Old access tokens stop verifying:** As soon as the Lambda switches keys, `/auth/keys` publishes only the new key, so access tokens signed by the old key stop verifying. Refresh tokens are not signed, so an app that refreshes after the switch receives a new access token without the user signing in again.
-- **Some users may have to sign in again:** The service retires the old refresh token before it signs the new access token. A client that tries to refresh while signing is failing can be left with a retired refresh token, and its session then ends. Sessions that do not refresh during the swap are unaffected.
+- **Some users may have to sign in again:** While signing is failing, versions up to 0.7.0 still retire the refresh token a client sends. That client is left without a valid refresh token, and its session can end. Sessions that do not refresh during the swap are unaffected.
 - **Config must match the new key:** The rebuilt service must include `algorithm = "ES384"` and the new `kid` from `config/oidc-exchange.toml`. If it still runs with `ES256`, every signing request will fail.
 
 This example swaps keys in a single deploy and accepts that short interruption. If you need zero-downtime rotation, see [Rotate signing keys](https://oidc-exchange.iamstan.dev/guides/key-rotation/).

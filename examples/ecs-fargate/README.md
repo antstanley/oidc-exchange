@@ -91,7 +91,7 @@ This example switched its signing key from P-256 to P-384. Terraform supplies th
 
 - **Temporary downtime for sign-in and refresh (a few minutes):** Terraform schedules the old KMS key for deletion before creating the new one, and AWS does not allow a key pending deletion to sign tokens. Tasks still running the old task definition will fail sign-in and refresh requests until ECS finishes replacing them.
 - **Old access tokens stop verifying:** Once the new tasks handle traffic, `/keys` lists only the new key, so access tokens signed by the old key stop verifying. Refresh tokens are not signed, so a client that refreshes once the new tasks are serving receives a new access token without the user signing in again.
-- **Some users may have to sign in again:** The service retires the old refresh token before it signs the new access token. A client that tries to refresh while signing is failing can be left with a retired refresh token, and its session then ends. Sessions that do not refresh during the swap are unaffected.
+- **Some users may have to sign in again:** While signing is failing, versions up to 0.7.0 still retire the refresh token a client sends. That client is left without a valid refresh token, and its session can end. Sessions that do not refresh during the swap are unaffected.
 - **Old key deletion:** KMS permanently deletes the old key after its 30-day waiting period.
 
 This example replaces the key in a single step and accepts that downtime. To rotate keys without interruption, create the new key alongside the old one and follow [Rotate signing keys](https://oidc-exchange.iamstan.dev/guides/key-rotation/).
