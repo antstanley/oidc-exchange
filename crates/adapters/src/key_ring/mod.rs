@@ -14,6 +14,7 @@ use oidc_exchange_core::config::SigningAlgorithm;
 use oidc_exchange_core::error::{Error, Result};
 use oidc_exchange_core::ports::KeyManager;
 use p384::pkcs8::der::Document;
+use rsa::traits::PublicKeyParts as _;
 
 use crate::kms::{parse_spki_to_jwk, verify_locally};
 
@@ -21,15 +22,14 @@ use crate::kms::{parse_spki_to_jwk, verify_locally};
 /// 1 KiB; anything larger is not a public key.
 pub const MAX_PUBLIC_KEY_PEM_BYTES: u64 = 16 * 1024;
 
-/// Smallest RSA modulus, in bytes, accepted for a published key (2048 bits).
-/// The admin UI refuses a whole JWKS that contains a weaker one.
-const MIN_RSA_MODULUS_BYTES: usize = 256;
+/// Smallest RSA modulus, in bits, accepted for a published key. The admin UI
+/// refuses a whole JWKS that contains a weaker one.
+const MIN_RSA_MODULUS_BITS: u32 = 2048;
 
-/// Largest RSA modulus, in bytes, accepted for a published key (4096 bits): the
-/// largest RSA key the KMS adapter can sign with, so no larger key was ever a
-/// signing key. The admin UI refuses a whole JWKS whose modulus exceeds its own
+/// Largest RSA modulus, in bits, accepted for a published key: the largest RSA
+/// key the KMS adapter can sign with, so no larger key was ever a signing key. The admin UI refuses a whole JWKS whose modulus exceeds its own
 /// bound, and verification cost grows with the modulus.
-const MAX_RSA_MODULUS_BYTES: usize = 512;
+const MAX_RSA_MODULUS_BITS: u32 = 4096;
 
 /// PEM label of a SubjectPublicKeyInfo document (RFC 7468 §13).
 const PUBLIC_KEY_PEM_LABEL: &str = "PUBLIC KEY";
@@ -142,33 +142,34 @@ fn public_jwk(
     }
 
     let jwk = parse_spki_to_jwk(spki_der, algorithm.as_str(), kid)?;
-    if let Some(modulus) = jwk.get("n").and_then(serde_json::Value::as_str) {
-        let modulus_bytes = URL_SAFE_NO_PAD
-            .decode(modulus)
-            .map_err(|e| Error::KeyError {
-                detail: format!("RSA modulus is not base64url: {e}"),
-            })?
-            .len();
-        if modulus_bytes < MIN_RSA_MODULUS_BYTES {
-            return Err(Error::KeyError {
-                detail: format!(
-                    "RSA public key must be at least {} bits, got about {}",
-                    MIN_RSA_MODULUS_BYTES * 8,
-                    modulus_bytes * 8
-                ),
-            });
-        }
-        if modulus_bytes > MAX_RSA_MODULUS_BYTES {
-            return Err(Error::KeyError {
-                detail: format!(
-                    "RSA public key must be at most {} bits, got about {}",
-                    MAX_RSA_MODULUS_BYTES * 8,
-                    modulus_bytes * 8
-                ),
-            });
-        }
+    if jwk["kty"] == "RSA" {
+        check_rsa_modulus(spki_der)?;
     }
     Ok(jwk)
+}
+
+/// Refuse an RSA key whose modulus is outside the accepted range. The size is
+/// counted in bits: a 2047-bit modulus fills as many bytes as a 2048-bit one.
+fn check_rsa_modulus(spki_der: &[u8]) -> Result<()> {
+    let key = rsa::PublicKey::from_public_key_der(spki_der).map_err(|e| Error::KeyError {
+        detail: format!("failed to parse RSA public key: {e}"),
+    })?;
+    let modulus_bits = key.n().bit_width();
+    if modulus_bits < MIN_RSA_MODULUS_BITS {
+        return Err(Error::KeyError {
+            detail: format!(
+                "RSA public key must be at least {MIN_RSA_MODULUS_BITS} bits, got {modulus_bits}"
+            ),
+        });
+    }
+    if modulus_bits > MAX_RSA_MODULUS_BITS {
+        return Err(Error::KeyError {
+            detail: format!(
+                "RSA public key must be at most {MAX_RSA_MODULUS_BITS} bits, got {modulus_bits}"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// A signing [`KeyManager`] together with verify-only keys.
@@ -381,7 +382,7 @@ mod tests {
     async fn an_rsa_verification_key_verifies_only_under_its_own_algorithm() {
         use rsa::signature::{SignatureEncoding as _, Signer as _};
 
-        let (private, public) = rsa_key_pair(MIN_RSA_MODULUS_BYTES * 8);
+        let (private, public) = rsa_key_pair(2048);
         let (signer, _) = key_pair(SigningAlgorithm::ES384, "new");
         let retired = VerifyOnlyKey::from_pem(&public, SigningAlgorithm::RS256, "rsa").unwrap();
         let ring = KeyRing::new(Box::new(signer), vec![retired]).unwrap();
@@ -414,16 +415,21 @@ mod tests {
         encoded
     }
 
-    /// SPKI PEM of an RSA public key whose modulus is exactly `modulus_bytes`
+    /// SPKI PEM of an RSA public key whose modulus is exactly `modulus_bits`
     /// long. The modulus is not a product of two primes: loading a key reads its
     /// size and never needs a signature, so no slow key generation is needed.
-    fn rsa_public_pem(modulus_bytes: usize) -> String {
+    fn rsa_public_pem(modulus_bits: usize) -> String {
         const RSA_ALGORITHM: [u8; 15] = [
             0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05,
             0x00,
         ];
-        // A leading zero keeps the all-ones modulus a positive INTEGER.
-        let modulus = [vec![0x00], vec![0xff; modulus_bytes]].concat();
+        // All ones below the top bit. DER needs a leading zero octet only when the
+        // first value octet has its high bit set.
+        let mut modulus = vec![0xff; modulus_bits.div_ceil(8)];
+        modulus[0] >>= modulus.len() * 8 - modulus_bits;
+        if modulus[0] & 0x80 != 0 {
+            modulus.insert(0, 0x00);
+        }
         let key = der(
             0x30,
             &[der(0x02, &modulus), der(0x02, &[0x01, 0x00, 0x01])].concat(),
@@ -452,18 +458,24 @@ mod tests {
     /// The accepted modulus range is 2048 to 4096 bits, inclusive at both ends.
     #[test]
     fn rsa_verification_keys_are_bounded_at_both_ends() {
-        let load = |modulus_bytes: usize| {
-            let public = rsa_public_pem(modulus_bytes);
+        let load = |modulus_bits: usize| {
+            let public = rsa_public_pem(modulus_bits);
             VerifyOnlyKey::from_pem(&public, SigningAlgorithm::PS256, "rsa")
         };
 
-        assert!(load(MIN_RSA_MODULUS_BYTES).is_ok(), "2048 bits");
-        assert!(load(MAX_RSA_MODULUS_BYTES).is_ok(), "4096 bits");
-        // One byte of modulus either side of the range.
-        let too_small = load(MIN_RSA_MODULUS_BYTES - 1).unwrap_err().to_string();
-        assert!(too_small.contains("at least 2048 bits"), "{too_small}");
-        let too_large = load(MAX_RSA_MODULUS_BYTES + 1).unwrap_err().to_string();
-        assert!(too_large.contains("at most 4096 bits"), "{too_large}");
+        assert!(load(2048).is_ok(), "2048 bits");
+        assert!(load(4096).is_ok(), "4096 bits");
+        // One bit either side of the range. A 2047-bit modulus still fills 256 bytes.
+        let too_small = load(2047).expect_err("2047 bits").to_string();
+        assert!(
+            too_small.contains("at least 2048 bits, got 2047"),
+            "{too_small}"
+        );
+        let too_large = load(4097).expect_err("4097 bits").to_string();
+        assert!(
+            too_large.contains("at most 4096 bits, got 4097"),
+            "{too_large}"
+        );
     }
 
     /// The KMS adapter relies on the port's provided methods, so the ring must
