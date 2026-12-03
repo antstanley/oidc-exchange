@@ -4241,14 +4241,26 @@ mod postgres_bootstrap_tests {
 
     /// An `AppConfig` whose user repository (and, since `session_repository.adapter` is
     /// left unset, the session repository via its documented fallback) both target
-    /// Postgres at `url`, with `run_migrations` left as given.
+    /// Postgres at `url`. `None` leaves the `run_migrations` key out altogether.
     fn postgres_config(url: &str, run_migrations: Option<bool>) -> AppConfig {
+        let run_migrations = run_migrations
+            .map(|value| format!("run_migrations = {value}"))
+            .unwrap_or_default();
         resolve_config_toml(&format!(
-            "{}\n[repository]\nadapter = \"postgres\"\n[repository.postgres]\nurl = {url:?}\nrun_migrations = {}",
-            include_str!("../../../config/default.toml"),
-            run_migrations.map(|value| value.to_string()).unwrap_or_else(|| "false".to_string()),
+            "[repository]\nadapter = \"postgres\"\n[repository.postgres]\nurl = {url:?}\n{run_migrations}"
         ))
         .expect("postgres test config should resolve")
+    }
+
+    /// Needs no database, so the fixture cannot rot unnoticed while the gated test below
+    /// is skipped.
+    #[test]
+    fn postgres_config_passes_run_migrations_through_as_given() {
+        for run_migrations in [None, Some(true), Some(false)] {
+            let config = postgres_config("postgres://localhost/test", run_migrations);
+            let postgres = config.repository.postgres.expect("postgres config present");
+            assert_eq!(postgres.run_migrations, run_migrations);
+        }
     }
 
     /// Gated on `DATABASE_URL` (skips cleanly, not a failure, when unset, so
