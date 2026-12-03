@@ -443,9 +443,10 @@ impl AppService {
     /// expiry gate → user gate → mint → sign → atomic swap → audit → respond,
     /// so a suspended user or expired family is turned away before any write,
     /// and a signing failure (a KMS outage, a missing permission) leaves the
-    /// presented token live. Swapping first would retire a token whose
-    /// replacement the client never receives, and its retries would then read
-    /// as reuse and revoke the family.
+    /// presented token as it was: live, or superseded with its grace rotation
+    /// unspent. Swapping first would retire a token whose replacement the
+    /// client never receives, and its retries would then read as reuse and
+    /// revoke the family.
     async fn rotate_and_respond(
         &self,
         live: Session,
