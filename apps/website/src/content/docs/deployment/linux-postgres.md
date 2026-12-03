@@ -80,7 +80,7 @@ adapter = "local"
 [key_manager.local]
 private_key_path = "/etc/oidc-exchange/signing-key.pem"
 algorithm = "ES384"
-kid = "prod-1"
+kid = "prod-2"
 
 [repository]
 adapter = "postgres"
@@ -127,7 +127,7 @@ adapter = "local"
 [key_manager.local]
 private_key_path = "/etc/oidc-exchange/signing-key.pem"
 algorithm = "ES384"
-kid = "prod-1"
+kid = "prod-2"
 
 # Users in PostgreSQL
 [repository]

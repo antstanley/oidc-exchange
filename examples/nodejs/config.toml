@@ -15,7 +15,7 @@ adapter = "local"
 [key_manager.local]
 private_key_path = "/tmp/oidc-exchange-example-signing.pem"
 algorithm = "ES384"
-kid = "key-1"
+kid = "key-2"
 
 [registration]
 mode = "open"

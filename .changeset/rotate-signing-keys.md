@@ -13,9 +13,9 @@ This follows the NSA's December 2026 post-quantum advisory, which names RSA-3072
 - **Existing configurations keep working.** Ed25519 and P-256 keys still sign, but each published one now logs a startup warning.
 - **To move to P-384,** follow the new "Rotate signing keys" guide. First check that everything verifying your tokens supports ES384 and selects keys by `kid`.
 - **If you copy the updated example configs, generate a new key.** They now expect P-384, so an existing Ed25519 key fails at startup. The SQLite example's `setup.sh` keeps a key that already exists.
-- **The AWS examples now create a P-384 KMS key.** Re-applying them to an existing stack replaces the signing key.
+- **The AWS examples now create a P-384 KMS key.** Re-applying one to an existing stack creates a new signing key and schedules the old one for deletion, so access tokens signed by the old key stop verifying and clients must refresh. Sign-in can also fail during the deploy, for a few minutes on ECS. Follow the upgrade steps in each example's README first.
 - **Postgres without migration rights:** startup now fails if the unique identity index is missing from the service's own `users` table. A copy in another schema used to satisfy the check.
 
 **TLS**
 
-- Postgres connections now offer post-quantum key exchange (X25519MLKEM768). The Postgres server must support it too.
+- Postgres connections now offer post-quantum key exchange (X25519MLKEM768). It is used when the Postgres server supports it; otherwise the connection falls back to classical key exchange.

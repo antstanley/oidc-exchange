@@ -35,10 +35,14 @@ export class OidcExchangeExampleStack extends cdk.Stack {
     });
 
     // ── KMS Key (ECC_NIST_P384 for signing) ─────────────────────────
-    const key = new kms.Key(this, 'SigningKey', {
+    // CloudFormation refuses to change the key spec of an existing key, so a
+    // different curve needs a new construct ID. The alias changes with it:
+    // the new key and alias are created before the old pair is deleted, and
+    // two aliases cannot share a name.
+    const key = new kms.Key(this, 'SigningKeyP384', {
       keySpec: kms.KeySpec.ECC_NIST_P384,
       keyUsage: kms.KeyUsage.SIGN_VERIFY,
-      alias: 'oidc-exchange-example',
+      alias: 'oidc-exchange-example-p384',
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 

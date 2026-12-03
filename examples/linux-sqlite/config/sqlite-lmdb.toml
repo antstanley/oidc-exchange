@@ -9,7 +9,7 @@ adapter = "local"
 [key_manager.local]
 private_key_path = "./keys/signing-key.pem"
 algorithm = "ES384"
-kid = "dev-1"
+kid = "dev-2"
 
 [repository]
 adapter = "sqlite"

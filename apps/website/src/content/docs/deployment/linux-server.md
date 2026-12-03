@@ -47,7 +47,7 @@ adapter = "local"
 [key_manager.local]
 private_key_path = "/etc/oidc-exchange/signing-key.pem"
 algorithm = "ES384"
-kid = "server-1"
+kid = "server-2"
 
 [repository]
 adapter = "dynamodb"

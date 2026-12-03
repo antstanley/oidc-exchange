@@ -556,7 +556,7 @@ resource "aws_lb_listener" "https" {
   port              = 443
   protocol          = "HTTPS"
   # Offers hybrid post-quantum key exchange (X25519MLKEM768) to TLS 1.3 clients.
-  ssl_policy      = "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"
+  ssl_policy      = "ELBSecurityPolicy-TLS13-1-2-PQ-2025-09"
   certificate_arn = var.certificate_arn
 
   default_action {

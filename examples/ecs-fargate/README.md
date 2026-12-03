@@ -67,9 +67,8 @@ provides asymmetric signing keys for JWTs, and SQS captures audit events.
    terraform init && terraform plan && terraform apply
    ```
 
-   > **Upgrading an existing stack:** the signing key changed from P-256 to P-384.
-   > Terraform replaces the KMS key, so access tokens signed by the old key stop
-   > verifying. Clients recover by refreshing.
+   Upgrading a stack that was deployed with the P-256 key? Follow
+   [Upgrading an existing stack](#upgrading-an-existing-stack) instead.
 
 5. **Test the deployment**:
 
@@ -78,6 +77,36 @@ provides asymmetric signing keys for JWTs, and SQS captures audit events.
    curl -s "$ALB_URL/health"
    curl -s "$ALB_URL/.well-known/openid-configuration" | jq .
    ```
+
+## Upgrading an existing stack
+
+The signing key changed from P-256 to P-384. The key ARN reaches the task from
+Terraform, but `algorithm` and `kid` come from `config/fargate.toml` inside the
+image, so the image and the key must change in the same task definition. A task
+that has one without the other starts and passes its health check, then fails
+every request that signs a token.
+
+1. Build the image from the updated `config/fargate.toml` and push it under a
+   **new tag**, for example `oidc-exchange:p384`. Do not overwrite the tag the
+   running tasks use: a task restarted before step 3 would pull the new
+   configuration while the old key is still in place.
+2. Set `container_image` in `terraform.tfvars` to the new tag.
+3. Run `terraform apply`. It replaces the KMS key, then registers a task
+   definition with the new image and the new key ARN, and ECS rolls the service.
+4. Sign in again and check that the new access token's header carries
+   `"alg":"ES384"` and `"kid":"prod-2"`.
+
+This upgrade interrupts the service. Terraform schedules the old key for deletion
+before it creates the new one, and a key pending deletion cannot sign. Tasks
+still running the old task definition therefore fail sign-in and refresh requests
+until ECS replaces them, which takes a few minutes. Once the new tasks serve
+traffic, access tokens signed by the old key stop verifying, because `/keys`
+lists only the new key. Refresh tokens are not signed, so clients recover by
+refreshing. KMS deletes the old key after its 30-day waiting period.
+
+This example replaces the key in one step. To change keys without an
+interruption, create the new key beside the old one and follow
+[Rotate signing keys](https://oidc-exchange.iamstan.dev/guides/key-rotation/).
 
 ## Cleanup
 

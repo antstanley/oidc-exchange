@@ -76,6 +76,18 @@ npx cdk deploy \
 
 After deployment, CDK outputs the API Gateway URL. Update your Google OAuth 2.0 client's authorized JavaScript origins to include this URL.
 
+### Upgrading a stack deployed with the P-256 key
+
+Earlier versions of this example signed with a P-256 KMS key. CloudFormation cannot change the curve of an existing key, so the stack now declares a new key (`SigningKeyP384`, alias `oidc-exchange-example-p384`). Rebuild the auth service, then run `npx cdk deploy` as above. One deploy does the following:
+
+1. Creates the P-384 key and its alias.
+2. Points the auth Lambda at the new key and grants it `kms:Sign` and `kms:GetPublicKey`.
+3. Removes the old alias and schedules the old P-256 key for deletion. The key's removal policy is `DESTROY`, so KMS deletes it after the 30-day waiting period. Until then you can cancel the deletion in the KMS console.
+
+Sign-in and refresh can fail briefly during the deploy, because the role's KMS permission moves to the new key before the Lambda does. Access tokens signed by the old key stop verifying as soon as the Lambda switches keys, because `/auth/keys` then lists only the new key. Refresh tokens are not signed, so signed-in users get a new access token on their next refresh. The service must run with `algorithm = "ES384"` and the new `kid` from `config/oidc-exchange.toml`; with the old `ES256` setting every signing request fails.
+
+This example swaps the key in one step and accepts that interruption. To change keys without one, see [Rotate signing keys](https://oidc-exchange.iamstan.dev/guides/key-rotation/).
+
 ## Test
 
 1. Open the **ApiUrl** from the CDK stack outputs in your browser
