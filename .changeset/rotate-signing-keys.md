@@ -2,20 +2,20 @@
 "@oidc-exchange/node": minor
 ---
 
-Rotate signing keys without invalidating tokens, and support local P-384 keys
+Rotate signing keys without breaking existing tokens, and add P-384 support for local keys
 
-You can now change the key that signs access tokens without invalidating tokens already issued, and local keys can use P-384 (`ES384`). Extra public keys go in `[key_manager.verification_keys.<name>]`; they verify tokens and never sign.
+You can now switch to a new access token signing key without breaking tokens that are already in use, and local signing keys now support P-384 (`ES384`) alongside Ed25519. Extra public keys go under `[key_manager.verification_keys.<name>]`—they are published at `/keys` so other services can verify tokens signed by them, but `oidc-exchange` never uses them to sign new tokens.
 
-This follows the NSA's December 2026 post-quantum advisory, which names RSA-3072 or P-384 as the classical baseline. [Some cryptographers read it](https://words.filippo.io/nsa-advisory/) as a warning about Ed25519 and P-256. No attack has been published. P-384 is an interim step, not post-quantum.
+This change responds to the NSA's December 2026 advisory on moving to post-quantum cryptography, which recommends RSA-3072 or P-384 as the minimum baseline for traditional (non-post-quantum) keys. [Some cryptographers interpret this guidance](https://words.filippo.io/nsa-advisory/) as a warning about 256-bit curves such as Ed25519 and P-256, although no attack has been published. P-384 is an interim step while post-quantum signing standards mature—it is not post-quantum itself.
 
 **Upgrading**
 
-- **Existing configurations keep working.** Ed25519 and P-256 keys still sign, but each published one now logs a startup warning.
-- **To move to P-384,** follow the new "Rotate signing keys" guide. First check that everything verifying your tokens supports ES384 and selects keys by `kid`.
-- **If you copy the updated example configs, generate a new key.** They now expect P-384, so an existing Ed25519 key fails at startup. The SQLite example's `setup.sh` keeps a key that already exists.
-- **The AWS examples now create a P-384 KMS key.** Re-applying one to an existing stack creates a new signing key and schedules the old one for deletion, so access tokens signed by the old key stop verifying and clients must refresh. Sign-in can also fail during the deploy, for a few minutes on ECS. Follow the upgrade steps in each example's README first.
-- **Postgres without migration rights:** startup now fails if the unique identity index is missing from the service's own `users` table. A copy in another schema used to satisfy the check.
+- **Existing setups keep working.** Ed25519 and P-256 keys still sign tokens as before, though the service logs a startup warning for each published key that uses them.
+- **Switching to P-384:** Follow the new "Rotate signing keys" guide. Before starting, make sure every app and API that verifies your tokens supports `ES384` and looks up public keys by the token's key ID (`kid`).
+- **Using the updated example configs:** The example configs now expect a P-384 key, so reusing an old Ed25519 key with them will cause startup to fail. Generate a new P-384 key if you copy them. (The SQLite example's `setup.sh` leaves an existing key file untouched.)
+- **Upgrading the AWS examples:** Both AWS examples now create a P-384 KMS key. Applying the updated stack to an existing deployment creates a new signing key and schedules the old one for deletion. Access tokens signed by the old key will stop verifying until clients refresh, and sign-in can fail briefly during deployment (for a few minutes on ECS). Read the upgrade section in each example's README before deploying.
+- **PostgreSQL without migration permissions:** At startup, the service verifies that the required unique index exists on its own `users` table (preventing duplicate user records). Previously, a matching index in a different schema could satisfy this check. If your own `users` table is missing that index, startup will now fail.
 
 **TLS**
 
-- Postgres connections now offer post-quantum key exchange (X25519MLKEM768). It is used when the Postgres server supports it; otherwise the connection falls back to classical key exchange.
+- PostgreSQL TLS connections now offer hybrid post-quantum key exchange (`X25519MLKEM768`). If your PostgreSQL server supports it, it is used automatically; otherwise, connections fall back to standard TLS.

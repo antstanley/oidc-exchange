@@ -352,12 +352,12 @@ The only path by which a claim of a service-minted JWT becomes readable. It retu
 reaches the client — and a caller cannot reach `sub` without having proved everything below.
 
 1. Split on `.` — exactly three non-empty segments, each base64url-no-pad decodable.
-2. Header: `typ == "at+jwt"` and `keys.publishes(kid, alg)`. The header is covered by the
-   signature but is not self-authenticating, so it may only select among keys this service
-   publishes, each pinned to one algorithm; the three members are required fields of the typed
-   header struct, so a header missing any of them fails to parse.
+2. Header: `typ == "at+jwt"` and `keys.publishes(kid, alg)`. Even though the signature covers the
+   header, the header cannot be trusted on its own. It can only select a key that this service
+   publishes, and each key is locked to a single algorithm. All three fields (`typ`, `kid`, `alg`)
+   are required on the header struct, so any missing field fails parsing immediately.
 3. `keys.verify_with(kid, alg, signing_input, signature)` over `header.payload` exactly as
-   received. No claim is read before this step succeeds.
+   received. No claims are read until this signature check succeeds.
 4. Deserialize the payload into `AccessTokenClaims`. `sub`, `iss`, `aud`, `iat`, `exp` and
    `sid` are required fields, so a missing claim is a parse failure rather than a check that
    can be omitted.

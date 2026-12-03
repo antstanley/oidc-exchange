@@ -107,7 +107,7 @@ operator ──Bearer secret──► /internal/* (user CRUD, claims, stats)  �
 | Standard OIDC provider, Apple provider | Yes | `crates/adapters/oidc`, `crates/providers/apple` |
 | atproto / non-OIDC provider | No | named in docs and the `IdentityProvider` doc comment only; no implementation exists |
 | Rate limiting (per-IP / per-subject / per-provider, in-process) | Yes | `crates/server/src/middleware/throttle.rs`; per process, not global |
-| Signing-key rotation with verify-only keys | Yes | operator-driven: config change and restart; `[key_manager.verification_keys.*]` |
+| Signing-key rotation with verification-only keys | Yes | operator-managed via config update and restart (`[key_manager.verification_keys.*]`) |
 | Config hot-reload, introspection | No | out of scope (see Non-goals) |
 
 ## Assumptions and open questions

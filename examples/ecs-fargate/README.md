@@ -67,7 +67,7 @@ provides asymmetric signing keys for JWTs, and SQS captures audit events.
    terraform init && terraform plan && terraform apply
    ```
 
-   Upgrading a stack that was deployed with the P-256 key? Follow
+   If you are upgrading an existing stack that uses the older P-256 key, follow
    [Upgrading an existing stack](#upgrading-an-existing-stack) instead.
 
 5. **Test the deployment**:
@@ -80,33 +80,20 @@ provides asymmetric signing keys for JWTs, and SQS captures audit events.
 
 ## Upgrading an existing stack
 
-The signing key changed from P-256 to P-384. The key ARN reaches the task from
-Terraform, but `algorithm` and `kid` come from `config/fargate.toml` inside the
-image, so the image and the key must change in the same task definition. A task
-that has one without the other starts and passes its health check, then fails
-every request that signs a token.
+This example switched its signing key from P-256 to P-384. Terraform supplies the KMS key ARN to your ECS tasks, while `algorithm` and `kid` come from `config/fargate.toml` inside your Docker image. Both must change together in the same task definition. If a container runs with a mismatched config and key, it will still start and pass health checks, but every request that needs to sign a token will fail.
 
-1. Build the image from the updated `config/fargate.toml` and push it under a
-   **new tag**, for example `oidc-exchange:p384`. Do not overwrite the tag the
-   running tasks use: a task restarted before step 3 would pull the new
-   configuration while the old key is still in place.
-2. Set `container_image` in `terraform.tfvars` to the new tag.
-3. Run `terraform apply`. It replaces the KMS key, then registers a task
-   definition with the new image and the new key ARN, and ECS rolls the service.
-4. Sign in again and check that the new access token's header carries
-   `"alg":"ES384"` and `"kid":"prod-2"`.
+1. Build a new Docker image with the updated `config/fargate.toml` and push it under a **new tag** (for example, `oidc-exchange:p384`). Do not overwrite the tag currently used by running tasks—if ECS restarts a task before step 3, it would pull the new config while the old P-256 key is still active.
+2. Update `container_image` in `terraform.tfvars` to the new tag.
+3. Run `terraform apply`. Terraform replaces the KMS key, registers a new task definition pointing to the new image and new key ARN, and rolls out the ECS service.
+4. Sign in again and check that the new access token's header contains `"alg":"ES384"` and `"kid":"prod-2"`.
 
-This upgrade interrupts the service. Terraform schedules the old key for deletion
-before it creates the new one, and a key pending deletion cannot sign. Tasks
-still running the old task definition therefore fail sign-in and refresh requests
-until ECS replaces them, which takes a few minutes. Once the new tasks serve
-traffic, access tokens signed by the old key stop verifying, because `/keys`
-lists only the new key. Refresh tokens are not signed, so clients recover by
-refreshing. KMS deletes the old key after its 30-day waiting period.
+**What to expect during the upgrade:**
 
-This example replaces the key in one step. To change keys without an
-interruption, create the new key beside the old one and follow
-[Rotate signing keys](https://oidc-exchange.iamstan.dev/guides/key-rotation/).
+- **Temporary downtime for sign-in and refresh (a few minutes):** Terraform schedules the old KMS key for deletion before creating the new one, and AWS does not allow a key pending deletion to sign tokens. Tasks still running the old task definition will fail sign-in and refresh requests until ECS finishes replacing them.
+- **Old access tokens stop verifying:** Once the new tasks handle traffic, `/keys` lists only the new key, so access tokens signed by the old key stop verifying. Refresh tokens are not signed, so signed-in clients recover automatically on their next refresh.
+- **Old key deletion:** KMS permanently deletes the old key after its 30-day waiting period.
+
+This example replaces the key in a single step and accepts that downtime. To rotate keys without interruption, create the new key alongside the old one and follow [Rotate signing keys](https://oidc-exchange.iamstan.dev/guides/key-rotation/).
 
 ## Cleanup
 

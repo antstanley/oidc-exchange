@@ -14,7 +14,7 @@ pnpm install
 pnpm build
 ```
 
-The handler loads `./config.toml` from the function package. In that copy, set `private_key_path = "./keys/signing.pem"` so the key is read from the package, and deploy `config.toml` and `keys/` with the function.
+The Lambda handler reads `./config.toml` from inside the deployed package. In your copied `config.toml`, set `private_key_path = "./keys/signing.pem"` so the function loads the bundled key, and include both `config.toml` and the `keys/` folder when deploying.
 
 ## Deploy
 

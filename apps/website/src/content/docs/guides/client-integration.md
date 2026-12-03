@@ -96,7 +96,7 @@ curl https://auth.example.com/keys
 }
 ```
 
-Configure a JWT library with JWKS support to use `https://auth.example.com/keys`. Select the key by the token's `kid`, and refetch the set when you meet an unknown `kid`. The service publishes more than one key during a [key rotation](/guides/key-rotation/). Configure key caching and refresh according to the library's documentation.
+Configure a JWT library with JWKS support to fetch keys from `https://auth.example.com/keys`. Make sure your library matches keys using the token's key ID (`kid`) and refreshes `/keys` whenever it sees an unrecognized `kid`. During a [key rotation](/guides/key-rotation/), the service publishes more than one key at a time. Follow your library's documentation to configure key caching and refresh intervals.
 
 ### Verification flow
 

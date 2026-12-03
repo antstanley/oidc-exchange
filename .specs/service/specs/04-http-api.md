@@ -14,7 +14,7 @@ startup sequence, and the domain-error-to-HTTP mapping. Lives in `crates/server/
 | GET | `/health` | `health` | `{"status":"ok"}` — mounted for every role |
 | POST | `/token` | `token` | exchange (`authorization_code`/`id_token`) and refresh (`refresh_token`) |
 | POST | `/revoke` | `revoke` | RFC 7009 revocation of the session the presented credential names: 200 for invalid/unknown tokens, 503 on backend failure |
-| GET | `/keys` | `keys` | JWKS: `{"keys":[…]}` from `KeyManager::public_jwks`, signing key first |
+| GET | `/keys` | `keys` | JWKS (`{"keys":[…]}`) from `KeyManager::public_jwks`, with the active signing key first |
 | GET | `/.well-known/openid-configuration` | `openid_config` | discovery document |
 | POST | `/nonce` | `nonce` | mint a single-use nonce for the direct ID-token grant; mounted only when `grants.id_token = true` |
 | GET | `/.well-known/oauth-authorization-server` | `oauth_metadata` | RFC 8414 Authorization Server metadata (`Cache-Control: public, max-age=300`); mounted only when `oauth21.enabled = true` |
@@ -31,9 +31,9 @@ These routes are mounted only when `internal_api.enabled = true` and `server.rol
 `admin` or `all`; with the flag false (the default) no internal routes exist regardless of
 role. When mounted they sit behind Bearer auth (see Middleware stack).
 
-Operator tokens are verified against the published set when the header's `kid` and `alg` name
-a published key, and otherwise against the signing key. The fallback keeps operator tokens
-minted without a `kid` working.
+Operator tokens are verified against the matching published key when the token header's `kid` and
+`alg` match a published key. Otherwise, they fall back to verification with the active signing
+key so older operator tokens issued without a `kid` header keep working.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -170,7 +170,7 @@ grant types (`authorization_code`, `refresh_token`, and — only when `grants.id
 true` — `id_token`; the document describes the grants the process actually serves),
 `response_types_supported` (`code`), `subject_types_supported` (`public`), and
 `id_token_signing_alg_values_supported` populated from `KeyManager::published_algorithms()`,
-without duplicates and with the signing key's algorithm first.
+deduplicated, with the active signing key's algorithm listed first.
 
 ### OAuth 2.1 public endpoints
 
@@ -433,10 +433,10 @@ These mappings govern direct responses only. Errors delivered to a client by red
   own; a public endpoint that can end every session of a named subject is a
   denial-of-service primitive for anyone who scavenges one token. Ending all of a user's
   sessions is an operator action and lives behind internal auth.
-- *Discovery covers every published key.* **`id_token_signing_alg_values_supported` lists the
-  algorithm of each key at `/keys`.** A verifier that restricts itself to the advertised list
-  — the admin UI refuses a whole JWKS containing an unlisted algorithm — must still accept
-  tokens signed by a key that is being retired.
+- *Discovery covers every published key.* **`id_token_signing_alg_values_supported` includes the
+  algorithm of every key published at `/keys`.** Some verifiers—including the admin UI—reject the
+  entire key set if any key uses an algorithm missing from discovery, so retiring keys must stay
+  advertised until they are removed from `/keys`.
 - *Omit `client_id_metadata_document_supported` when disabled.* **Emit `"client_id_metadata_document_supported": true` only when `oauth21.cimd.enabled = true`; omit it when `false`.** The member is OPTIONAL in the draft's §5 registration, so absence reads as unsupported; omitting it mirrors `well_known.rs`'s existing rule of omitting disabled capabilities (such as `id_token` when `grants.id_token = false`) so default deployments expose minimal metadata.
 - *Direct `400 invalid_client`, never redirect on CIMD failure.* **Every CIMD refusal at `/authorize` returns a direct JSON `400 invalid_client` response with a fixed static description.** Per OAuth 2.1 §4.1.2.1, an authorization server must not redirect to an unverified `redirect_uri` when client identification fails, and a single static description prevents callers from using `/authorize` as an internal network or SSRF oracle.
 

@@ -10,7 +10,7 @@ Demonstrates embedding oidc-exchange as a library inside a Next.js App Router ap
    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out /tmp/oidc-exchange-example-signing.pem
    ```
 
-   This is the `private_key_path` in the shared [`../config.toml`](../config.toml).
+   This writes the key to the file path configured as `private_key_path` in the shared [`../config.toml`](../config.toml).
 
 2. Install dependencies:
 

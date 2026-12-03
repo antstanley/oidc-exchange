@@ -138,13 +138,13 @@ key_id = "arn:aws:kms:us-east-1:123456789:key/abcd-1234"
 algorithm = "ES384"                    # JWS signing algorithm (ECC_NIST_P384)
 kid = "key-2024-01"
 
-# Extra public keys to publish at /keys. They verify and never sign.
-# At most 8. Each kid must be unique. RSA keys must be 2048 to 4096 bits.
-# See the key rotation guide.
+# Optional extra public keys published at /keys for verification only (never used to sign).
+# Up to 8 keys, each with a unique kid. RSA keys must be between 2048 and 4096 bits.
+# See the "Rotate signing keys" guide for step-by-step instructions.
 # [key_manager.verification_keys.previous]
 # kid = "key-0"
-# algorithm = "EdDSA"                  # any algorithm the local or KMS adapter supports
-# public_key_path = "./keys/previous.pub.pem"  # "BEGIN PUBLIC KEY" PEM, at most 16 KiB
+# algorithm = "EdDSA"                          # any algorithm supported by the local or KMS adapter
+# public_key_path = "./keys/previous.pub.pem"  # public-key PEM ("BEGIN PUBLIC KEY"), max 16 KiB
 
 # ─── User and session storage ─────────────────────────────────────
 [repository]

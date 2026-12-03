@@ -206,7 +206,7 @@ token=dGhpcyBpcyBhIHJlZnJlc2ggdG9rZW4...
 
 ### GET /keys
 
-The endpoint returns the JSON Web Key Set (JWKS) containing public keys for verifying access token signatures. Your API uses these keys to validate tokens. The signing key is first. During a [key rotation](/guides/key-rotation/) the set holds more than one key, so select a key by `kid`.
+This endpoint returns the JSON Web Key Set (JWKS) containing the public keys your APIs use to verify access token signatures. The active signing key is always listed first. During a [key rotation](/guides/key-rotation/), the response contains more than one key, so your API should pick the right key using the token's key ID (`kid`).
 
 **Response (200 OK):**
 
@@ -245,7 +245,7 @@ Returns the standard OpenID Connect discovery document.
 }
 ```
 
-The `id_token_signing_alg_values_supported` field lists the algorithm of every key published at `/keys`, starting with the signing key's.
+The `id_token_signing_alg_values_supported` field lists the algorithm for every key published at `/keys`, with the active signing key's algorithm first.
 
 ### GET /health
 

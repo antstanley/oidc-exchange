@@ -101,8 +101,9 @@ or a service `[token] audience` that differs from `ADMIN_UI_AUDIENCE` admits no 
   JWT carries the admin claim.
 - `OIDC_EXCHANGE_URL` points to an `exchange`- or `all`-role instance where discovery and JWKS are
   mounted; an admin-only instance fails closed.
-- The service publishes its signing key and any verify-only keys, and lists each one's algorithm
-  in discovery. A session signed by a retired key lasts until that key leaves `/keys`.
+- The service publishes its active signing key along with any verification-only keys, and lists
+  each key's algorithm in discovery. Admin sessions signed with a retired key remain valid until
+  that key is removed from `/keys`.
 - Service `[token] audience` and console `ADMIN_UI_AUDIENCE` are configured identically.
 
 ### Decisions

@@ -76,17 +76,23 @@ npx cdk deploy \
 
 After deployment, CDK outputs the API Gateway URL. Update your Google OAuth 2.0 client's authorized JavaScript origins to include this URL.
 
-### Upgrading a stack deployed with the P-256 key
+### Upgrading a stack that uses the older P-256 key
 
-Earlier versions of this example signed with a P-256 KMS key. CloudFormation cannot change the curve of an existing key, so the stack now declares a new key (`SigningKeyP384`, alias `oidc-exchange-example-p384`). Rebuild the auth service, then run `npx cdk deploy` as above. One deploy does the following:
+Earlier versions of this example signed tokens with a P-256 KMS key. Because AWS CloudFormation cannot change the key type of an existing KMS key, this stack now creates a new P-384 key (`SigningKeyP384` with alias `oidc-exchange-example-p384`).
 
-1. Creates the P-384 key and its alias.
-2. Points the auth Lambda at the new key and grants it `kms:Sign` and `kms:GetPublicKey`.
-3. Removes the old alias and schedules the old P-256 key for deletion. The key's removal policy is `DESTROY`, so KMS deletes it after the 30-day waiting period. Until then you can cancel the deletion in the KMS console.
+To upgrade, rebuild the auth service so it picks up the updated `config/oidc-exchange.toml`, then run `npx cdk deploy` as shown above. That single deployment:
 
-Sign-in and refresh can fail briefly during the deploy, because the role's KMS permission moves to the new key before the Lambda does. Access tokens signed by the old key stop verifying as soon as the Lambda switches keys, because `/auth/keys` then lists only the new key. Refresh tokens are not signed, so signed-in users get a new access token on their next refresh. The service must run with `algorithm = "ES384"` and the new `kid` from `config/oidc-exchange.toml`; with the old `ES256` setting every signing request fails.
+1. Creates the new P-384 key and its alias.
+2. Points the auth Lambda at the new key and grants it `kms:Sign` and `kms:GetPublicKey` permissions.
+3. Removes the old alias and schedules the old P-256 key for deletion. Because the key uses a `DESTROY` removal policy, KMS permanently deletes it after a 30-day waiting period—until then, you can cancel deletion in the AWS KMS console.
 
-This example swaps the key in one step and accepts that interruption. To change keys without one, see [Rotate signing keys](https://oidc-exchange.iamstan.dev/guides/key-rotation/).
+**What to expect during the upgrade:**
+
+- **Brief sign-in and refresh errors:** IAM permissions move to the new key slightly before the Lambda function finishes updating, so sign-in and token refresh can fail briefly during the deploy.
+- **Old access tokens stop verifying:** As soon as the Lambda switches keys, `/auth/keys` publishes only the new key, so access tokens signed by the old key stop verifying. Refresh tokens are not signed, so signed-in users automatically receive a new access token the next time their app refreshes.
+- **Config must match the new key:** The rebuilt service must include `algorithm = "ES384"` and the new `kid` from `config/oidc-exchange.toml`. If it still runs with `ES256`, every signing request will fail.
+
+This example swaps keys in a single deploy and accepts that short interruption. If you need zero-downtime rotation, see [Rotate signing keys](https://oidc-exchange.iamstan.dev/guides/key-rotation/).
 
 ## Test
 

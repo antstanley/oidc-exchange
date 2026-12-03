@@ -103,7 +103,7 @@ The `[key_manager]` section controls how access tokens are signed. Access tokens
 
 ### Local key signing
 
-The local adapter loads a private key from disk and signs tokens within the service. It supports P-384 (`ES384`) and Ed25519 (`EdDSA`) keys in PKCS#8 PEM format. Use P-384 for new deployments. Ed25519 still works, but logs a startup warning. Other algorithms, or a key that does not match `algorithm`, cause a startup error.
+The local adapter loads a private key file from disk and signs tokens inside the service. It accepts P-384 (`ES384`) and Ed25519 (`EdDSA`) keys in standard PKCS#8 PEM format. Choose P-384 for new deployments—Ed25519 still works for existing setups, though the service logs a warning at startup. Any other algorithm, or a key file that does not match the configured `algorithm`, causes startup to fail.
 
 ```toml
 [key_manager]
@@ -138,15 +138,15 @@ algorithm = "ES384"
 kid = "prod-key-1"
 ```
 
-Use a P-384 key (`ECC_NIST_P384` with `ES384`) or an RSA key of at least 3072 bits (`RSA_3072` with `PS256` or `RS256`). These are the classical key sizes the NSA recommended in its December 2026 post-quantum advisory. Avoid `ES256` for new deployments: P-256 is not on that list, and some cryptographers read the advisory as a warning about 256-bit curves.
+For new deployments, use a P-384 key (`ECC_NIST_P384` with `ES384`) or an RSA key of at least 3072 bits (`RSA_3072` with `PS256` or `RS256`). These match the minimum traditional key sizes recommended in the NSA's December 2026 post-quantum advisory. Avoid `ES256` (P-256) for new setups: it is not on that recommended list, and some cryptographers interpret the advisory as a warning about 256-bit curves.
 
-KMS does not rotate asymmetric keys automatically. To change keys, create a new KMS key and follow [Rotate signing keys](/guides/key-rotation/). Set `key_id` to the key's ARN rather than an alias: the public key is cached for the life of the process, so moving an alias would leave a running instance publishing the old key.
+AWS KMS does not rotate asymmetric keys automatically. To replace a key, create a new KMS key and follow [Rotate signing keys](/guides/key-rotation/). Set `key_id` to the key's full ARN rather than an alias—the service fetches the public key once and caches it for the life of the process, so pointing an alias at a new key would leave running instances serving the old public key.
 
-The AWS software development kit (SDK) obtains credentials from sources such as environment variables, instance profiles, or ECS task roles.
+The AWS software development kit (SDK) reads credentials from your environment, such as environment variables, EC2 instance profiles, or ECS task roles.
 
 ### Verification keys
 
-Publish extra public keys beside the signing key with `[key_manager.verification_keys.<name>]`. They verify tokens and never sign. Use them to change the signing key without invalidating tokens already issued. See [Rotate signing keys](/guides/key-rotation/).
+You can publish extra public keys alongside your active signing key using `[key_manager.verification_keys.<name>]`. These keys are only used to verify tokens, never to sign new ones. Use them when rotating keys so tokens issued with the previous key keep working during the transition. See [Rotate signing keys](/guides/key-rotation/).
 
 ### Noop
 
