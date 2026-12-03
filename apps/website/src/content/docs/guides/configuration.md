@@ -139,7 +139,8 @@ algorithm = "ES384"                    # JWS signing algorithm (ECC_NIST_P384)
 kid = "key-2024-01"
 
 # Extra public keys to publish at /keys. They verify and never sign.
-# At most 8. Each kid must be unique. See the key rotation guide.
+# At most 8. Each kid must be unique. RSA keys must be 2048 to 4096 bits.
+# See the key rotation guide.
 # [key_manager.verification_keys.previous]
 # kid = "key-0"
 # algorithm = "EdDSA"                  # any algorithm the local or KMS adapter supports

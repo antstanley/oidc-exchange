@@ -354,8 +354,9 @@ or `[key_manager.kms] { key_id, algorithm, kid }`. `algorithm` is a JWS `alg` na
 additional public key that verifies and never signs. `<name>` is a label. `public_key_path`
 names an SPKI PEM file (`-----BEGIN PUBLIC KEY-----`) of at most 16 KiB; `algorithm` is any
 algorithm either adapter can produce. The file is read at startup, and a private key, a key
-that does not match `algorithm`, or an RSA modulus under 2048 bits is a startup error. The
-same form serves both adapters, and no retired private key needs to stay on the host.
+that does not match `algorithm`, or an RSA modulus outside 2048 to 4096 bits is a startup
+error. The same form serves both adapters, and no retired private key needs to stay on the
+host.
 
 To rotate: publish the new public key as a verification key; once verifier caches have expired,
 make it the signing key and the old one a verification key; once the longest-lived token signed

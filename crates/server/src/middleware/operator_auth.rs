@@ -816,7 +816,6 @@ mod tests {
         assert_eq!(reason, OperatorAuthFailureReason::MissingCredential);
     }
 
-    /// Audience matching accepts the string-or-array forms of RFC 7519 §4.1.3.
     /// Test material, not a secret. Inline because `.gitignore` excludes `*.pem`.
     const P384_SIGNING_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
 MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDB2IxAY6m8ztjzAI7pd
@@ -826,16 +825,23 @@ m7Nu/QmLf/FktMwkteiqqAXLmNsrl9D3qi1qEbbkYzAdm5zyIOE9AmQ=
 -----END PRIVATE KEY-----
 ";
 
-    /// Mid-rotation, operator tokens from either key are honoured: by `kid` for the
-    /// retiring key, and with no `kid` at all for the signing key.
-    #[tokio::test]
-    async fn operator_tokens_select_a_published_key_by_kid() {
+    fn p384_signer() -> oidc_exchange_adapters::local_keys::LocalKeyManager {
+        oidc_exchange_adapters::local_keys::LocalKeyManager::from_pem(
+            P384_SIGNING_KEY_PEM.as_bytes(),
+            "ES384",
+            "new",
+        )
+        .unwrap()
+    }
+
+    /// The state midway through a rotation: the P-384 key `new` signs, and
+    /// `MockKeyManager`'s Ed25519 key is published verify-only as `test-key-1`.
+    async fn rotating_authenticator() -> OperatorTokenAuthenticator {
         use oidc_exchange_adapters::key_ring::{KeyRing, VerifyOnlyKey};
         use oidc_exchange_core::config::SigningAlgorithm;
 
         // The public half of `MockKeyManager`'s fixed seed, wrapped as SPKI PEM.
-        let retiring = MockKeyManager::new();
-        let jwk = retiring.public_jwk().await.unwrap();
+        let jwk = MockKeyManager::new().public_jwk().await.unwrap();
         let mut spki = vec![
             0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
         ];
@@ -844,38 +850,39 @@ m7Nu/QmLf/FktMwkteiqqAXLmNsrl9D3qi1qEbbkYzAdm5zyIOE9AmQ=
             "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
             base64::engine::general_purpose::STANDARD.encode(&spki)
         );
-        let signer = oidc_exchange_adapters::local_keys::LocalKeyManager::from_pem(
-            P384_SIGNING_KEY_PEM.as_bytes(),
-            "ES384",
-            "new",
-        )
-        .unwrap();
-        let sign_with = |header: Value, claims: Value| {
-            format!(
-                "{}.{}",
-                b64(header.to_string().as_bytes()),
-                b64(claims.to_string().as_bytes())
-            )
-        };
-        let claims = valid_claims(now_unix_secs());
-        let old_input = sign_with(
-            serde_json::json!({"alg": "EdDSA", "kid": "test-key-1"}),
-            claims.clone(),
-        );
-        let old_signature = retiring.sign(old_input.as_bytes()).await.unwrap();
-        let old_token = format!("{old_input}.{}", b64(&old_signature));
-        let new_input = sign_with(serde_json::json!({"alg": "ES384"}), claims);
-        let new_signature = signer.sign(new_input.as_bytes()).await.unwrap();
-        let new_token = format!("{new_input}.{}", b64(&new_signature));
-
         let retired = VerifyOnlyKey::from_pem(&pem, SigningAlgorithm::EdDSA, "test-key-1").unwrap();
-        let authenticator = OperatorTokenAuthenticator::new(
-            Box::new(KeyRing::new(Box::new(signer), vec![retired]).unwrap()),
+        OperatorTokenAuthenticator::new(
+            Box::new(KeyRing::new(Box::new(p384_signer()), vec![retired]).unwrap()),
             "https://auth.example.com".to_string(),
             "internal".to_string(),
             "role".to_string(),
             "admin".to_string(),
+        )
+    }
+
+    /// An otherwise valid operator token carrying exactly `header`, signed by `keys`.
+    async fn token_with_header(keys: &dyn KeyManager, header: Value) -> String {
+        let claims = valid_claims(now_unix_secs());
+        let signing_input = format!(
+            "{}.{}",
+            b64(header.to_string().as_bytes()),
+            b64(claims.to_string().as_bytes())
         );
+        let signature = keys.sign(signing_input.as_bytes()).await.unwrap();
+        format!("{signing_input}.{}", b64(&signature))
+    }
+
+    /// Mid-rotation, operator tokens from either key are honoured: by `kid` for the
+    /// retiring key, and with no `kid` at all for the signing key.
+    #[tokio::test]
+    async fn operator_tokens_select_a_published_key_by_kid() {
+        let authenticator = rotating_authenticator().await;
+        let retiring = MockKeyManager::new();
+        let old_header = serde_json::json!({"alg": "EdDSA", "kid": "test-key-1"});
+        let old_token = token_with_header(&retiring, old_header).await;
+        let new_header = serde_json::json!({"alg": "ES384"});
+        let new_token = token_with_header(&p384_signer(), new_header).await;
+
         let headers = HeaderMap::new();
         for token in [&old_token, &new_token] {
             let input = AuthInput::from_parts(Some(token), &headers);
@@ -883,16 +890,37 @@ m7Nu/QmLf/FktMwkteiqqAXLmNsrl9D3qi1qEbbkYzAdm5zyIOE9AmQ=
         }
 
         // The retiring key is reachable only through its own kid.
-        let anonymous = sign_with(
-            serde_json::json!({"alg": "EdDSA"}),
-            valid_claims(now_unix_secs()),
-        );
-        let signature = retiring.sign(anonymous.as_bytes()).await.unwrap();
-        let token = format!("{anonymous}.{}", b64(&signature));
+        let anonymous = serde_json::json!({"alg": "EdDSA"});
+        let token = token_with_header(&retiring, anonymous).await;
         let input = AuthInput::from_parts(Some(&token), &headers);
         assert!(authenticator.authenticate(&input).await.is_err());
     }
 
+    /// A published `kid` selects its key only under the algorithm that key was
+    /// published with. Naming it with another published algorithm must not reach it.
+    #[tokio::test]
+    async fn operator_token_with_a_published_kid_and_the_wrong_alg_is_rejected() {
+        let authenticator = rotating_authenticator().await;
+        let retiring = MockKeyManager::new();
+        let headers = HeaderMap::new();
+
+        // Both tokens are validly signed by a published key; only the header lies.
+        for (keys, alg, kid) in [
+            (&retiring as &dyn KeyManager, "ES384", "test-key-1"),
+            (&p384_signer() as &dyn KeyManager, "EdDSA", "new"),
+        ] {
+            let header = serde_json::json!({"alg": alg, "kid": kid});
+            let token = token_with_header(keys, header).await;
+            let input = AuthInput::from_parts(Some(&token), &headers);
+            assert_eq!(
+                authenticator.authenticate(&input).await,
+                Err(OperatorAuthFailureReason::InvalidCredential),
+                "{kid} must not verify as {alg}"
+            );
+        }
+    }
+
+    /// Audience matching accepts the string-or-array forms of RFC 7519 §4.1.3.
     #[tokio::test]
     async fn operator_token_accepts_array_audience_containing_the_target() {
         let keys = MockKeyManager::new();

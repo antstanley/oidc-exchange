@@ -39,6 +39,32 @@ impl KmsKeyManager {
         }
     }
 
+    /// A manager whose public key is already cached, so `verify` and
+    /// `public_jwk` never call KMS. `sign` would still call it.
+    #[cfg(test)]
+    pub(crate) fn with_public_key_for_tests(
+        algorithm: SigningAlgorithm,
+        kid: &str,
+        spki_der: &[u8],
+    ) -> Self {
+        let config = aws_sdk_kms::Config::builder()
+            .behavior_version(aws_sdk_kms::config::BehaviorVersion::latest())
+            .region(aws_sdk_kms::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_kms::config::Credentials::new(
+                "fake", "fake", None, None, "test",
+            ))
+            .build();
+        let jwk = parse_spki_to_jwk(spki_der, algorithm.as_str(), kid)
+            .expect("test SPKI must match the algorithm");
+        Self {
+            client: aws_sdk_kms::Client::from_conf(config),
+            key_id: "arn:aws:kms:us-east-1:000000000000:key/test".to_owned(),
+            algorithm,
+            kid: kid.to_owned(),
+            public_key: tokio::sync::OnceCell::new_with(Some((spki_der.to_vec(), jwk))),
+        }
+    }
+
     /// Parse the algorithm string into the AWS SDK enum.
     fn signing_algorithm(&self) -> Result<SigningAlgorithmSpec> {
         match self.algorithm {

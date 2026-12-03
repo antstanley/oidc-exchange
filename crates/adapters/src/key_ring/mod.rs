@@ -25,6 +25,12 @@ pub const MAX_PUBLIC_KEY_PEM_BYTES: u64 = 16 * 1024;
 /// The admin UI refuses a whole JWKS that contains a weaker one.
 const MIN_RSA_MODULUS_BYTES: usize = 256;
 
+/// Largest RSA modulus, in bytes, accepted for a published key (4096 bits): the
+/// largest RSA key the KMS adapter can sign with, so no larger key was ever a
+/// signing key. The admin UI refuses a whole JWKS whose modulus exceeds its own
+/// bound, and verification cost grows with the modulus.
+const MAX_RSA_MODULUS_BYTES: usize = 512;
+
 /// PEM label of a SubjectPublicKeyInfo document (RFC 7468 §13).
 const PUBLIC_KEY_PEM_LABEL: &str = "PUBLIC KEY";
 
@@ -148,6 +154,15 @@ fn public_jwk(
                 detail: format!(
                     "RSA public key must be at least {} bits, got about {}",
                     MIN_RSA_MODULUS_BYTES * 8,
+                    modulus_bytes * 8
+                ),
+            });
+        }
+        if modulus_bytes > MAX_RSA_MODULUS_BYTES {
+            return Err(Error::KeyError {
+                detail: format!(
+                    "RSA public key must be at most {} bits, got about {}",
+                    MAX_RSA_MODULUS_BYTES * 8,
                     modulus_bytes * 8
                 ),
             });
@@ -349,6 +364,144 @@ mod tests {
 
         let same_kid = VerifyOnlyKey::from_pem(&public, SigningAlgorithm::ES384, "k").unwrap();
         assert!(KeyRing::new(Box::new(signer), vec![same_kid]).is_err());
+    }
+
+    /// An RSA key pair of `bits` bits: the private key and its SPKI PEM.
+    fn rsa_key_pair(bits: usize) -> (rsa::PrivateKey, String) {
+        use rsa::pkcs8::EncodePublicKey as _;
+        let private = rsa::PrivateKey::new(&mut rand::rng(), bits).expect("RSA key generates");
+        let public = private
+            .to_public_key()
+            .to_public_key_pem(LineEnding::LF)
+            .expect("RSA public key encodes as SPKI PEM");
+        (private, public)
+    }
+
+    #[tokio::test]
+    async fn an_rsa_verification_key_verifies_only_under_its_own_algorithm() {
+        use rsa::signature::{SignatureEncoding as _, Signer as _};
+
+        let (private, public) = rsa_key_pair(MIN_RSA_MODULUS_BYTES * 8);
+        let (signer, _) = key_pair(SigningAlgorithm::ES384, "new");
+        let retired = VerifyOnlyKey::from_pem(&public, SigningAlgorithm::RS256, "rsa").unwrap();
+        let ring = KeyRing::new(Box::new(signer), vec![retired]).unwrap();
+
+        let jwks = ring.public_jwks().await.unwrap();
+        assert_eq!(jwks[1]["kty"], "RSA");
+        assert_eq!(jwks[1]["alg"], "RS256");
+        assert_eq!(ring.published_algorithms(), ["ES384", "RS256"]);
+
+        let signature = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(private)
+            .sign(b"token")
+            .to_vec();
+        let verify = |alg, payload| ring.verify_with("rsa", alg, payload, &signature);
+        assert!(verify("RS256", b"token").await.unwrap());
+        assert!(!verify("RS256", b"tampered").await.unwrap());
+        assert!(!verify("PS256", b"token").await.unwrap());
+        assert!(!verify("RS384", b"token").await.unwrap());
+    }
+
+    /// DER tag-length-value with a definite length of up to 65,535 bytes.
+    fn der(tag: u8, value: &[u8]) -> Vec<u8> {
+        let length = u16::try_from(value.len()).expect("test DER value fits two length bytes");
+        let mut encoded = vec![tag];
+        match length {
+            0..=0x7f => encoded.push(length as u8),
+            0x80..=0xff => encoded.extend([0x81, length as u8]),
+            _ => encoded.extend([&[0x82][..], &length.to_be_bytes()].concat()),
+        }
+        encoded.extend(value);
+        encoded
+    }
+
+    /// SPKI PEM of an RSA public key whose modulus is exactly `modulus_bytes`
+    /// long. The modulus is not a product of two primes: loading a key reads its
+    /// size and never needs a signature, so no slow key generation is needed.
+    fn rsa_public_pem(modulus_bytes: usize) -> String {
+        const RSA_ALGORITHM: [u8; 15] = [
+            0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05,
+            0x00,
+        ];
+        // A leading zero keeps the all-ones modulus a positive INTEGER.
+        let modulus = [vec![0x00], vec![0xff; modulus_bytes]].concat();
+        let key = der(
+            0x30,
+            &[der(0x02, &modulus), der(0x02, &[0x01, 0x00, 0x01])].concat(),
+        );
+        let spki = der(
+            0x30,
+            &[
+                RSA_ALGORITHM.to_vec(),
+                der(0x03, &[vec![0x00], key].concat()),
+            ]
+            .concat(),
+        );
+        let body = base64::engine::general_purpose::STANDARD.encode(spki);
+        // RFC 7468 wraps the body at 64 characters; base64 is ASCII.
+        let lines: Vec<&str> = body
+            .as_bytes()
+            .chunks(64)
+            .map(|line| std::str::from_utf8(line).expect("base64 is ASCII"))
+            .collect();
+        format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+            lines.join("\n")
+        )
+    }
+
+    /// The accepted modulus range is 2048 to 4096 bits, inclusive at both ends.
+    #[test]
+    fn rsa_verification_keys_are_bounded_at_both_ends() {
+        let load = |modulus_bytes: usize| {
+            let public = rsa_public_pem(modulus_bytes);
+            VerifyOnlyKey::from_pem(&public, SigningAlgorithm::PS256, "rsa")
+        };
+
+        assert!(load(MIN_RSA_MODULUS_BYTES).is_ok(), "2048 bits");
+        assert!(load(MAX_RSA_MODULUS_BYTES).is_ok(), "4096 bits");
+        // One byte of modulus either side of the range.
+        let too_small = load(MIN_RSA_MODULUS_BYTES - 1).unwrap_err().to_string();
+        assert!(too_small.contains("at least 2048 bits"), "{too_small}");
+        let too_large = load(MAX_RSA_MODULUS_BYTES + 1).unwrap_err().to_string();
+        assert!(too_large.contains("at most 4096 bits"), "{too_large}");
+    }
+
+    /// The KMS adapter relies on the port's provided methods, so the ring must
+    /// reach its key through them. The public key is seeded: nothing calls AWS.
+    #[tokio::test]
+    async fn a_kms_signer_is_published_and_verified_through_the_ring() {
+        use p384::ecdsa::signature::Signer as _;
+        use p384::pkcs8::EncodePublicKey as _;
+
+        let kms_key = p384::ecdsa::SigningKey::generate();
+        let spki = kms_key.verifying_key().to_public_key_der().unwrap();
+        let signer = crate::kms::KmsKeyManager::with_public_key_for_tests(
+            SigningAlgorithm::ES384,
+            "kms",
+            spki.as_bytes(),
+        );
+        let (old, old_public) = key_pair(SigningAlgorithm::EdDSA, "old");
+        let retired = VerifyOnlyKey::from_pem(&old_public, SigningAlgorithm::EdDSA, "old").unwrap();
+        let ring = KeyRing::new(Box::new(signer), vec![retired]).unwrap();
+
+        let jwks = ring.public_jwks().await.unwrap();
+        assert_eq!(
+            (&jwks[0]["kid"], &jwks[0]["crv"]),
+            (&"kms".into(), &"P-384".into())
+        );
+        assert_eq!(jwks[1], old.public_jwk().await.unwrap());
+        assert_eq!(ring.published_algorithms(), ["ES384", "EdDSA"]);
+
+        let kms_signature: p384::ecdsa::Signature = kms_key.sign(b"token");
+        let kms_signature = kms_signature.to_bytes().to_vec();
+        let old_signature = old.sign(b"token").await.unwrap();
+        let verify = |kid, alg, sig| ring.verify_with(kid, alg, b"token", sig);
+        assert!(verify("kms", "ES384", &kms_signature).await.unwrap());
+        assert!(verify("old", "EdDSA", &old_signature).await.unwrap());
+        // Neither key answers to the other's kid or algorithm.
+        assert!(!verify("kms", "EdDSA", &old_signature).await.unwrap());
+        assert!(!verify("old", "ES384", &kms_signature).await.unwrap());
+        assert!(!verify("kms", "ES384", &old_signature).await.unwrap());
     }
 
     #[test]
