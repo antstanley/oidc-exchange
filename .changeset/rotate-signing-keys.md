@@ -19,3 +19,7 @@ This change responds to the NSA's December 2026 advisory on moving to post-quant
 **TLS**
 
 - PostgreSQL TLS connections now offer hybrid post-quantum key exchange (`X25519MLKEM768`). If your PostgreSQL server supports it, it is used automatically; otherwise, connections fall back to standard TLS.
+
+**AWS KMS errors**
+
+- When a KMS call fails, the service log now includes the reason AWS gave, such as a missing key or a denied permission. Previously it said only `service error`. Responses to clients are unchanged.
