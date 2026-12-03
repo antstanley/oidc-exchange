@@ -440,8 +440,12 @@ impl AppService {
     /// Rotate from the live generation and respond with the replacement.
     ///
     /// Ordering matters and matches the source spec: resolve → reuse check →
-    /// expiry gate → user gate → mint → atomic swap → sign → audit → respond,
-    /// so a suspended user or expired family is turned away before any write.
+    /// expiry gate → user gate → mint → sign → atomic swap → audit → respond,
+    /// so a suspended user or expired family is turned away before any write,
+    /// and a signing failure (a KMS outage, a missing permission) leaves the
+    /// presented token live. Swapping first would retire a token whose
+    /// replacement the client never receives, and its retries would then read
+    /// as reuse and revoke the family.
     async fn rotate_and_respond(
         &self,
         live: Session,
@@ -500,11 +504,20 @@ impl AppService {
 
         let (raw_token, replacement) = self.mint_replacement(&live)?;
 
+        // Sign before the swap. The sid names the family this rotation
+        // serves; the mint postcondition guarantees it is well-formed here.
+        // The token leaves this function only if the swap below wins.
+        debug_assert!(is_valid_family_id(&replacement.family_id));
+        let (access_token, expires_in) = self
+            .build_access_token(&user, &replacement, &effective_scopes)
+            .await?;
+
         // One atomic compare-and-swap conditioned on the live generation and
         // its stored scopes. A `false` return means a concurrent redemption
         // or scope narrowing won: refuse without revoking or alarming — on a
         // redemption the loser's retry lands on the grace path; on a
-        // narrowing the retry reads the narrowed scopes.
+        // narrowing the retry reads the narrowed scopes. The access token
+        // signed above is dropped unreturned.
         let won = self
             .session_repo
             .rotate_refresh_token(live.refresh_token_hash.expose(), &replacement)
@@ -519,12 +532,6 @@ impl AppService {
                 .await;
         }
 
-        // The sid names the family this rotation just served — the mint
-        // postcondition guarantees it is well-formed here.
-        debug_assert!(is_valid_family_id(&replacement.family_id));
-        let (access_token, expires_in) = self
-            .build_access_token(&user, &replacement, &effective_scopes)
-            .await?;
         self.audit_successful_refresh(&user.id, &replacement, via_grace, request)
             .await?;
 
