@@ -34,7 +34,9 @@ fred = { version = "10", features = ["serde-json", "i-scripts"] }
 futures = "0.3"
 # Upstream authorization URL construction (query preservation + form encoding).
 url = "2"
-sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "sqlite", "json"] }
+# `tls-rustls` alone selects the `ring` provider, which has no post-quantum key exchange.
+# The aws-lc-rs provider offers X25519MLKEM768 and is what every other TLS client here uses.
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "sqlite", "json"] }
 
 [dev-dependencies]
 oidc-exchange-test-utils.workspace = true

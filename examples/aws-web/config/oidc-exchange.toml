@@ -14,8 +14,8 @@ adapter = "kms"
 
 [key_manager.kms]
 key_id = "${KMS_KEY_ID}"
-algorithm = "ES256"
-kid = "example-key-1"
+algorithm = "ES384"
+kid = "example-key-2"
 
 [repository]
 adapter = "dynamodb"

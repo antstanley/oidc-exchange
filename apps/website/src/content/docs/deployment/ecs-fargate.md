@@ -51,7 +51,7 @@ All Fargate tasks share the same DynamoDB table and ElastiCache cluster.
 | ECS Cluster + Service | Fargate task orchestration, auto-scaling (2-20 tasks) | Terraform |
 | DynamoDB | User storage (on-demand billing, single-table design) | Terraform |
 | ElastiCache Valkey | Session storage (single-node, in-VPC) | Terraform |
-| AWS Key Management Service (KMS) | Sign JSON Web Tokens (JWTs) with ECC_NIST_P256 | Terraform |
+| AWS Key Management Service (KMS) | Sign JSON Web Tokens (JWTs) with ECC_NIST_P384 | Terraform |
 | Amazon Simple Queue Service (SQS) | Queue audit events | Terraform |
 | Amazon Elastic Container Registry (ECR) | Store container images | Terraform |
 | Secrets Manager | Store OpenID Connect (OIDC) client secrets | Terraform |

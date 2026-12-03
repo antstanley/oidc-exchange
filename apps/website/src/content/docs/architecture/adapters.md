@@ -134,11 +134,15 @@ adapter = "kms"
 
 [key_manager.kms]
 key_id = "arn:aws:kms:us-east-1:123456789:key/abcd-1234"
-algorithm = "ES256"
+algorithm = "ES384"
 kid = "prod-key-1"
 ```
 
-KMS handles key rotation transparently. The AWS software development kit (SDK) obtains credentials from sources such as environment variables, instance profiles, or ECS task roles.
+Use a P-384 key (`ECC_NIST_P384` with `ES384`) or an RSA key of at least 3072 bits (`RSA_3072` with `PS256` or `RS256`). These are the classical key sizes the NSA recommended in its December 2026 post-quantum advisory. Avoid `ES256` for new deployments: P-256 is not on that list, and some cryptographers read the advisory as a warning about 256-bit curves.
+
+KMS does not rotate asymmetric keys automatically. To change keys, create a new KMS key, then update `key_id`, `algorithm`, and `kid` together and restart. Set `key_id` to the key's ARN rather than an alias: the public key is cached for the life of the process, so moving an alias would leave a running instance publishing the old key.
+
+The AWS software development kit (SDK) obtains credentials from sources such as environment variables, instance profiles, or ECS task roles.
 
 ### Noop
 

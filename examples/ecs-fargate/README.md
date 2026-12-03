@@ -16,7 +16,7 @@ ALB (internet-facing)
   -> ECS Fargate (auto-scaling 2-10 tasks)
        -> DynamoDB (users / repository)
        -> ElastiCache Valkey (sessions)
-       -> KMS (JWT signing, ECC_NIST_P256)
+       -> KMS (JWT signing, ECC_NIST_P384)
        -> SQS (audit events)
 ```
 
@@ -66,6 +66,10 @@ provides asymmetric signing keys for JWTs, and SQS captures audit events.
    ```bash
    terraform init && terraform plan && terraform apply
    ```
+
+   > **Upgrading an existing stack:** the signing key changed from P-256 to P-384.
+   > Terraform replaces the KMS key, so access tokens signed by the old key stop
+   > verifying. Clients recover by refreshing.
 
 5. **Test the deployment**:
 

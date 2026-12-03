@@ -13,7 +13,7 @@ API Gateway (HTTP API)
   +-- /auth/{proxy+}  -->  Auth Lambda (oidc-exchange, Rust)
   |                            |
   |                            +-- DynamoDB (sessions, clients, tokens)
-  |                            +-- KMS (ECDSA P-256 signing key)
+  |                            +-- KMS (ECDSA P-384 signing key)
   |                            +-- SQS (audit events)
   |
   +-- /{proxy+}       -->  Demo App Lambda (SvelteKit, Node.js)

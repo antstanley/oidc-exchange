@@ -34,9 +34,9 @@ export class OidcExchangeExampleStack extends cdk.Stack {
       projectionType: dynamodb.ProjectionType.ALL,
     });
 
-    // ── KMS Key (ECC_NIST_P256 for signing) ─────────────────────────
+    // ── KMS Key (ECC_NIST_P384 for signing) ─────────────────────────
     const key = new kms.Key(this, 'SigningKey', {
-      keySpec: kms.KeySpec.ECC_NIST_P256,
+      keySpec: kms.KeySpec.ECC_NIST_P384,
       keyUsage: kms.KeyUsage.SIGN_VERIFY,
       alias: 'oidc-exchange-example',
       removalPolicy: cdk.RemovalPolicy.DESTROY,
