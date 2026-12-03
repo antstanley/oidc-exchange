@@ -295,6 +295,7 @@ async fn migration_invariants_hold(pool: &PgPool) -> bool {
             FROM pg_index index_definition \
             INNER JOIN pg_class index_relation ON index_relation.oid = index_definition.indexrelid \
             WHERE index_relation.relname = 'idx_users_external_id_provider' \
+              AND index_definition.indrelid = to_regclass('users') \
               AND index_definition.indisunique \
               AND index_definition.indpred IS NOT NULL \
         ) AS external_id_provider_index_valid, \
@@ -2534,6 +2535,16 @@ mod tests {
             );
             return;
         };
+
+        // A complete copy of the schema elsewhere in the database must not vouch for this
+        // one: index names are unique only within a schema.
+        let neighbour = "oidc_adapter_test_migration_invariants_neighbour";
+        reset_schema(&base_url, neighbour).await;
+        create_pool(&url_with_search_path(&base_url, neighbour), 1, true)
+            .await
+            .expect("migrate neighbouring schema")
+            .close()
+            .await;
 
         let schema = "oidc_adapter_test_migration_invariants";
         reset_schema(&base_url, schema).await;
