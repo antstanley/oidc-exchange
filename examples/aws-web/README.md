@@ -42,17 +42,20 @@ For the first deploy you can use placeholder values and update the origins after
 
 ## Build the Auth Service
 
-From the repository root, compile the oidc-exchange binary for Lambda:
+From the repository root, compile the oidc-exchange binary for Lambda. The stack runs x86-64 Lambda functions, so build for x86-64 even on an ARM machine such as an Apple Silicon Mac:
 
 ```bash
-cargo lambda build --release
+cargo lambda build --release --x86-64
 ```
 
-Copy the bootstrap binary into the example directory:
+Copy the binary and its configuration into the directory that CDK packages:
 
 ```bash
 cp target/lambda/oidc-exchange/bootstrap examples/aws-web/bootstrap/
+cp -R examples/aws-web/config examples/aws-web/bootstrap/
 ```
+
+Repeat the second copy whenever you change `config/oidc-exchange.toml`, or the deployed service keeps its old settings.
 
 ## Build the Demo App
 
@@ -69,6 +72,7 @@ This produces a `dist/svelteKit/` directory containing the server-side rendered 
 ```bash
 cd examples/aws-web/infra
 npm install
+npx cdk bootstrap   # only needed once per AWS account and region
 npx cdk deploy \
   -c googleClientId=YOUR_GOOGLE_CLIENT_ID \
   -c googleClientSecret=YOUR_GOOGLE_CLIENT_SECRET
@@ -80,7 +84,7 @@ After deployment, CDK outputs the API Gateway URL. Update your Google OAuth 2.0 
 
 Earlier versions of this example signed tokens with a P-256 KMS key. Because AWS CloudFormation cannot change the key type of an existing KMS key, this stack now creates a new P-384 key (`SigningKeyP384` with alias `oidc-exchange-example-p384`).
 
-To upgrade, rebuild the auth service so it picks up the updated `config/oidc-exchange.toml`, then run `npx cdk deploy` as shown above. That single deployment:
+To upgrade, follow [Build the Auth Service](#build-the-auth-service) again, including copying the updated `config/oidc-exchange.toml`, then run `npx cdk deploy` as shown above. That single deployment:
 
 1. Creates the new P-384 key and its alias.
 2. Points the auth Lambda at the new key and grants it `kms:Sign` and `kms:GetPublicKey` permissions.

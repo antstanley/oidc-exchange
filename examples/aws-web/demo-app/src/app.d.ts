@@ -3,6 +3,7 @@
 declare namespace google.accounts.id {
   function initialize(config: {
     client_id: string;
+    nonce?: string;
     callback: (response: { credential: string }) => void;
   }): void;
   function renderButton(

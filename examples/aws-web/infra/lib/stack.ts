@@ -60,6 +60,8 @@ export class OidcExchangeExampleStack extends cdk.Stack {
       memorySize: 256,
       timeout: cdk.Duration.seconds(29),
       environment: {
+        // Loads config/oidc-exchange.toml from the function package.
+        OIDC_EXCHANGE_ENV: 'oidc-exchange',
         TABLE_NAME: table.tableName,
         KMS_KEY_ID: key.keyArn,
         AUDIT_QUEUE_URL: auditQueue.queueUrl,

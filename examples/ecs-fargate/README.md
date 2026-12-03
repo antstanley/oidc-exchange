@@ -30,41 +30,46 @@ provides asymmetric signing keys for JWTs, and SQS captures audit events.
 - Terraform 1.5+
 - AWS CLI (configured with appropriate credentials)
 - Docker
-- cargo (to build oidc-exchange)
 - A domain with an ACM certificate (or use the HTTP listener for testing)
 
 ## Quick Start
 
-1. **Build the Docker image** (from the repository root):
-
-   ```bash
-   docker build -t oidc-exchange -f examples/ecs-fargate/Dockerfile .
-   ```
-
-2. **Create an ECR repository and push the image**:
-
-   ```bash
-   aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin 123456789012.dkr.ecr.us-east-1.amazonaws.com
-   aws ecr create-repository --repository-name oidc-exchange --region us-east-1
-   docker tag oidc-exchange:latest 123456789012.dkr.ecr.us-east-1.amazonaws.com/oidc-exchange:latest
-   docker push 123456789012.dkr.ecr.us-east-1.amazonaws.com/oidc-exchange:latest
-   ```
-
-   Replace `123456789012` with your AWS account ID.
-
-3. **Configure Terraform variables**:
+1. **Configure Terraform variables**:
 
    ```bash
    cd examples/ecs-fargate/infra
    cp terraform.tfvars.example terraform.tfvars
    ```
 
-   Edit `terraform.tfvars` and fill in your values.
+   Edit `terraform.tfvars` and fill in your values. In `container_image`, replace
+   `123456789012` with your AWS account ID, and use the same region as `aws_region`.
+
+2. **Create the ECR repository**. The image has to exist before the service starts, so create
+   only the repository first:
+
+   ```bash
+   terraform init
+   terraform apply -target=aws_ecr_repository.main
+   ```
+
+   Terraform warns that resource targeting is in effect. That is expected here.
+
+3. **Build and push the image**, still from `examples/ecs-fargate/infra`. The tasks run on
+   x86-64, so build for `linux/amd64` even on an ARM machine such as an Apple Silicon Mac:
+
+   ```bash
+   ECR_URL=$(terraform output -raw ecr_repository_url)
+   docker build --platform linux/amd64 -t "${ECR_URL}:latest" ..
+   aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin "${ECR_URL%%/*}"
+   docker push "${ECR_URL}:latest"
+   ```
+
+   Replace `us-east-1` if you changed `aws_region`.
 
 4. **Deploy the infrastructure**:
 
    ```bash
-   terraform init && terraform plan && terraform apply
+   terraform plan && terraform apply
    ```
 
    If you are upgrading an existing stack that uses the older P-256 key, follow
@@ -102,8 +107,11 @@ This example replaces the key in a single step and accepts that downtime. To rot
 terraform destroy
 ```
 
-This will remove all AWS resources created by this example.
+This removes the example's AWS resources, with two delays:
+
+- **Secrets:** Secrets Manager keeps the two Google secrets for 30 days. Deploying the example again within that time fails because their names are still taken. To free the names now, run `aws secretsmanager delete-secret --force-delete-without-recovery --secret-id <name>` for `oidc-exchange/google-client-id` and `oidc-exchange/google-client-secret`.
+- **Signing key:** KMS deletes the key after a 30-day waiting period.
 
 ## Further Reading
 
-See [docs/integration/ecs-fargate.md](../../docs/integration/ecs-fargate.md) for a detailed explanation of this deployment pattern.
+See the [ECS Fargate deployment guide](https://oidc-exchange.iamstan.dev/deployment/ecs-fargate/) for a detailed explanation of this deployment pattern.

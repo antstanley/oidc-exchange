@@ -8,13 +8,11 @@
     "bundle": "bash bundle.sh",
     "preview": "vite preview"
   },
-  "dependencies": {
+  "devDependencies": {
     "@sveltejs/adapter-node": "^5.5.7",
     "@sveltejs/kit": "^2.68.0",
-    "svelte": "^5.56.4"
-  },
-  "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.1.2",
+    "svelte": "^5.56.4",
     "typescript": "^6.0.3",
     "vite": "^8.1.1"
   }
