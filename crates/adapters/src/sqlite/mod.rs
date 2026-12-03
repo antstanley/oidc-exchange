@@ -1101,7 +1101,7 @@ impl SessionRepository for SqliteRepository {
         }
     }
 
-    /// One `BEGIN … COMMIT` performing all rotation effects — delete the live
+    /// One `BEGIN IMMEDIATE … COMMIT` performing all rotation effects — delete the live
     /// row, write the retirement record, install the replacement — conditioned
     /// on the live row still existing with its stored `scopes` equal to
     /// `replacement.scopes` (SR2/SR3/SR4). The condition is the delete's
@@ -1127,9 +1127,18 @@ impl SessionRepository for SqliteRepository {
             replacement.family_id
         );
 
-        let mut tx = self.pool.begin().await.map_err(|e| Error::StoreError {
-            detail: e.to_string(),
-        })?;
+        // This transaction reads before it writes, so it must take the write
+        // lock up front: a plain `BEGIN` would hold a read snapshot, and SQLite
+        // fails the later upgrade at once with `database is locked` when any
+        // other connection is writing or has committed since. `IMMEDIATE` waits
+        // its turn under the busy timeout instead.
+        let mut tx =
+            self.pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|e| Error::StoreError {
+                    detail: e.to_string(),
+                })?;
 
         // Read the live row inside the transaction: its existence is the CAS
         // condition and its family/user identity decides between the normal
@@ -2645,6 +2654,64 @@ mod tests {
             "sqlite-oauth21-file-pool",
         )
         .await;
+    }
+
+    /// Rotations of unrelated sessions never fail each other. Each rotation
+    /// reads before it writes, so a deferred transaction would hold a read
+    /// snapshot while another connection commits, and SQLite then refuses the
+    /// upgrade to a write at once (`database is locked`) without waiting for
+    /// the busy timeout. Runs on the production pool: the failure needs
+    /// several connections to one file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_rotations_of_unrelated_sessions_all_succeed() {
+        use oidc_exchange_test_utils::session_contract::family_chain;
+
+        const USERS: usize = 20;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rotations.sqlite3");
+        let pool = create_pool(path.to_str().expect("utf8 path"))
+            .await
+            .expect("create_pool");
+        let repo = std::sync::Arc::new(SqliteRepository::new(pool, TEST_REUSE_RETENTION_SECS));
+
+        let mut chains = Vec::with_capacity(USERS);
+        for index in 0..USERS {
+            let chain = family_chain("sqlite-rotations", index, &format!("usr_rotation_{index}"));
+            repo.store_refresh_token(&chain.gen0)
+                .await
+                .expect("store generation 0");
+            chains.push(chain);
+        }
+
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(USERS));
+        let mut tasks = Vec::with_capacity(USERS);
+        for chain in chains {
+            let repo = std::sync::Arc::clone(&repo);
+            let start = std::sync::Arc::clone(&start);
+            tasks.push(tokio::spawn(async move {
+                start.wait().await;
+                for (live, next) in [(&chain.gen0, &chain.gen1), (&chain.gen1, &chain.gen2)] {
+                    let won = repo
+                        .rotate_refresh_token(live.refresh_token_hash.expose(), next)
+                        .await?;
+                    assert!(won, "nothing else redeems this session's token");
+                }
+                Ok::<(), Error>(())
+            }));
+        }
+
+        let mut failures = Vec::new();
+        for task in tasks {
+            if let Err(error) = task.await.expect("rotation task") {
+                failures.push(error.to_string());
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {USERS} sessions failed to rotate: {failures:?}",
+            failures.len()
+        );
     }
 
     /// A pre-rotation row (NULL `family_id`) counts as one session in the bulk
