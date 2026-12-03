@@ -127,7 +127,7 @@ crates/
 | Port | Purpose | Adapters |
 |------|---------|----------|
 | `Repository` | User and session storage | DynamoDB |
-| `KeyManager` | JWT signing | Local (Ed25519), AWS KMS |
+| `KeyManager` | JWT signing | Local (P-384, Ed25519), AWS KMS |
 | `AuditLog` | Compliance event logging | Noop, Stdout/Stderr, SQS |
 | `IdentityProvider` | OIDC provider interaction | Standard OIDC, Apple |
 | `UserSync` | Bidirectional user sync | Webhook, Noop |
@@ -177,8 +177,8 @@ role = "{{ user.metadata.role | default: 'user' }}"
 adapter = "local"
 
 [key_manager.local]
-private_key_path = "./keys/ed25519.pem"
-algorithm = "EdDSA"
+private_key_path = "./keys/signing-key.pem"
+algorithm = "ES384"
 kid = "key-1"
 
 [repository]

@@ -7,6 +7,6 @@ use crate::error::ApiError;
 use crate::state::AppState;
 
 pub async fn keys_handler(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    let jwk = state.service.public_jwk().await?;
-    Ok(Json(json!({"keys": [jwk]})))
+    let keys = state.service.public_jwks().await?;
+    Ok(Json(json!({ "keys": keys })))
 }

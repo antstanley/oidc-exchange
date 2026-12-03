@@ -179,8 +179,8 @@ impl OperatorTokenAuthenticator {
     }
 
     /// Decode and structurally validate the token envelope, returning the
-    /// payload claims and the header algorithm.
-    fn decode(token: &str) -> Option<(String, serde_json::Map<String, Value>)> {
+    /// header algorithm, the header `kid` if any, and the payload claims.
+    fn decode(token: &str) -> Option<(String, Option<String>, serde_json::Map<String, Value>)> {
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() != 3 {
             return None;
@@ -189,6 +189,7 @@ impl OperatorTokenAuthenticator {
         let header_bytes = URL_SAFE_NO_PAD.decode(parts[0]).ok()?;
         let header: Value = serde_json::from_slice(&header_bytes).ok()?;
         let alg = header.get("alg")?.as_str()?.to_string();
+        let kid = header.get("kid").and_then(Value::as_str).map(str::to_owned);
 
         let payload_bytes = URL_SAFE_NO_PAD.decode(parts[1]).ok()?;
         let payload: Value = serde_json::from_slice(&payload_bytes).ok()?;
@@ -196,23 +197,30 @@ impl OperatorTokenAuthenticator {
 
         let _signature = URL_SAFE_NO_PAD.decode(parts[2]).ok()?;
 
-        Some((alg, claims))
+        Some((alg, kid, claims))
     }
 
-    /// Verify the signature over the signing input with this service's key
-    /// manager. Returns `None` on malformed signature or infrastructure
-    /// failure — both are simply "not verified".
-    async fn verify_signature(&self, signing_input: &str, signature: &[u8]) -> Option<()> {
-        if self
-            .keys
-            .verify(signing_input.as_bytes(), signature)
-            .await
-            .ok()?
-        {
-            Some(())
-        } else {
-            None
-        }
+    /// Verify the signature over the signing input with the published key
+    /// `kid` names, or with the signing key when it names none. Returns `None`
+    /// on malformed signature or infrastructure failure — both are simply "not
+    /// verified".
+    async fn verify_signature(
+        &self,
+        published_kid: Option<&str>,
+        algorithm: &str,
+        signing_input: &str,
+        signature: &[u8],
+    ) -> Option<()> {
+        let payload = signing_input.as_bytes();
+        let verified = match published_kid {
+            Some(kid) => {
+                self.keys
+                    .verify_with(kid, algorithm, payload, signature)
+                    .await
+            }
+            None => self.keys.verify(payload, signature).await,
+        };
+        verified.ok()?.then_some(())
     }
 }
 
@@ -244,12 +252,17 @@ impl OperatorAuthenticator for OperatorTokenAuthenticator {
             return Err(OperatorAuthFailureReason::MissingCredential);
         };
 
-        let (alg, claims) = Self::decode(token).ok_or(invalid)?;
+        let (alg, kid, claims) = Self::decode(token).ok_or(invalid)?;
 
-        // Algorithm pinning: a token is only ever signed by this service's own
-        // key manager and algorithm, so cross-algorithm confusion ("none",
-        // symmetric downgrade) fails before any cryptographic call.
-        if alg != self.keys.algorithm() {
+        // A `kid` selects among the published keys only together with the
+        // algorithm that key is published under. A token whose `kid` is absent
+        // or unknown is checked against the signing key, as operator tokens
+        // were before keys could be rotated.
+        let published_kid = kid.as_deref().filter(|kid| self.keys.publishes(kid, &alg));
+
+        // Algorithm pinning: cross-algorithm confusion ("none", symmetric
+        // downgrade) fails before any cryptographic call.
+        if published_kid.is_none() && alg != self.keys.algorithm() {
             tracing::warn!(
                 presented_alg = %alg,
                 expected_alg = %self.keys.algorithm(),
@@ -267,7 +280,7 @@ impl OperatorAuthenticator for OperatorTokenAuthenticator {
         let signature = URL_SAFE_NO_PAD.decode(parts[2]).map_err(|_| invalid)?;
         let signing_input = format!("{}.{}", parts[0], parts[1]);
         if self
-            .verify_signature(&signing_input, &signature)
+            .verify_signature(published_kid, &alg, &signing_input, &signature)
             .await
             .is_none()
         {
@@ -804,6 +817,82 @@ mod tests {
     }
 
     /// Audience matching accepts the string-or-array forms of RFC 7519 §4.1.3.
+    /// Test material, not a secret. Inline because `.gitignore` excludes `*.pem`.
+    const P384_SIGNING_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDB2IxAY6m8ztjzAI7pd
+xj5F0IRq4AAgpPxuNyYCqLxvURE2u8A6hyWt6Cv0FzaE5yGhZANiAASWFa7QasXM
+vAawOiSt5NBwPnsqd2EN4h5oL8NuQgtrwpfz7KNgcEIt8DR1tIls6HUMIxcAnL0f
+m7Nu/QmLf/FktMwkteiqqAXLmNsrl9D3qi1qEbbkYzAdm5zyIOE9AmQ=
+-----END PRIVATE KEY-----
+";
+
+    /// Mid-rotation, operator tokens from either key are honoured: by `kid` for the
+    /// retiring key, and with no `kid` at all for the signing key.
+    #[tokio::test]
+    async fn operator_tokens_select_a_published_key_by_kid() {
+        use oidc_exchange_adapters::key_ring::{KeyRing, VerifyOnlyKey};
+        use oidc_exchange_core::config::SigningAlgorithm;
+
+        // The public half of `MockKeyManager`'s fixed seed, wrapped as SPKI PEM.
+        let retiring = MockKeyManager::new();
+        let jwk = retiring.public_jwk().await.unwrap();
+        let mut spki = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        spki.extend(URL_SAFE_NO_PAD.decode(jwk["x"].as_str().unwrap()).unwrap());
+        let pem = format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(&spki)
+        );
+        let signer = oidc_exchange_adapters::local_keys::LocalKeyManager::from_pem(
+            P384_SIGNING_KEY_PEM.as_bytes(),
+            "ES384",
+            "new",
+        )
+        .unwrap();
+        let sign_with = |header: Value, claims: Value| {
+            format!(
+                "{}.{}",
+                b64(header.to_string().as_bytes()),
+                b64(claims.to_string().as_bytes())
+            )
+        };
+        let claims = valid_claims(now_unix_secs());
+        let old_input = sign_with(
+            serde_json::json!({"alg": "EdDSA", "kid": "test-key-1"}),
+            claims.clone(),
+        );
+        let old_signature = retiring.sign(old_input.as_bytes()).await.unwrap();
+        let old_token = format!("{old_input}.{}", b64(&old_signature));
+        let new_input = sign_with(serde_json::json!({"alg": "ES384"}), claims);
+        let new_signature = signer.sign(new_input.as_bytes()).await.unwrap();
+        let new_token = format!("{new_input}.{}", b64(&new_signature));
+
+        let retired = VerifyOnlyKey::from_pem(&pem, SigningAlgorithm::EdDSA, "test-key-1").unwrap();
+        let authenticator = OperatorTokenAuthenticator::new(
+            Box::new(KeyRing::new(Box::new(signer), vec![retired]).unwrap()),
+            "https://auth.example.com".to_string(),
+            "internal".to_string(),
+            "role".to_string(),
+            "admin".to_string(),
+        );
+        let headers = HeaderMap::new();
+        for token in [&old_token, &new_token] {
+            let input = AuthInput::from_parts(Some(token), &headers);
+            assert!(authenticator.authenticate(&input).await.is_ok());
+        }
+
+        // The retiring key is reachable only through its own kid.
+        let anonymous = sign_with(
+            serde_json::json!({"alg": "EdDSA"}),
+            valid_claims(now_unix_secs()),
+        );
+        let signature = retiring.sign(anonymous.as_bytes()).await.unwrap();
+        let token = format!("{anonymous}.{}", b64(&signature));
+        let input = AuthInput::from_parts(Some(&token), &headers);
+        assert!(authenticator.authenticate(&input).await.is_err());
+    }
+
     #[tokio::test]
     async fn operator_token_accepts_array_audience_containing_the_target() {
         let keys = MockKeyManager::new();

@@ -60,7 +60,7 @@ oidc-exchange runs its own migrations on startup, creating and updating the `use
 
 ```bash
 sudo mkdir -p /etc/oidc-exchange
-openssl genpkey -algorithm ed25519 -out /etc/oidc-exchange/signing-key.pem
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out /etc/oidc-exchange/signing-key.pem
 chmod 600 /etc/oidc-exchange/signing-key.pem
 ```
 
@@ -79,7 +79,7 @@ adapter = "local"
 
 [key_manager.local]
 private_key_path = "/etc/oidc-exchange/signing-key.pem"
-algorithm = "EdDSA"
+algorithm = "ES384"
 kid = "prod-1"
 
 [repository]
@@ -126,7 +126,7 @@ adapter = "local"
 
 [key_manager.local]
 private_key_path = "/etc/oidc-exchange/signing-key.pem"
-algorithm = "EdDSA"
+algorithm = "ES384"
 kid = "prod-1"
 
 # Users in PostgreSQL

@@ -1,6 +1,6 @@
 # Ports and Adapters
 
-**Status:** Implemented · **Date:** 2026-12-01 · **Owner:** Ant Stanley · **Scope:** crates/core/src/ports, crates/adapters
+**Status:** Implemented · **Date:** 2026-12-03 · **Owner:** Ant Stanley · **Scope:** crates/core/src/ports, crates/adapters
 
 > **Read first:** [.specs/architecture-principles.md](../../architecture-principles.md) for
 > the inward-dependency rule and why ports are `Box<dyn Trait>`.
@@ -260,19 +260,31 @@ holds raw nonce or raw assertion material.
 async fn sign(&self, payload: &[u8]) -> Result<Vec<u8>>;
 async fn verify(&self, payload: &[u8], signature: &[u8]) -> Result<bool>;
 async fn public_jwk(&self) -> Result<serde_json::Value>;
-fn algorithm(&self) -> &str;     // "EdDSA", "ES256", …
+fn algorithm(&self) -> &str;     // "EdDSA", "ES384", …
 fn key_id(&self) -> &str;        // JWT kid
+
+// Published key set. The provided implementations describe the signing key alone.
+async fn public_jwks(&self) -> Result<Vec<serde_json::Value>>;
+fn published_algorithms(&self) -> Vec<&str>;
+fn publishes(&self, kid: &str, algorithm: &str) -> bool;
+async fn verify_with(&self, kid: &str, algorithm: &str, payload: &[u8], signature: &[u8]) -> Result<bool>;
 ```
 
-`verify` exists so `AppService::validate_access_token` can authenticate a service-minted
+The first five methods concern the one key that signs. The last four concern every key the
+service publishes: the signing key, then any verify-only keys. A key is selected by `kid` and
+`alg` together, so a token cannot choose an algorithm its key was not published with.
+`verify_with` returns `Ok(false)` for a pair that is not published.
+
+`verify_with` exists so `AppService::validate_access_token` can authenticate a service-minted
 access token before any of its claims is read. The signature check is the first step of that
 validation, not the whole of it: origin is established here, and validity — type, issuer,
 audience and window — by the claim checks that follow
 ([03-service-flows.md](03-service-flows.md)).
 
 `algorithm()` returns the algorithm **derived from the key material the adapter loaded**, not
-the operator's configured string. The local adapter parses an Ed25519 PKCS#8 PEM and reports
-`EdDSA`; the KMS adapter reports the algorithm its configured JWS name maps to, checked against
+the operator's configured string. The local adapter parses a PKCS#8 PEM holding an
+Ed25519 or a P-384 key and reports `EdDSA` or `ES384`; a key of the other type than the
+configured `algorithm` fails at load. The KMS adapter reports the algorithm its configured JWS name maps to, checked against
 the SPKI it fetches for the JWK. Config load compares the declared `key_manager.*.algorithm`
 against this value and fails when they disagree, so the `alg` in every issued JWT header, the
 JWK at `GET /keys`, and `id_token_signing_alg_values_supported` in the discovery document all
@@ -363,7 +375,8 @@ pub trait ClientResolver: Send + Sync {
 | SessionRepository | LMDB | `adapters/lmdb` | embedded; `heed`; seven DBs — `sessions`, `user_sessions`, `retired_tokens`, `family_index`, `single_use`, `oauth_auth_tx`, `oauth_auth_codes`; batched cleanup |
 | SessionRepository | Valkey/Redis | `adapters/valkey` | `fred`; `{prefix}session:{hash}`, `{prefix}retired:{hash}`, `{prefix}family:{family_id}` set, `{prefix}user_sessions:{user_id}` set (TTL bumped via `EXPIRE … GT`), `{prefix}active_sessions` counter, `{prefix}single_use:{digest}` (`SET NX EX` claim / `GETDEL` burn), `{prefix}oauth_tx:{tx_id}` and `{prefix}oauth_code:{code_hash}` JSON keys with Lua conditional transitions; Lua rotation and pipelined writes; cleanup prunes index sets and reconciles the counter |
 | KeyManager | AWS KMS | `adapters/kms` | RS/PS/ES 256/384/512; ECDSA DER→raw JWS conversion on sign; local verify against the cached public key; JWK cached on `OnceCell`; `Sign`/`GetPublicKey` |
-| KeyManager | Local Ed25519 | `adapters/local_keys` | EdDSA only; PKCS#8 PEM from file or bytes |
+| KeyManager | Local | `adapters/local_keys` | Ed25519 (`EdDSA`) or P-384 (`ES384`); PKCS#8 PEM from file or bytes |
+| KeyManager | Key ring | `adapters/key_ring` | wraps the signing adapter and adds verify-only keys from SPKI PEM files; used only when `[key_manager.verification_keys.*]` is set |
 | KeyManager | Noop | `adapters/noop` | every op errors; used in admin-only role |
 | RateLimiter | In-process | `server/middleware/throttle` | fixed window per key, bounded map with expiry eviction; per-process, not global |
 | RateLimiter | Noop | `adapters/noop` | always `Allow`; selected when `rate_limit.enabled = false` |

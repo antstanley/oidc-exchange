@@ -1,6 +1,6 @@
 # Change: Rotate signing keys and sign locally with P-384
 
-**Status:** Accepted · **Date:** 2026-12-03 · **Owner:** Ant Stanley · **Target:** service (core, adapters, server), docs
+**Status:** Merged · **Date:** 2026-12-03 · **Merged:** 2026-12-03 · **Owner:** Ant Stanley · **Target:** service (core, adapters, server), docs
 
 The local key manager will sign with P-384 (`ES384`) as well as Ed25519, and the service will
 publish verify-only public keys beside its signing key so an operator can change keys without
@@ -29,12 +29,12 @@ The next migration, to ML-DSA, is another key change, so the overlap is needed t
 
 | Canonical page | Nature of change |
 |---|---|
-| [`.specs/service/specs/00-overview.md`](../service/specs/00-overview.md) | Modify: key rotation enters the scope summary |
-| [`.specs/service/specs/02-ports-and-adapters.md`](../service/specs/02-ports-and-adapters.md) | Modify: `KeyManager` port and inventory; add the `KeyRing` adapter |
-| [`.specs/service/specs/03-service-flows.md`](../service/specs/03-service-flows.md) | Modify: access-token validation selects a published key |
-| [`.specs/service/specs/04-http-api.md`](../service/specs/04-http-api.md) | Modify: `/keys`, discovery algorithms, and the discovery Decision |
-| [`.specs/service/specs/06-configuration.md`](../service/specs/06-configuration.md) | Modify: `[key_manager]`, closed domains, cross-field rules |
-| [`.specs/admin-ui/specs/00-overview.md`](../admin-ui/specs/00-overview.md) | Modify: the single-key assumption |
+| [`.specs/service/specs/00-overview.md`](../../service/specs/00-overview.md) | Modify: key rotation enters the scope summary |
+| [`.specs/service/specs/02-ports-and-adapters.md`](../../service/specs/02-ports-and-adapters.md) | Modify: `KeyManager` port and inventory; add the `KeyRing` adapter |
+| [`.specs/service/specs/03-service-flows.md`](../../service/specs/03-service-flows.md) | Modify: access-token validation selects a published key |
+| [`.specs/service/specs/04-http-api.md`](../../service/specs/04-http-api.md) | Modify: `/keys`, discovery algorithms, and the discovery Decision |
+| [`.specs/service/specs/06-configuration.md`](../../service/specs/06-configuration.md) | Modify: `[key_manager]`, closed domains, cross-field rules |
+| [`.specs/admin-ui/specs/00-overview.md`](../../admin-ui/specs/00-overview.md) | Modify: the single-key assumption |
 
 ---
 

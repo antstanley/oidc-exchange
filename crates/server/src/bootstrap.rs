@@ -396,6 +396,7 @@ pub async fn build_service(config: &AppConfig) -> Result<AppService, Box<dyn std
     {
         Box::new(oidc_exchange_adapters::noop::NoopKeyManager)
     } else {
+        warn_on_256_bit_curves(&config.key_manager);
         build_key_manager(config)?
     };
 
@@ -1505,7 +1506,62 @@ async fn build_session_repository(
     }
 }
 
+/// The `kid` and algorithm of every published key on a 256-bit curve.
+fn keys_on_256_bit_curves(
+    keys: &oidc_exchange_core::config::KeyManagerConfig,
+) -> Vec<(&str, oidc_exchange_core::config::SigningAlgorithm)> {
+    let verify_only = keys
+        .verification_keys
+        .iter()
+        .map(|key| (key.kid.as_ref(), key.algorithm));
+    keys.signing_key()
+        .into_iter()
+        .chain(verify_only)
+        .filter(|(_, algorithm)| algorithm.uses_256_bit_curve())
+        .collect()
+}
+
+/// Warn, without refusing, about published keys on 256-bit curves. The concern
+/// is inferred from the NSA's December 2026 advisory, not a published attack, so
+/// existing deployments keep running.
+fn warn_on_256_bit_curves(keys: &oidc_exchange_core::config::KeyManagerConfig) {
+    for (kid, algorithm) in keys_on_256_bit_curves(keys) {
+        tracing::warn!(
+            kid,
+            algorithm = algorithm.as_str(),
+            "a published key uses a 256-bit elliptic curve; rotate to ES384 or RSA-3072, then \
+             remove it"
+        );
+    }
+}
+
+/// Build the configured signing adapter, wrapped in a key ring when verify-only
+/// keys are published beside it.
 fn build_key_manager(
+    config: &AppConfig,
+) -> Result<Box<dyn KeyManager>, Box<dyn std::error::Error>> {
+    use oidc_exchange_adapters::key_ring::{KeyRing, VerifyOnlyKey};
+
+    let signer = build_signing_key_manager(config)?;
+    if config.key_manager.verification_keys.is_empty() {
+        return Ok(signer);
+    }
+    let verify_only = config
+        .key_manager
+        .verification_keys
+        .iter()
+        .map(|key| {
+            VerifyOnlyKey::from_file(
+                key.public_key_path.as_ref(),
+                key.algorithm,
+                key.kid.as_ref(),
+            )
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    Ok(Box::new(KeyRing::new(signer, verify_only)?))
+}
+
+fn build_signing_key_manager(
     config: &AppConfig,
 ) -> Result<Box<dyn KeyManager>, Box<dyn std::error::Error>> {
     match config.key_manager.adapter.as_str() {
@@ -4133,6 +4189,39 @@ mod stats_cache_ttl_tests {
                 "stats_cache_ttl {bad:?} must panic at wiring time, not silently default"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod published_key_warning_tests {
+    use super::*;
+
+    #[test]
+    fn flags_every_published_key_on_a_256_bit_curve() {
+        let config = resolve_config_toml(
+            r#"
+[key_manager]
+adapter = "kms"
+[key_manager.kms]
+key_id = "arn"
+algorithm = "ES256"
+kid = "signing"
+[key_manager.verification_keys.a]
+kid = "ed"
+algorithm = "EdDSA"
+public_key_path = "a.pem"
+[key_manager.verification_keys.b]
+kid = "p384"
+algorithm = "ES384"
+public_key_path = "b.pem"
+"#,
+        )
+        .expect("config resolves");
+        let flagged: Vec<_> = keys_on_256_bit_curves(&config.key_manager)
+            .into_iter()
+            .map(|(kid, _)| kid)
+            .collect();
+        assert_eq!(flagged, ["signing", "ed"]);
     }
 }
 

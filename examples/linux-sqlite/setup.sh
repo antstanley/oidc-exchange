@@ -10,8 +10,8 @@ mkdir -p data lmdb keys
 
 # Generate signing key if it doesn't exist
 if [ ! -f keys/signing-key.pem ]; then
-    echo "Generating Ed25519 signing key..."
-    openssl genpkey -algorithm ed25519 -out keys/signing-key.pem
+    echo "Generating P-384 signing key..."
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out keys/signing-key.pem
     echo "Key generated at keys/signing-key.pem"
 fi
 

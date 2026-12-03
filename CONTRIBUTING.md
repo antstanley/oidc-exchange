@@ -531,7 +531,7 @@ The `examples/aws-web/` directory contains a complete demo application (SvelteKi
 2. Generate a local signing key:
 
    ```bash
-   openssl genpkey -algorithm ed25519 -out keys/dev.pem
+   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out keys/dev.pem
    ```
 
 3. Create `config/local.toml` with `adapter = "local"` for key manager and DynamoDB pointed at `http://localhost:4566`.

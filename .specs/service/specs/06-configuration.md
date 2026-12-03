@@ -1,6 +1,6 @@
 # Configuration
 
-**Status:** Implemented · **Date:** 2026-12-01 · **Owner:** Ant Stanley · **Scope:** crates/core/src/config.rs, crates/server/src/bootstrap.rs, config/
+**Status:** Implemented · **Date:** 2026-12-03 · **Owner:** Ant Stanley · **Scope:** crates/core/src/config.rs, crates/server/src/bootstrap.rs, config/
 
 One TOML file drives the whole service. `RawConfig` mirrors the merged TOML input; `AppConfig`
 is the resolved configuration held by the service. Every entry point that constructs a running
@@ -346,8 +346,24 @@ for authentication failures, preserving the normal IP allowance for legitimate r
 `adapter` (`local` | `kms`), with `[key_manager.local] { private_key_path, algorithm, kid }`
 or `[key_manager.kms] { key_id, algorithm, kid }`. `algorithm` is a JWS `alg` name (RFC 7518
 §3.1), validated at load against the algorithms the selected adapter can actually produce —
-`EdDSA` for `local`, and `RS`/`PS`/`ES` 256/384/512 for `kms`. AWS `SigningAlgorithmSpec` names
-such as `ECDSA_SHA_256` are not accepted. Skipped (noop) in the `admin` role.
+`EdDSA` or `ES384` for `local`, and `RS`/`PS`/`ES` 256/384/512 for `kms`. AWS
+`SigningAlgorithmSpec` names such as `ECDSA_SHA_256` are not accepted. Skipped (noop) in the
+`admin` role.
+
+`[key_manager.verification_keys.<name>] { kid, algorithm, public_key_path }` publishes an
+additional public key that verifies and never signs. `<name>` is a label. `public_key_path`
+names an SPKI PEM file (`-----BEGIN PUBLIC KEY-----`) of at most 16 KiB; `algorithm` is any
+algorithm either adapter can produce. The file is read at startup, and a private key, a key
+that does not match `algorithm`, or an RSA modulus under 2048 bits is a startup error. The
+same form serves both adapters, and no retired private key needs to stay on the host.
+
+To rotate: publish the new public key as a verification key; once verifier caches have expired,
+make it the signing key and the old one a verification key; once the longest-lived token signed
+by the old key has expired, remove it. Until then a forged token under the old key still
+verifies, so a key believed compromised is removed at once, without the overlap.
+
+Startup logs a structured warning when the signing key, or any verification key, uses `EdDSA`
+or `ES256`.
 
 ### `[repository]` (users + sessions)
 
@@ -438,7 +454,8 @@ The closed domains:
 | `token.access_token_ttl`, `token.refresh_token_ttl`, `server.request_timeout` | `Duration` | `<integer><s\|m\|h\|d>`, no overflow |
 | `token.refresh_rotation_grace` | `Duration` | strictly positive, at most `60s` |
 | `token.refresh_reuse_retention`, `session_repository.cleanup_interval` | `Duration` | strictly positive |
-| `key_manager.local.algorithm` | `SigningAlgorithm` | `EdDSA` — the only algorithm the local adapter can produce |
+| `key_manager.local.algorithm` | `SigningAlgorithm` | `EdDSA` \| `ES384` |
+| `key_manager.verification_keys.<name>.algorithm` | `SigningAlgorithm` | `EdDSA` or any `key_manager.kms.algorithm` value |
 | `key_manager.kms.algorithm` | `SigningAlgorithm` | `RS256` \| `RS384` \| `RS512` \| `PS256` \| `PS384` \| `PS512` \| `ES256` \| `ES384` \| `ES512` (JWS names, RFC 7518 §3.1 — not AWS `SigningAlgorithmSpec` names) |
 | `audit.adapter` | `AuditAdapter` | `noop` \| `stdout` \| `stderr` \| `auto` \| `sqs` |
 | `audit.blocking_threshold`, `audit.emit_threshold` | `AuditSeverity` | syslog severity name |
@@ -477,6 +494,8 @@ Seven cross-field checks run in the same pass:
   material it loaded; resolution compares the operator's declared `algorithm` against it and
   fails when they disagree. The configured value is an assertion to verify, never metadata to
   republish.
+- **Distinct published keys.** At most 8 verification keys (`MAX_VERIFICATION_KEYS`), whose
+  `kid` values differ from each other and from the signing key's.
 - **Resource audience uniqueness.** Every `[oauth21.resources.<name>].uri` must be distinct
   from every other resource's `uri`, distinct from `token.audience`, and — whenever
   `internal_api` serves `operator_token` — distinct from `internal_api.token_audience`.

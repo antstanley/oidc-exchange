@@ -1,6 +1,6 @@
 # OIDC Exchange Service — Overview
 
-**Status:** Implemented · **Date:** 2026-12-01 · **Owner:** Ant Stanley · **Scope:** crates/*
+**Status:** Implemented · **Date:** 2026-12-03 · **Owner:** Ant Stanley · **Scope:** crates/*
 
 The Rust service at the heart of `oidc-exchange`. It validates ID tokens from third-party
 OIDC providers and exchanges them for self-issued, short-lived access tokens and long-lived
@@ -107,7 +107,8 @@ operator ──Bearer secret──► /internal/* (user CRUD, claims, stats)  �
 | Standard OIDC provider, Apple provider | Yes | `crates/adapters/oidc`, `crates/providers/apple` |
 | atproto / non-OIDC provider | No | named in docs and the `IdentityProvider` doc comment only; no implementation exists |
 | Rate limiting (per-IP / per-subject / per-provider, in-process) | Yes | `crates/server/src/middleware/throttle.rs`; per process, not global |
-| Key rotation, config hot-reload, introspection | No | out of scope (see Non-goals) |
+| Signing-key rotation with verify-only keys | Yes | operator-driven: config change and restart; `[key_manager.verification_keys.*]` |
+| Config hot-reload, introspection | No | out of scope (see Non-goals) |
 
 ## Assumptions and open questions
 

@@ -128,8 +128,8 @@ adapter = "local"                      # "local" or "kms"
 
 # Local key signing: load a PEM private key from disk
 [key_manager.local]
-private_key_path = "./keys/ed25519.pem"
-algorithm = "EdDSA"                    # EdDSA only: the local adapter signs Ed25519 keys
+private_key_path = "./keys/signing-key.pem"
+algorithm = "ES384"                    # "ES384" (P-384) or "EdDSA" (Ed25519)
 kid = "key-1"                          # key ID for JWT kid header
 
 # AWS KMS: sign with a KMS asymmetric key
@@ -137,6 +137,13 @@ kid = "key-1"                          # key ID for JWT kid header
 key_id = "arn:aws:kms:us-east-1:123456789:key/abcd-1234"
 algorithm = "ES384"                    # JWS signing algorithm (ECC_NIST_P384)
 kid = "key-2024-01"
+
+# Extra public keys to publish at /keys. They verify and never sign.
+# At most 8. Each kid must be unique. See the key rotation guide.
+# [key_manager.verification_keys.previous]
+# kid = "key-0"
+# algorithm = "EdDSA"                  # any algorithm the local or KMS adapter supports
+# public_key_path = "./keys/previous.pub.pem"  # "BEGIN PUBLIC KEY" PEM, at most 16 KiB
 
 # ─── User and session storage ─────────────────────────────────────
 [repository]

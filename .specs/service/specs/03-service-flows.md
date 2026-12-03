@@ -1,6 +1,6 @@
 # Service Flows
 
-**Status:** Implemented · **Date:** 2026-12-01 · **Owner:** Ant Stanley · **Scope:** crates/core/src/service
+**Status:** Implemented · **Date:** 2026-12-03 · **Owner:** Ant Stanley · **Scope:** crates/core/src/service
 
 `AppService` orchestrates the ports. It holds `user_repo`, `session_repo`, `keys`, `audit`,
 `user_sync`, the configured retained `rate_limiter`, `client_resolver`, a `providers` map, and `config`. The
@@ -352,12 +352,12 @@ The only path by which a claim of a service-minted JWT becomes readable. It retu
 reaches the client — and a caller cannot reach `sub` without having proved everything below.
 
 1. Split on `.` — exactly three non-empty segments, each base64url-no-pad decodable.
-2. Header: `alg == keys.algorithm()`, `kid == keys.key_id()`, `typ == "at+jwt"`. The header is
-   covered by the signature but is not self-authenticating, so it is pinned to what this
-   service mints rather than read for direction; the three members are required fields of the
-   typed header struct, so a header missing any of them fails to parse.
-3. `keys.verify(signing_input, signature)` over `header.payload` exactly as received. No
-   claim is read before this step succeeds.
+2. Header: `typ == "at+jwt"` and `keys.publishes(kid, alg)`. The header is covered by the
+   signature but is not self-authenticating, so it may only select among keys this service
+   publishes, each pinned to one algorithm; the three members are required fields of the typed
+   header struct, so a header missing any of them fails to parse.
+3. `keys.verify_with(kid, alg, signing_input, signature)` over `header.payload` exactly as
+   received. No claim is read before this step succeeds.
 4. Deserialize the payload into `AccessTokenClaims`. `sub`, `iss`, `aud`, `iat`, `exp` and
    `sid` are required fields, so a missing claim is a parse failure rather than a check that
    can be omitted.

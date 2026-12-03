@@ -1,6 +1,6 @@
 # Admin UI — Overview
 
-**Status:** Implemented · **Date:** 2026-08-23 · **Owner:** Ant Stanley · **Scope:** apps/admin-ui
+**Status:** Implemented · **Date:** 2026-12-03 · **Owner:** Ant Stanley · **Scope:** apps/admin-ui
 
 A SvelteKit web console for operators to view stats and manage users, claims, and sessions. It
 is a separate service that talks to the OIDC exchange service's internal API; it is not part of
@@ -101,8 +101,8 @@ or a service `[token] audience` that differs from `ADMIN_UI_AUDIENCE` admits no 
   JWT carries the admin claim.
 - `OIDC_EXCHANGE_URL` points to an `exchange`- or `all`-role instance where discovery and JWKS are
   mounted; an admin-only instance fails closed.
-- The service publishes its live key algorithm and signs access tokens with that key manager. Its
-  current single-key JWKS means rotation ends sessions signed by the previous key after refresh.
+- The service publishes its signing key and any verify-only keys, and lists each one's algorithm
+  in discovery. A session signed by a retired key lasts until that key leaves `/keys`.
 - Service `[token] audience` and console `ADMIN_UI_AUDIENCE` are configured identically.
 
 ### Decisions

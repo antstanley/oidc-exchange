@@ -39,6 +39,7 @@ export default defineConfig({
           label: "Guides",
           items: [
             { slug: "guides/configuration" },
+            { slug: "guides/key-rotation" },
             { slug: "guides/providers" },
             { slug: "guides/api-reference" },
             { slug: "guides/client-integration" },

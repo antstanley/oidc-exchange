@@ -8,7 +8,7 @@ The handler automatically detects the event source — API Gateway v1, API Gatew
 
 ```bash
 mkdir -p keys
-openssl genpkey -algorithm Ed25519 -out keys/signing.pem
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out keys/signing.pem
 pnpm install
 pnpm build
 ```

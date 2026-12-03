@@ -8,7 +8,7 @@ adapter = "local"
 
 [key_manager.local]
 private_key_path = "/etc/secrets/signing-key.pem"
-algorithm = "EdDSA"
+algorithm = "ES384"
 kid = "prod-1"
 
 [repository]

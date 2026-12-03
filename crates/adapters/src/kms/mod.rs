@@ -193,7 +193,11 @@ fn base64url_uint(be_bytes: &[u8]) -> String {
 ///
 /// Supports RSA (RS256/384/512, PS256/384/512) and EC (ES256/ES384/ES512,
 /// i.e. P-256/P-384/P-521) keys.
-fn parse_spki_to_jwk(spki_der: &[u8], algorithm: &str, kid: &str) -> Result<serde_json::Value> {
+pub(crate) fn parse_spki_to_jwk(
+    spki_der: &[u8],
+    algorithm: &str,
+    kid: &str,
+) -> Result<serde_json::Value> {
     match algorithm {
         a if a.starts_with("RS") || a.starts_with("PS") => {
             let public_key =
@@ -360,7 +364,7 @@ fn verify_ecdsa_p521(spki_der: &[u8], payload: &[u8], signature: &[u8]) -> Resul
 /// consuming the raw `r || s` wire form directly. An unsupported algorithm is
 /// a key-material error, not a silent `false`, so the match stays exhaustive
 /// over every algorithm string this adapter is configured with.
-fn verify_locally(
+pub(crate) fn verify_locally(
     spki_der: &[u8],
     algorithm: &str,
     payload: &[u8],

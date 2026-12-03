@@ -43,7 +43,7 @@ adapter = "local"
 
 [key_manager.local]
 private_key_path = "/etc/secrets/signing-key.pem"
-algorithm = "EdDSA"
+algorithm = "ES384"
 kid = "prod-1"
 
 [repository]
@@ -78,7 +78,7 @@ endpoint_origins = ["https://oauth2.googleapis.com", "https://www.googleapis.com
 
 Containers give you flexibility in key management:
 
-- **Local keys**: mount a signing key via a volume or Kubernetes secret. Use `adapter = "local"`, which supports Ed25519 (EdDSA) only. ECDSA or RSA signing requires the KMS adapter.
+- **Local keys**: mount a signing key via a volume or Kubernetes secret. Use `adapter = "local"`, which supports P-384 (`ES384`) and Ed25519 (`EdDSA`). RSA signing requires the KMS adapter.
 - **AWS Key Management Service (KMS):** On ECS or EKS, use `adapter = "kms"`. Grant access through Identity and Access Management (IAM) task roles or service account roles.
 
 ## Docker Compose

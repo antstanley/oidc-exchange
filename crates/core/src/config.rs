@@ -1,6 +1,6 @@
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::domain::AuditSeverity;
 use crate::error::Error;
@@ -2295,6 +2295,11 @@ pub struct RawKeyManagerConfig {
     pub adapter: String,
     pub kms: Option<RawKmsConfig>,
     pub local: Option<RawLocalKeyConfig>,
+    /// Additional public keys to publish, by label. A map rather than a list so
+    /// entries merge across config layers and are reachable from
+    /// `OIDC_EXCHANGE__…` variables.
+    #[serde(default)]
+    pub verification_keys: BTreeMap<String, RawVerificationKeyConfig>,
 }
 
 impl Default for RawKeyManagerConfig {
@@ -2303,6 +2308,7 @@ impl Default for RawKeyManagerConfig {
             adapter: default_unconfigured_adapter(),
             kms: None,
             local: None,
+            verification_keys: BTreeMap::new(),
         }
     }
 }
@@ -2312,7 +2318,14 @@ pub struct KeyManagerConfig {
     pub adapter: ProviderAdapter,
     pub kms: Option<KmsConfig>,
     pub local: Option<LocalKeyConfig>,
+    /// Public keys published beside the signing key. They verify and never sign.
+    pub verification_keys: Vec<VerificationKeyConfig>,
 }
+
+/// Upper bound on configured verify-only keys. A rotation needs one or two; with
+/// the signing key this stays within the nine advertised algorithms the admin UI
+/// accepts.
+pub const MAX_VERIFICATION_KEYS: usize = 8;
 
 fn default_unconfigured_adapter() -> String {
     "oidc".to_string()
@@ -2320,10 +2333,88 @@ fn default_unconfigured_adapter() -> String {
 
 impl KeyManagerConfig {
     fn resolve(raw: RawKeyManagerConfig) -> Result<Self, Error> {
-        Ok(Self {
+        let resolved = Self {
             adapter: ProviderAdapter::parse_field("key_manager.adapter", raw.adapter)?,
             kms: raw.kms.map(KmsConfig::resolve).transpose()?,
             local: raw.local.map(LocalKeyConfig::resolve).transpose()?,
+            verification_keys: raw
+                .verification_keys
+                .into_iter()
+                .map(|(name, key)| VerificationKeyConfig::resolve(&name, key))
+                .collect::<Result<Vec<_>, Error>>()?,
+        };
+        resolved.validate_published_keys()?;
+        Ok(resolved)
+    }
+
+    /// The signing key's `kid` and algorithm under the selected adapter, or
+    /// `None` when that adapter's section is absent.
+    pub fn signing_key(&self) -> Option<(&str, SigningAlgorithm)> {
+        match self.adapter {
+            ProviderAdapter::Local => self.local.as_ref().map(|k| (k.kid.as_ref(), k.algorithm)),
+            ProviderAdapter::Kms => self.kms.as_ref().map(|k| (k.kid.as_ref(), k.algorithm)),
+            _ => None,
+        }
+    }
+
+    /// A verifier selects a key by `kid`, so every published `kid` must be
+    /// distinct or tokens would be checked against the wrong key.
+    fn validate_published_keys(&self) -> Result<(), Error> {
+        let count = self.verification_keys.len();
+        if count > MAX_VERIFICATION_KEYS {
+            return Err(Error::ConfigError {
+                detail: format!(
+                    "key_manager.verification_keys: at most {MAX_VERIFICATION_KEYS} keys may be \
+                     configured, got {count}"
+                ),
+            });
+        }
+        let mut kids: std::collections::BTreeSet<&str> =
+            self.signing_key().map(|(kid, _)| kid).into_iter().collect();
+        for key in &self.verification_keys {
+            if !kids.insert(key.kid.as_ref()) {
+                return Err(Error::ConfigError {
+                    detail: format!(
+                        "key_manager.verification_keys: kid {:?} is already used by another \
+                         published key",
+                        key.kid.as_ref()
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawVerificationKeyConfig {
+    pub kid: String,
+    pub algorithm: String,
+    pub public_key_path: String,
+}
+
+/// A public key that is published and accepted for verification but never signs.
+#[derive(Debug, Clone)]
+pub struct VerificationKeyConfig {
+    pub kid: NonEmptyString,
+    pub algorithm: SigningAlgorithm,
+    pub public_key_path: NonEmptyString,
+}
+
+impl VerificationKeyConfig {
+    fn resolve(name: &str, raw: RawVerificationKeyConfig) -> Result<Self, Error> {
+        let field = |key: &str| format!("key_manager.verification_keys.{name}.{key}");
+        Ok(Self {
+            kid: NonEmptyString::parse_field(&field("kid"), raw.kid)?,
+            algorithm: SigningAlgorithm::parse_verification_field(
+                &field("algorithm"),
+                raw.algorithm,
+            )?,
+            public_key_path: NonEmptyString::parse_field(
+                &field("public_key_path"),
+                raw.public_key_path,
+            )?,
         })
     }
 }
@@ -3413,9 +3504,38 @@ impl SigningAlgorithm {
     fn parse_local_field(field: &str, value: String) -> Result<Self, Error> {
         match value.as_str() {
             "EdDSA" => Ok(Self::EdDSA),
+            "ES384" => Ok(Self::ES384),
             _ => Err(Error::ConfigError {
-                detail: format!("{field}: local Ed25519 keys require signing algorithm \"EdDSA\", got {value:?}"),
+                detail: format!(
+                    "{field}: local keys require signing algorithm \"ES384\" (P-384) or \
+                     \"EdDSA\" (Ed25519), got {value:?}"
+                ),
             }),
+        }
+    }
+
+    /// A verify-only key may carry any algorithm either adapter can sign with.
+    fn parse_verification_field(field: &str, value: String) -> Result<Self, Error> {
+        match value.as_str() {
+            "EdDSA" => Ok(Self::EdDSA),
+            _ => Self::parse_kms_field(field, value),
+        }
+    }
+
+    /// Whether the algorithm signs over a 256-bit elliptic curve (Ed25519 or
+    /// P-256), which the NSA's December 2026 advisory leaves off its recommended
+    /// list.
+    pub fn uses_256_bit_curve(&self) -> bool {
+        match self {
+            Self::EdDSA | Self::ES256 => true,
+            Self::RS256
+            | Self::RS384
+            | Self::RS512
+            | Self::PS256
+            | Self::PS384
+            | Self::PS512
+            | Self::ES384
+            | Self::ES512 => false,
         }
     }
 
@@ -3432,7 +3552,7 @@ impl SigningAlgorithm {
             "ES512" => Ok(Self::ES512),
             _ => Err(Error::ConfigError {
                 detail: format!(
-                    "{field}: invalid KMS JWS signing algorithm {value:?}; expected RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, or ES512"
+                    "{field}: invalid JWS signing algorithm {value:?}; expected RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, or ES512"
                 ),
             }),
         }
@@ -3955,6 +4075,76 @@ endpoint_origins = ["https://oauth2.googleapis.com", "https://www.googleapis.com
             }
             assert_config_error(Config::resolve(raw), field);
         }
+    }
+
+    /// `(label, kid, algorithm)` of one `[key_manager.verification_keys.<label>]`.
+    type VerificationKeyCase<'a> = (&'a str, &'a str, &'a str);
+
+    /// A raw config whose local signing key is `signing`/ES384, with `keys` published
+    /// beside it.
+    fn raw_with_verification_keys(keys: &[VerificationKeyCase]) -> RawConfig {
+        let mut raw = default_raw_config();
+        raw.key_manager.adapter = "local".into();
+        raw.key_manager.local = Some(RawLocalKeyConfig {
+            private_key_path: "key.pem".into(),
+            algorithm: "ES384".into(),
+            kid: "signing".into(),
+        });
+        for (label, kid, algorithm) in keys {
+            raw.key_manager.verification_keys.insert(
+                (*label).into(),
+                RawVerificationKeyConfig {
+                    kid: (*kid).into(),
+                    algorithm: (*algorithm).into(),
+                    public_key_path: "key.pub.pem".into(),
+                },
+            );
+        }
+        raw
+    }
+
+    #[test]
+    fn verification_keys_resolve_with_any_signable_algorithm() {
+        let raw = raw_with_verification_keys(&[("a", "old", "EdDSA"), ("b", "next", "PS256")]);
+        let keys = Config::resolve(raw).expect("resolves").key_manager;
+        assert_eq!(
+            keys.signing_key(),
+            Some(("signing", SigningAlgorithm::ES384))
+        );
+        let algorithms: Vec<_> = keys.verification_keys.iter().map(|k| k.algorithm).collect();
+        assert_eq!(
+            algorithms,
+            [SigningAlgorithm::EdDSA, SigningAlgorithm::PS256]
+        );
+    }
+
+    #[test]
+    fn verification_keys_reject_reused_kids_bad_values_and_too_many() {
+        let cases: [(&[VerificationKeyCase], &str); 4] = [
+            (&[("a", "signing", "EdDSA")], "\"signing\""),
+            (
+                &[("a", "old", "EdDSA"), ("b", "old", "ES384")],
+                "already used",
+            ),
+            (&[("a", "old", "HS256")], "verification_keys.a.algorithm"),
+            (&[("a", "", "EdDSA")], "verification_keys.a.kid"),
+        ];
+        for (keys, expected) in cases {
+            assert_config_error(Config::resolve(raw_with_verification_keys(keys)), expected);
+        }
+
+        let labels: Vec<String> = (0..=MAX_VERIFICATION_KEYS)
+            .map(|i| format!("k{i}"))
+            .collect();
+        let keys: Vec<_> = labels
+            .iter()
+            .map(|l| (l.as_str(), l.as_str(), "ES384"))
+            .collect();
+        assert!(Config::resolve(raw_with_verification_keys(&keys[1..])).is_ok());
+        assert_config_error(
+            Config::resolve(raw_with_verification_keys(&keys)),
+            "at most 8",
+        );
     }
 
     #[test]
