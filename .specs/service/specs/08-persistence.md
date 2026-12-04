@@ -180,17 +180,20 @@ read-modify-write (`ConditionExpression: version = :read_version OR attribute_no
 a missing attribute counting as the migration default `1`), incrementing `version` on every
 write; a `ConditionalCheckFailedException` means a concurrent writer already advanced the
 item's `version`, and the read-modify-write is retried against the fresh value up to
-`UPDATE_MAX_ATTEMPTS` before erroring — a lost update cannot silently revert a concurrent
-status change.
+`UPDATE_MAX_ATTEMPTS` before erroring with `Conflict` — a lost update cannot silently revert a
+concurrent status change. DynamoDB can also refuse a write because another transaction on the same
+item is in progress (`TransactionConflict`, which writes nothing); that is retried in the same way.
+Each attempt checks the status again (`UserStatus::transition_to`), as in the other stores, so a
+status change that loses to a deletion is refused.
 
-When a patch transitions `status` to `Deleted`, `update_user` writes the same
-version-conditioned user item through a `TransactWriteItems` call instead of a plain
-`PutItem`, adding a `Delete` of the uniqueness-guard item
-(`EXT#<provider>#<external_id>` / `UNIQUE`) as the transaction's second item. Both writes
-succeed or neither does, so a reader can never observe a `Deleted` user whose guard is
+A patch that changes `status` writes the same version-conditioned user item through a
+`TransactWriteItems` call instead of a plain `PutItem`, together with the adjustment of the
+per-status counters. On a change to `Deleted` the transaction also has a `Delete` of the
+uniqueness-guard item (`EXT#<provider>#<external_id>` / `UNIQUE`). All of these writes
+succeed or none does, so a reader can never observe a `Deleted` user whose guard is
 still standing (which would keep blocking re-registration) or a removed guard whose
-status write did not land. Any other patch (no status change, or a change to `Active`/
-`Suspended`) keeps the cheaper plain versioned `PutItem` — the guard is only ever touched
+status write did not land. A patch that does not change the status keeps the cheaper plain
+versioned `PutItem`, and the guard is only ever touched
 on the transition into `Deleted`. Removing the guard is what frees `(provider,
 external_id)`: with no guard item, `get_user_by_external_id` returns `None` for that
 identity and a subsequent `create_user` for the same pair writes a fresh guard rather than

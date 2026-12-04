@@ -36,7 +36,7 @@ use oidc_exchange_test_utils::telemetry::{
 };
 use oidc_exchange_test_utils::{
     mock_resolved_client, MockAuditLog, MockClientResolver, MockIdentityProvider, MockKeyManager,
-    MockRateLimiter, MockRepository, MockUserSync,
+    MockRateLimiter, MockRepository, MockUserSync, UserSyncCall,
 };
 
 const ISSUER: &str = "https://auth.example.com";
@@ -102,6 +102,7 @@ struct Harness {
     provider: MockIdentityProvider,
     resolver: MockClientResolver,
     limiter: MockRateLimiter,
+    user_sync: MockUserSync,
 }
 
 impl Harness {
@@ -119,6 +120,7 @@ impl Harness {
             MockClientResolver::new().with_client(mock_resolved_client(CLIENT_ID, &[REDIRECT_URI]));
         let audit = MockAuditLog::new();
         let limiter = MockRateLimiter::new();
+        let user_sync = MockUserSync::new();
         let mut providers: HashMap<String, Box<dyn IdentityProvider>> = HashMap::new();
         providers.insert(PROVIDER.to_string(), Box::new(provider.clone()));
         let service = AppService::new(
@@ -126,7 +128,7 @@ impl Harness {
             Box::new(repo.clone()),
             keys,
             Box::new(audit.clone()),
-            Box::new(MockUserSync::new()),
+            Box::new(user_sync.clone()),
             Box::new(limiter.clone()),
             providers,
             Box::new(resolver.clone()),
@@ -139,6 +141,7 @@ impl Harness {
             provider,
             resolver,
             limiter,
+            user_sync,
         }
     }
 
@@ -1556,16 +1559,19 @@ async fn set_status(
     user_id: &str,
     status: UserStatus,
 ) -> oidc_exchange_core::error::Result<User> {
-    let patch = UserPatch {
+    h.service
+        .admin_update_user(&operator(), user_id, &status_patch(status))
+        .await
+}
+
+fn status_patch(status: UserStatus) -> UserPatch {
+    UserPatch {
         email: None,
         display_name: None,
         metadata: None,
         claims: None,
         status: Some(status),
-    };
-    h.service
-        .admin_update_user(&operator(), user_id, &patch)
-        .await
+    }
 }
 
 /// Presenting `code` is refused, opens no session, and is not reported as a
@@ -2286,6 +2292,186 @@ async fn no_order_lets_an_approval_outlive_a_suspension() {
         }
     }
     assert!(orders > 50, "only {orders} orders were tried");
+}
+
+/// A status change that overlaps a deletion, after which the person signs up
+/// again. The deleted user stays deleted, and each request is answered, audited
+/// and sent to user sync as if one had run after the other.
+#[tokio::test]
+async fn no_order_lets_a_status_change_undo_a_deletion() {
+    let config = config();
+    for before in [UserStatus::Active, UserStatus::Suspended] {
+        for to in [UserStatus::Active, UserStatus::Suspended] {
+            let mut order: Vec<bool> = Vec::new();
+            let (mut applied, mut refused) = (0, 0);
+            loop {
+                let h = Harness::new(config.clone());
+                let identity = NewUser {
+                    external_id: "sub".to_string(),
+                    provider: PROVIDER.to_string(),
+                    email: None,
+                    display_name: None,
+                };
+                let user = h.repo.create_user(&identity).await.expect("create");
+                h.repo
+                    .update_user(&user.id, &status_patch(before.clone()))
+                    .await
+                    .expect("set up the status");
+
+                let operator = operator();
+                let change = set_status(&h, &user.id, to.clone());
+                let deletion = async {
+                    h.service.admin_delete_user(&operator, &user.id).await?;
+                    h.service.admin_create_user(&operator, &identity).await
+                };
+                let (changed, recreated, _) = interleave(&h, &mut order, change, deletion).await;
+                let case = format!("{before:?} to {to:?}, {order:?}");
+                let recreated = recreated.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+
+                let stored = h.repo.get_user_by_id(&user.id).await.expect("read");
+                assert_eq!(stored.expect("kept").status, UserStatus::Deleted, "{case}");
+                let live = h.repo.get_user_by_external_id("sub", PROVIDER).await;
+                assert_eq!(live.expect("read").expect("live").id, recreated.id);
+
+                match &changed {
+                    Ok(user) => {
+                        assert_eq!(user.status, to, "{case}");
+                        applied += 1;
+                    }
+                    Err(Error::InvalidRequest { reason }) => {
+                        assert_eq!(
+                            *reason,
+                            format!("invalid status transition: Deleted -> {to:?}"),
+                            "{case}"
+                        );
+                        refused += 1;
+                    }
+                    Err(other) => panic!("{case}: {other:?}"),
+                }
+                let event_type = match to {
+                    UserStatus::Suspended => AuditEventType::UserSuspended,
+                    _ => AuditEventType::UserUpdated,
+                };
+                assert_eq!(
+                    h.events_of(event_type).await.len(),
+                    usize::from(changed.is_ok()),
+                    "{case}"
+                );
+                assert_eq!(h.events_of(AuditEventType::UserDeleted).await.len(), 1);
+                let notices = h.user_sync.calls().await;
+                let updated = notices
+                    .iter()
+                    .filter(|call| matches!(call, UserSyncCall::Updated { .. }))
+                    .count();
+                assert_eq!(updated, usize::from(changed.is_ok()), "{case}");
+                if !next_order(&mut order) {
+                    break;
+                }
+            }
+            assert!(applied > 0 && refused > 0, "{applied} and {refused} orders");
+        }
+    }
+}
+
+/// Two deletions of one user: one is answered with success and reported, and
+/// the other is refused.
+#[tokio::test]
+async fn no_order_deletes_a_user_twice() {
+    let config = config();
+    let mut order: Vec<bool> = Vec::new();
+    loop {
+        let h = Harness::new(config.clone());
+        let user = h
+            .repo
+            .create_user(&NewUser {
+                external_id: "sub".to_string(),
+                provider: PROVIDER.to_string(),
+                email: None,
+                display_name: None,
+            })
+            .await
+            .expect("create");
+        let operator = operator();
+        let (first, second, _) = interleave(
+            &h,
+            &mut order,
+            h.service.admin_delete_user(&operator, &user.id),
+            h.service.admin_delete_user(&operator, &user.id),
+        )
+        .await;
+        match (&first, &second) {
+            (Ok(()), Err(Error::InvalidRequest { reason }))
+            | (Err(Error::InvalidRequest { reason }), Ok(())) => {
+                assert_eq!(reason, "invalid status transition: Deleted -> Deleted");
+            }
+            other => panic!("{order:?}: {other:?}"),
+        }
+        assert_eq!(h.events_of(AuditEventType::UserDeleted).await.len(), 1);
+        assert_eq!(h.user_sync.calls().await.len(), 1, "{order:?}");
+        if !next_order(&mut order) {
+            break;
+        }
+    }
+}
+
+/// A suspended user is suspended again while they are reactivated and a client
+/// opens a session for them. If they end up suspended, the session is gone.
+#[tokio::test]
+async fn no_order_lets_a_session_outlive_a_second_suspension() {
+    let config = config();
+    let mut order: Vec<bool> = Vec::new();
+    let (mut kept, mut revoked) = (0, 0);
+    loop {
+        let h = Harness::with_keys(
+            config.clone(),
+            MockRepository::new(),
+            Box::new(UnsignedKeys),
+        );
+        let consent = to_consent(&h, base_params()).await;
+        let user_id = only_user_id(&h).await;
+        set_status(&h, &user_id, UserStatus::Suspended)
+            .await
+            .expect("suspend");
+
+        let operator = operator();
+        let body = approve_body(consent.tx_nonce.expose(), &["mcp:read"]);
+        let suspension = set_status(&h, &user_id, UserStatus::Suspended);
+        let sign_in = async {
+            set_status(&h, &user_id, UserStatus::Active)
+                .await
+                .expect("reactivate");
+            let approved = h
+                .service
+                .oauth_approve_transaction(&operator, &consent.tx_id, &body)
+                .await?;
+            h.service
+                .oauth_exchange_code(exchange_request(&code_of(&approved), VERIFIER))
+                .await
+        };
+        let (suspended, signed_in, _) = interleave(&h, &mut order, suspension, sign_in).await;
+        suspended.unwrap_or_else(|e| panic!("{order:?}: {e:?}"));
+
+        let sessions = h.repo.get_all_sessions().await.len();
+        let user = h.repo.get_user_by_id(&user_id).await.expect("read");
+        if user.expect("exists").status == UserStatus::Active {
+            assert!(signed_in.is_ok(), "{order:?}: {signed_in:?}");
+            assert_eq!(sessions, 1, "{order:?}");
+            kept += 1;
+        } else {
+            assert_eq!(sessions, 0, "{order:?}: a session survived");
+            revoked += usize::from(signed_in.is_ok());
+        }
+        // A refused approval records a `UserSuspended` failure.
+        let suspensions = h.events_of(AuditEventType::UserSuspended).await;
+        let suspensions = suspensions
+            .iter()
+            .filter(|e| e.outcome == AuditOutcome::Success);
+        assert_eq!(suspensions.count(), 2, "{order:?}");
+        if !next_order(&mut order) {
+            break;
+        }
+    }
+    assert!(kept > 0 && revoked > 0, "{kept} and {revoked} orders");
 }
 
 #[tokio::test]

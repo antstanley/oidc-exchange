@@ -1555,11 +1555,6 @@ impl UserRepository for DynamoRepository {
                     detail: format!("user not found: {user_id}"),
                 })?;
             let read_version = user.version;
-            // Captured from the fresh read, *before* the patch is applied, so a repeated
-            // delete of an already-`Deleted` user (e.g. a retried DELETE request) is
-            // recognized as a no-op transition rather than re-triggering the guard delete
-            // below — see `is_delete_transition`.
-            let was_deleted = user.status == UserStatus::Deleted;
             // The pre-patch status, for the counter adjustment below.
             let status_before = user.status.clone();
 
@@ -1576,7 +1571,7 @@ impl UserRepository for DynamoRepository {
                 user.claims = claims.clone();
             }
             if let Some(ref status) = patch.status {
-                user.status = status.clone();
+                user.status = user.status.transition_to(status)?;
             }
             user.updated_at = Timestamp::now();
             user.version = read_version + 1;
@@ -1601,18 +1596,10 @@ impl UserRepository for DynamoRepository {
             // whose guard is still standing (or vice versa). Every other patch keeps
             // the plain, cheaper version-conditional `PutItem`.
             //
-            // Gated on `!was_deleted` (the status read *before* this patch was applied):
-            // without that guard, a repeated delete of an already-`Deleted` user (a
-            // retried DELETE request, or a PATCH status=deleted arriving twice) would
-            // recompute `is_delete_transition` from `patch.status` alone and re-run the
-            // guard delete unconditionally, keyed only by `(provider, external_id)`. If
-            // the identity had since been re-registered (delete -> recreate), that second
-            // delete would remove the *new* user's guard out from under it, freeing the
-            // identity for a third registration while the second user is still `Active` —
-            // two live users sharing one `(provider, external_id)`, violating the
-            // uniqueness invariant this guard exists to enforce.
-            let is_delete_transition =
-                matches!(patch.status, Some(UserStatus::Deleted)) && !was_deleted;
+            // `transition_to` above has refused a user who was already deleted. The
+            // guard could belong to a new user by now, who signed up with the same
+            // identity.
+            let is_delete_transition = matches!(patch.status, Some(UserStatus::Deleted));
             // A status change that keeps the guard in place still moves the row
             // between counter buckets, so its version-conditional write is
             // promoted from a plain `PutItem` into a one-item transaction that
@@ -1647,7 +1634,7 @@ impl UserRepository for DynamoRepository {
                 }
 
                 if is_delete_transition {
-                    // Defense in depth alongside the `!was_deleted` gate above: even if this
+                    // Defense in depth alongside `transition_to` above: even if this
                     // delete somehow still fired for a stale/retried request, condition it on
                     // the guard item's `user_id` still being *this* user's id, so it can never
                     // remove a guard that has since come to belong to a re-registered user for
@@ -1675,11 +1662,17 @@ impl UserRepository for DynamoRepository {
                 match outcome {
                     Ok(_) => Ok(Some(user)),
                     Err(err) => {
+                        // `TransactionConflict`: another write to the user or to the
+                        // counters is in progress, and nothing was written here.
                         let is_version_conflict = match err.as_service_error() {
-                            Some(TransactWriteItemsError::TransactionCanceledException(tce)) => tce
-                                .cancellation_reasons()
-                                .iter()
-                                .any(|reason| reason.code() == Some(CONDITIONAL_CHECK_FAILED_CODE)),
+                            Some(TransactWriteItemsError::TransactionCanceledException(tce)) => {
+                                tce.cancellation_reasons().iter().any(|reason| {
+                                    matches!(
+                                        reason.code(),
+                                        Some(CONDITIONAL_CHECK_FAILED_CODE | TRANSACTION_CONFLICT_CODE)
+                                    )
+                                })
+                            }
                             _ => false,
                         };
                         if !is_version_conflict {
@@ -1716,6 +1709,7 @@ impl UserRepository for DynamoRepository {
                             err.as_service_error(),
                             Some(
                                 aws_sdk_dynamodb::operation::put_item::PutItemError::ConditionalCheckFailedException(_)
+                                | aws_sdk_dynamodb::operation::put_item::PutItemError::TransactionConflictException(_)
                             )
                         );
                         if !is_version_conflict {
@@ -3930,6 +3924,7 @@ mod tests {
         ProjectionType, ProvisionedThroughput, ScalarAttributeType,
     };
     use oidc_exchange_core::time::SignedDuration;
+    use oidc_exchange_test_utils::user_status_contract;
 
     /// Reuse-retention window used by every test repository: one hour — short
     /// enough that deadline arithmetic stays inside a test's lifetime, and
@@ -4738,6 +4733,136 @@ mod tests {
             Some(&serde_json::Value::String("org_racing".to_string()))
         );
         assert_eq!(final_user.version, INITIAL_USER_VERSION + 2);
+
+        // Clean up
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    /// A status change that collides with a deletion in DynamoDB itself is told
+    /// so in one of two ways, depending on whether it changes the status. Both
+    /// are retried, and it gets the answer it would get after the deletion.
+    #[tokio::test]
+    async fn status_change_that_collides_with_a_deletion_is_refused() {
+        use wiremock::matchers::header;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let transaction = serde_json::json!({
+            "__type": "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+            "message": "Transaction cancelled",
+            "CancellationReasons": [{ "Code": "TransactionConflict" }, { "Code": "None" }],
+        });
+        let put = serde_json::json!({
+            "__type": "com.amazonaws.dynamodb.v20120810#TransactionConflictException",
+            "message": "Transaction is ongoing for the item",
+        });
+        for (before, operation, collision) in [
+            ("active", "TransactWriteItems", transaction),
+            ("suspended", "PutItem", put),
+        ] {
+            let user = |status: &str, version: &str| {
+                let text = |value: &str| serde_json::json!({ "S": value });
+                let body = serde_json::json!({ "Item": {
+                    "id": text("usr_collision"),
+                    "external_id": text("google|collision"),
+                    "provider": text("google"),
+                    "metadata": text("{}"),
+                    "claims": text("{}"),
+                    "status": text(status),
+                    "version": { "N": version },
+                    "created_at": text("2026-01-01T00:00:00Z"),
+                    "updated_at": text("2026-01-01T00:00:00Z"),
+                }});
+                ResponseTemplate::new(200).set_body_json(body)
+            };
+            let calls = |operation: &str| {
+                Mock::given(header(
+                    "x-amz-target",
+                    format!("DynamoDB_20120810.{operation}"),
+                ))
+            };
+            let server = MockServer::start().await;
+            calls("GetItem")
+                .respond_with(user(before, "1"))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            calls("GetItem")
+                .respond_with(user("deleted", "2"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            calls(operation)
+                .respond_with(ResponseTemplate::new(400).set_body_json(collision))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let config = aws_sdk_dynamodb::config::Builder::new()
+                .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
+                .endpoint_url(server.uri())
+                .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+                .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
+                    "fakeAccessKey",
+                    "fakeSecretKey",
+                    None,
+                    None,
+                    "test",
+                ))
+                .build();
+            let repo = DynamoRepository::new(
+                aws_sdk_dynamodb::Client::from_conf(config),
+                "users".to_string(),
+                TEST_REUSE_RETENTION_SECS,
+            );
+            let patch = UserPatch {
+                email: None,
+                display_name: None,
+                metadata: None,
+                claims: None,
+                status: Some(UserStatus::Suspended),
+            };
+            let refused = repo.update_user("usr_collision", &patch).await;
+            assert!(
+                matches!(refused, Err(Error::InvalidRequest { .. })),
+                "{operation}: {refused:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn overlapped_deletion_is_final() {
+        let table_name = "oidc-exchange-test-overlapped-deletion";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let repo = || {
+            DynamoRepository::new(
+                client.clone(),
+                table_name.to_string(),
+                TEST_REUSE_RETENTION_SECS,
+            )
+        };
+        user_status_contract::assert_overlapped_deletion_is_final(repo(), repo()).await;
+
+        // Clean up
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn overlapped_suspension_revokes_sessions() {
+        let table_name = "oidc-exchange-test-overlapped-suspension";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let repo = || {
+            DynamoRepository::new(
+                client.clone(),
+                table_name.to_string(),
+                TEST_REUSE_RETENTION_SECS,
+            )
+        };
+        user_status_contract::assert_overlapped_suspension_revokes_sessions(repo(), repo()).await;
 
         // Clean up
         let _ = client.delete_table().table_name(table_name).send().await;

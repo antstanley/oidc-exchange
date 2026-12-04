@@ -314,25 +314,31 @@
       },
       "patch": {
         "operationId": "updateUser",
+        "description": "Change the given fields. Suspending revokes the user's sessions and cancels their unredeemed authorization codes; repeating it changes nothing. 400 (invalid_request) for a status on a deleted user, including one who is deleted while this request runs, and for a reserved claim name; 409 (conflict) when too many other requests change the user at the same time. Neither changes anything.",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
         "body": { "$ref": "#/$defs/UserPatch" },
         "responses": {
           "200": { "$ref": "#/$defs/User" },
+          "400": { "$ref": "#/$defs/ErrorResponse" },
           "404": { "$ref": "#/$defs/ErrorResponse" },
+          "409": { "$ref": "#/$defs/ErrorResponse" },
           "401": { "$ref": "#/$defs/ErrorResponse" },
           "429": { "$ref": "#/$defs/ErrorResponse", "x-throttled": true }
         }
       },
       "delete": {
         "operationId": "deleteUser",
+        "description": "Soft-delete the user, revoke their sessions and cancel their unredeemed authorization codes. This is final. 400 (invalid_request) for a user who is already deleted; 409 (conflict) when too many other requests change the user at the same time. Neither changes anything.",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
         "responses": {
           "200": { "type": "null" },
+          "400": { "$ref": "#/$defs/ErrorResponse" },
           "404": { "$ref": "#/$defs/ErrorResponse" },
+          "409": { "$ref": "#/$defs/ErrorResponse" },
           "401": { "$ref": "#/$defs/ErrorResponse" },
           "429": { "$ref": "#/$defs/ErrorResponse", "x-throttled": true }
         }

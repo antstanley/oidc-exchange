@@ -526,6 +526,10 @@ no-op with no side effects — in particular, a `Suspended → Suspended` patch 
 re-trigger session revocation or code cancellation. The one exception is `Deleted`, which
 admits no status patch at all (see above): `Deleted → Deleted` is rejected, not a no-op.
 
+These rules apply to the status that a patch replaces when it is written, not to the one the service
+read before. When two requests overlap, the second to be written is checked and answered as if it had
+arrived after the first. `UserStatus::transition_to` holds the rules, and every store applies it.
+
 ### Session
 
 ```
