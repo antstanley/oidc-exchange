@@ -6,10 +6,16 @@ use crate::domain::{
     AuthCodeConsumeResult, AuthTransaction, AuthTxDecisionResult, AuthorizationCode, NewUser,
     RefreshResolution, Session, SessionKind, User, UserPage, UserPatch,
 };
-use crate::time::Timestamp;
+use crate::time::{SignedDuration, Timestamp};
 
 use crate::error::Result;
 use crate::secret::Secret;
+
+/// Furthest before the present that the `since` of
+/// [`SessionRepository::list_authorization_codes`] may reach. A store that
+/// keeps an index of a user's codes may drop an entry this long after the
+/// code's `expires_at`.
+pub const AUTH_CODE_LOOKBACK_MAX: SignedDuration = SignedDuration::from_hours(1);
 
 #[async_trait]
 pub trait UserRepository: Send + Sync {
@@ -77,6 +83,8 @@ pub trait UserRepository: Send + Sync {
 /// | **OA4** | **Atomic approval.** [`approve_auth_transaction`](Self::approve_auth_transaction) deletes the transaction and inserts the code as one unit, or applies neither. |
 /// | **OA5** | **Single-use codes with replay retention.** [`consume_authorization_code`](Self::consume_authorization_code) returns `Consumed` at most once per code, then `AlreadyConsumed` until `retain_until`. |
 /// | **OA6** | **No overwrite.** [`put_auth_transaction`](Self::put_auth_transaction) and the code insert inside approval never overwrite an existing row. |
+/// | **OA7** | **Complete listing.** [`list_authorization_codes`](Self::list_authorization_codes) returns every matching code whose approval returned before the call started. An index that can lag behind the approval does not meet this. |
+/// | **OA8** | **Cancel and narrow before redemption only.** [`cancel_authorization_code`](Self::cancel_authorization_code) and [`update_authorization_code_scopes`](Self::update_authorization_code_scopes) are atomic with [`consume_authorization_code`](Self::consume_authorization_code): they write nothing once a code is consumed, a cancelled code is never `Consumed`, and `Consumed` carries the scopes of every narrowing that returned `true`. |
 ///
 /// Digest parameters (`upstream_state_hash`, `nonce_hash`, `code_hash`) are
 /// `&Secret<String>` so an adapter that leaves one out of its span
@@ -234,7 +242,7 @@ pub trait SessionRepository: Send + Sync {
     ///
     /// `key` must be a namespaced digest (`"nonce:<sha256hex>"` or
     /// `"assertion:<provider>:[d:]<sha256hex>"`) — storage never holds raw nonce or raw
-    /// assertion material — or the OAuth 2.1 code-replay marker
+    /// assertion material — or the OAuth 2.1 redemption marker
     /// `"oauth_code_replay:<family_id>"`, which carries only the non-secret family id.
     async fn put_single_use(&self, key: &str, expires_at: Timestamp) -> Result<bool>;
 
@@ -247,8 +255,13 @@ pub trait SessionRepository: Send + Sync {
     /// for one live key observes `true`.
     async fn take_single_use(&self, key: &str) -> Result<bool>;
 
+    /// Whether a live single-use record holds `key`. Reads only: unlike
+    /// [`Self::take_single_use`] the record stays. Strongly consistent with the
+    /// most recent write; an expired record counts as absent.
+    async fn single_use_exists(&self, key: &str) -> Result<bool>;
+
     // ------------------------------------------------------------------
-    // OAuth 2.1 transactions and authorization codes (OA1–OA6)
+    // OAuth 2.1 transactions and authorization codes (OA1–OA8)
     // ------------------------------------------------------------------
 
     /// Insert a new transaction (normally in `PendingUpstream`) keyed by
@@ -371,4 +384,37 @@ pub trait SessionRepository: Send + Sync {
         now: Timestamp,
         retain_until: Timestamp,
     ) -> Result<AuthCodeConsumeResult>;
+
+    /// List the authorization codes of `user_id` that may still open a
+    /// session (OA7): unconsumed ones with `expires_at > since`, and consumed
+    /// ones with `consumed_at > since`, whose redemption may still be running.
+    /// In no particular order. `since` is never more than
+    /// [`AUTH_CODE_LOOKBACK_MAX`] before the present.
+    async fn list_authorization_codes(
+        &self,
+        user_id: &str,
+        since: Timestamp,
+    ) -> Result<Vec<AuthorizationCode>>;
+
+    /// Delete a code that has not been consumed (OA8), so that it can never be
+    /// redeemed. Returns `false` and writes nothing when the code is absent or
+    /// already consumed. Exactly one of N concurrent calls returns `true`.
+    ///
+    /// Deliberately ignores `expires_at`: an instance whose clock runs behind
+    /// may still accept a code this caller considers expired.
+    async fn cancel_authorization_code(&self, code_hash: &Secret<String>) -> Result<bool>;
+
+    /// Compare-and-swap the approved scopes of a code that has not been
+    /// consumed (OA8): replace `scopes` with `new_scopes` only if they still
+    /// equal `expected_scopes`, changing nothing else. Returns `false` and
+    /// writes nothing when the code is absent, consumed, or holds other
+    /// scopes. Both slices are validated, deduplicated, sorted scope tokens.
+    /// As for [`Self::update_session_scopes`], that the new scopes are a subset
+    /// is checked in core.
+    async fn update_authorization_code_scopes(
+        &self,
+        code_hash: &Secret<String>,
+        expected_scopes: &[String],
+        new_scopes: &[String],
+    ) -> Result<bool>;
 }

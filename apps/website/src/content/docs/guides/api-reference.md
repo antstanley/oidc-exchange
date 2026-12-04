@@ -384,8 +384,8 @@ shared_secret = "${INTERNAL_API_SECRET}"
 | PATCH | `/internal/users/{id}` | Update a user |
 | DELETE | `/internal/users/{id}` | Soft-delete a user (revokes all sessions) |
 | GET | `/internal/users/{id}/sessions` | List the user's live sessions, newest first, at most 50 (404 for an unknown or soft-deleted user) |
-| DELETE | `/internal/users/{id}/sessions` | Revoke all of the user's live sessions, or only one kind with `?session_kind=first_party\|oauth_client`; returns `{ "sessions_revoked": <n> }` (400 for an invalid `session_kind`, 404 for an unknown or soft-deleted user) |
-| DELETE | `/internal/users/{id}/sessions/{sessionId}` | Revoke one live session by the `ses_…` id the list returned; `204` (404 for an unknown or soft-deleted user, or an id that is not one of that user's live sessions) |
+| DELETE | `/internal/users/{id}/sessions` | Revoke all of the user's sessions, or only one kind with `?session_kind=first_party\|oauth_client`; returns `{ "sessions_revoked": <n> }` (400 for an invalid `session_kind`, 404 for an unknown or soft-deleted user) |
+| DELETE | `/internal/users/{id}/sessions/{sessionId}` | Revoke one session by its `ses_…` id; `204` (404 for an unknown or soft-deleted user, or an id that names no current session of that user) |
 | PATCH | `/internal/users/{id}/sessions/{sessionId}/scopes` | Permanently narrow an OAuth client session's granted scopes; returns the updated session |
 | GET | `/internal/users/{id}/claims` | Get a user's private claims |
 | PUT | `/internal/users/{id}/claims` | Replace all of a user's private claims |
@@ -410,17 +410,20 @@ See [Session location](/guides/configuration/#session-location) for how location
 
 ### DELETE /internal/users/{id}/sessions/{sessionId}
 
-Revokes the one live session (refresh-token family) whose opaque `ses_…` id
-`GET /internal/users/{id}/sessions` returned, retired refresh-token records included, and
-answers `204`. The id is looked up among all of that user's live sessions, including any too old
-to appear in the list. An id belonging to another user, an unknown id, and an already-revoked id are
-all `404`. Repeating the call after success is `404`.
+Revokes the one session (refresh-token family) whose opaque `ses_…` id
+`GET /internal/users/{id}/sessions` or the approval of an OAuth client returned, retired
+refresh-token records included, and answers `204`. The id is looked up among all of that user's live
+sessions, including any too old to appear in the list, and among
+[sessions that the client has not opened yet](#sessions-that-the-client-has-not-opened-yet). An id
+belonging to another user, an unknown id, and an already-revoked id are all `404`. Repeating the call
+after success is `404`.
 
 ### DELETE /internal/users/{id}/sessions
 
-Revokes every live session of the user and answers `200 { "sessions_revoked": <n> }`. The user
+Revokes every session of the user and answers `200 { "sessions_revoked": <n> }`. The user
 stays active. Repeating the call returns `{ "sessions_revoked": 0 }`. The list returns at most 50
-sessions, but this call revokes them all.
+sessions, but this call revokes them all, and it includes
+[sessions that the client has not opened yet](#sessions-that-the-client-has-not-opened-yet).
 
 Add `?session_kind=first_party` or `?session_kind=oauth_client` to revoke only sessions of that
 kind, leaving the other kind intact. Any other value (including an empty one) is `400
@@ -433,7 +436,7 @@ issued before the call stay valid until they expire, exactly as with `POST /revo
 
 ### PATCH /internal/users/{id}/sessions/{sessionId}/scopes
 
-Permanently narrows the granted scopes of one live `oauth_client` session. The body is the new
+Permanently narrows the granted scopes of one `oauth_client` session. The body is the new
 scope set, which must be a subset of the scopes the session holds now (`[]` removes them all):
 
 ```json
@@ -444,10 +447,34 @@ Answers `200` with the updated session entry. The narrowed scopes apply from the
 refresh; access tokens already issued stay valid until they expire. A body equal to the current
 scopes is a `200` no-op. Errors: `400 invalid_request` for a first-party session, malformed scope
 syntax, more than 64 scopes, or any scope not already granted; `404` for an unknown or
-soft-deleted user or an id that is not one of that user's live sessions; `409 conflict` if
-concurrent refreshes or narrowings keep winning the race. A successful change records an
-operator-attributed `SessionScopesNarrowed` audit event with the previous, new, and removed
-scopes.
+soft-deleted user or an id that names no current session of that user; `409 conflict` if
+the client is opening or refreshing the session, or another narrowing is running, at the same moment.
+After a `409` nothing has been narrowed, and you can send the request again. A successful change
+records an operator-attributed `SessionScopesNarrowed` audit event with the previous, new, and
+removed scopes.
+
+### Sessions that the client has not opened yet
+
+[Approving an OAuth client](#post-internaloauthtransactionstxidapprove) returns a `session_id`, but
+the session starts only when the client redeems its authorization code at `/token`, which it can do
+for `oauth21.auth_code_ttl` (60 seconds by default). You can already revoke or narrow the session in
+that time:
+
+- `DELETE /internal/users/{id}/sessions/{sessionId}` cancels the code. The client gets
+  `invalid_grant` from `/token`, and no session starts.
+- `DELETE /internal/users/{id}/sessions` cancels all of the user's unredeemed codes and counts each
+  one in `sessions_revoked`. So does `?session_kind=oauth_client`. `?session_kind=first_party` leaves
+  them alone.
+- `PATCH /internal/users/{id}/sessions/{sessionId}/scopes` narrows what the code grants, so the
+  session and its access tokens have only the narrowed scopes from the start. The session entry in
+  the response has no `location`, and `null` for `user_agent` and `ip_address`. Its `created_at` is
+  the time of approval, and its `expires_at` is the time by which the client must redeem the code.
+
+This also works when the client redeems the code at the same moment. If it redeemed the code just
+before a revocation, it may have received an access token, which stays valid until it expires. A
+revocation does not affect anything the user approves after it.
+
+`GET /internal/users/{id}/sessions` lists live sessions only.
 
 ### OAuth 2.1 consent
 
@@ -500,7 +527,7 @@ Returns `404` unless the transaction exists, has not expired, and is awaiting co
 }
 ```
 
-`session_id` is the id the resulting session will have in `GET /internal/users/{id}/sessions` and can be revoked with `DELETE /internal/users/{id}/sessions/{sessionId}`. Errors: `400 invalid_request` for an unknown scope or more than 64; `403 access_denied` when `nonce` does not match (the transaction stays pending); `404` when the transaction is unknown, expired, or not awaiting consent.
+`session_id` is the id the resulting session will have in `GET /internal/users/{id}/sessions`. You can revoke or narrow the session with it at once, even [before the client has redeemed its code](#sessions-that-the-client-has-not-opened-yet). Errors: `400 invalid_request` for an unknown scope or more than 64; `403 access_denied` when `nonce` does not match (the transaction stays pending); `404` when the transaction is unknown, expired, or not awaiting consent.
 
 #### POST /internal/oauth/transactions/{txId}/deny
 

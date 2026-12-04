@@ -492,6 +492,31 @@ pub fn auth_code_pk(code_hash: &str) -> String {
     format!("AUTH_CODE#{code_hash}")
 }
 
+/// Sort key of the item that lists a user's recent authorization codes, in the
+/// user's own partition (`pk = USER#<id>`). Besides its keys and `ttl` it holds
+/// one attribute per code: the code's digest, with its `expires_at`.
+pub const AUTH_CODE_INDEX_SK: &str = "AUTH_CODES";
+
+/// Parses an [`AUTH_CODE_INDEX_SK`] item into `(code_hash, expires_at)` pairs.
+pub fn item_to_auth_code_index(
+    item: &HashMap<String, AttributeValue>,
+) -> Result<Vec<(String, Timestamp)>> {
+    item.iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "pk" | "sk" | "ttl"))
+        .map(|(code_hash, expires_at)| {
+            let expires_at = expires_at
+                .as_n()
+                .ok()
+                .and_then(|raw| parse_epoch_precise(raw))
+                // Never names the attribute, which is a digest.
+                .ok_or_else(|| Error::StoreError {
+                    detail: "invalid expires_at in authorization-code index".to_string(),
+                })?;
+            Ok((code_hash.clone(), expires_at))
+        })
+        .collect()
+}
+
 /// Encode an instant as the numeric attribute OAuth 2.1 items carry for
 /// `expires_at` and `retain_until`, and that their condition expressions
 /// compare `:now` against: decimal epoch seconds with all nine fractional

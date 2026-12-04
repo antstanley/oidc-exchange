@@ -1351,9 +1351,33 @@ impl SessionRepository for LmdbSessionRepository {
         })?
     }
 
+    #[instrument(skip(self, key))]
+    async fn single_use_exists(&self, key: &str) -> oidc_exchange_core::error::Result<bool> {
+        assert!(!key.is_empty(), "single-use key must be non-empty");
+
+        let env = self.env.clone();
+        let single_use_db = self.single_use;
+        let key = key.to_owned();
+
+        tokio::task::spawn_blocking(move || {
+            let rtxn = env.read_txn().map_err(Dbs::store_err)?;
+            match single_use_db.get(&rtxn, &key).map_err(Dbs::store_err)? {
+                Some(expires_at) => {
+                    let expires_at = parse_rfc3339(expires_at).map_err(|e| Error::StoreError {
+                        detail: format!("single_use record has unparsable expiry: {e}"),
+                    })?;
+                    Ok(expires_at > Timestamp::now())
+                }
+                None => Ok(false),
+            }
+        })
+        .await
+        .map_err(Dbs::store_err)?
+    }
+
     // ------------------------------------------------------------------
     // OAuth 2.1 transactions and authorization codes (contract: the
-    // `SessionRepository` OA1–OA6 docs; conformance:
+    // `SessionRepository` OA1–OA8 docs; conformance:
     // `oidc_exchange_test_utils::oauth21_contract`). Each method is one
     // `heed` transaction on the blocking pool: a write transaction for every
     // check-and-write (exclusive, so the check and the write are one atomic
@@ -1628,6 +1652,94 @@ impl SessionRepository for LmdbSessionRepository {
                 }),
                 _ => Ok(AuthCodeConsumeResult::NotFoundOrExpired),
             }
+        })
+        .await
+    }
+
+    /// Reads every stored code: the database has no index by user, and
+    /// revocations are rare. A row that does not decode is skipped, as in the
+    /// sweep. It may belong to anyone, and it cannot be redeemed either.
+    #[instrument(skip_all, fields(user_id = %user_id))]
+    async fn list_authorization_codes(
+        &self,
+        user_id: &str,
+        since: Timestamp,
+    ) -> oidc_exchange_core::error::Result<Vec<AuthorizationCode>> {
+        let user_id = user_id.to_owned();
+        self.oauth_blocking(move |env, dbs| {
+            let rtxn = env.read_txn().map_err(Dbs::store_err)?;
+            let mut codes = Vec::new();
+            for row in dbs.oauth_auth_codes.iter(&rtxn).map_err(Dbs::store_err)? {
+                let (_, bytes) = row.map_err(Dbs::store_err)?;
+                match decode_auth_code(bytes) {
+                    Ok(code) if code.user_id == user_id && code.pending_since(since) => {
+                        codes.push(code);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(codes)
+        })
+        .await
+    }
+
+    #[instrument(skip_all)]
+    async fn cancel_authorization_code(
+        &self,
+        code_hash: &Secret<String>,
+    ) -> oidc_exchange_core::error::Result<bool> {
+        let code_hash = code_hash.clone();
+        self.oauth_blocking(move |env, dbs| {
+            let mut wtxn = env.write_txn().map_err(Dbs::store_err)?;
+            let Some(bytes) = dbs
+                .oauth_auth_codes
+                .get(&wtxn, code_hash.expose())
+                .map_err(Dbs::store_err)?
+            else {
+                return Ok(false);
+            };
+            if decode_auth_code(bytes)?.consumed_at.is_some() {
+                return Ok(false);
+            }
+            dbs.oauth_auth_codes
+                .delete(&mut wtxn, code_hash.expose())
+                .map_err(Dbs::store_err)?;
+            wtxn.commit().map_err(Dbs::store_err)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    #[instrument(skip_all)]
+    async fn update_authorization_code_scopes(
+        &self,
+        code_hash: &Secret<String>,
+        expected_scopes: &[String],
+        new_scopes: &[String],
+    ) -> oidc_exchange_core::error::Result<bool> {
+        let code_hash = code_hash.clone();
+        let expected_scopes = expected_scopes.to_vec();
+        let new_scopes = new_scopes.to_vec();
+        self.oauth_blocking(move |env, dbs| {
+            let mut wtxn = env.write_txn().map_err(Dbs::store_err)?;
+            let Some(bytes) = dbs
+                .oauth_auth_codes
+                .get(&wtxn, code_hash.expose())
+                .map_err(Dbs::store_err)?
+            else {
+                return Ok(false);
+            };
+            let mut code = decode_auth_code(bytes)?;
+            if code.consumed_at.is_some() || code.scopes != expected_scopes {
+                return Ok(false);
+            }
+            code.scopes = new_scopes;
+            let json = encode_oauth_row(&code)?;
+            dbs.oauth_auth_codes
+                .put(&mut wtxn, code_hash.expose(), &json)
+                .map_err(Dbs::store_err)?;
+            wtxn.commit().map_err(Dbs::store_err)?;
+            Ok(true)
         })
         .await
     }
@@ -2064,10 +2176,10 @@ mod single_use_tests {
         session_contract::assert_full_conformance(&test.repo, "lmdb-session-conformance").await;
     }
 
-    /// The full OAuth 2.1 persistence suite (OA1–OA6) against the LMDB
+    /// The full OAuth 2.1 persistence suite (OA1–OA8) against the LMDB
     /// store, including sweep reclamation by `cleanup_expired_sessions`.
     #[tokio::test]
-    async fn lmdb_oauth21_store_meets_oa1_through_oa6() {
+    async fn lmdb_oauth21_store_meets_oa1_through_oa8() {
         let test = create_test_repo().await;
         oidc_exchange_test_utils::oauth21_contract::assert_full_oauth21_conformance(
             &test.repo,

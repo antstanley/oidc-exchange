@@ -1,4 +1,4 @@
-//! Shared OAuth 2.1 persistence conformance harness — the OA1–OA6
+//! Shared OAuth 2.1 persistence conformance harness — the OA1–OA8
 //! obligations of [`oidc_exchange_core::ports::SessionRepository`]'s
 //! transaction and authorization-code methods as executable, generic
 //! assertions (`02-ports-and-adapters.md` → Session-store conformance suite).
@@ -52,6 +52,11 @@
 //! | [`assert_code_consumption_is_single_use_under_concurrency`] | `Consumed` exactly once |
 //! | [`assert_consumed_code_reports_replay_until_retain_until`] | `AlreadyConsumed` with `family_id` until `retain_until` |
 //! | [`assert_unconsumed_code_expires_at_expires_at`] | `NotFoundOrExpired` past `expires_at` |
+//! | [`assert_codes_are_listed_while_they_may_open_a_session`] | OA7: every code of the user, as it stands, right after approval; `since` is exclusive |
+//! | [`assert_concurrent_approvals_by_one_user_are_all_listed`] | OA7: approvals that run at once do not lose each other's code |
+//! | [`assert_cancel_only_before_consumption`] | a cancelled code is gone for good; a consumed one is left as replay evidence |
+//! | [`assert_code_scopes_are_compare_and_swap`] | narrowed once from the expected scopes, and never after consumption |
+//! | [`assert_cancel_and_narrowing_race_redemption`] | OA8 under concurrency: redeemed or cancelled, never both, and no narrowing is lost |
 //! | [`assert_cleanup_reaps_expired_transactions_and_codes`] | sweep reclaims expired rows, keeps live and replay-retained |
 //! | [`assert_native_expiry_reclaims_transactions_and_codes`] | native-TTL stores: same reclamation without a sweep |
 
@@ -98,6 +103,9 @@ pub const FIXTURE_RETAIN_SECS: i64 = 60 * 60;
 /// for native expiry of already-expired rows: past the `>= 1s` TTL floor
 /// with margin for whole-second TTL rounding.
 pub const NATIVE_EXPIRY_WAIT: Duration = Duration::from_millis(2_500);
+
+/// Codes that [`assert_cancel_and_narrowing_race_redemption`] races for.
+pub const CODE_RACE_ROUNDS: usize = 24;
 
 /// The lowercase Crockford-base32 alphabet of `tx_` ids.
 const CROCKFORD_LOWERCASE: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
@@ -1492,6 +1500,306 @@ pub async fn assert_native_expiry_reclaims_transactions_and_codes<S: SessionRepo
 }
 
 // ---------------------------------------------------------------------------
+// Codes that have not opened a session yet
+// ---------------------------------------------------------------------------
+
+/// Approve a fresh code for [`fixture_oauth_user_id`]`(tag)` at `base`, and
+/// return it as stored.
+pub async fn approved_code<S: SessionRepository + ?Sized>(
+    repo: &S,
+    tag: &str,
+    label: &str,
+    base: Timestamp,
+) -> AuthorizationCode {
+    let tx = seed_awaiting_consent(repo, tag, label, base).await;
+    let mut code = fixture_code(&format!("{tag}:{label}"), &tx, base);
+    code.scopes = strings(&["mcp:read", "mcp:write"]);
+    approve_ok(repo, &tx, &code, base).await;
+    code
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).to_string()).collect()
+}
+
+/// The codes listed for [`fixture_oauth_user_id`]`(tag)`, in a fixed order.
+async fn listed<S: SessionRepository + ?Sized>(
+    repo: &S,
+    tag: &str,
+    since: Timestamp,
+) -> Vec<AuthorizationCode> {
+    let mut codes = repo
+        .list_authorization_codes(&fixture_oauth_user_id(tag), since)
+        .await
+        .expect("list_authorization_codes");
+    codes.sort_by(|a, b| a.family_id.cmp(&b.family_id));
+    codes
+}
+
+/// **OA7.** Every code of the user is listed, exactly as stored, as soon as its
+/// approval returns, and no other user's is. An unconsumed code is listed while
+/// `expires_at > since`, and a consumed one while `consumed_at > since`.
+pub async fn assert_codes_are_listed_while_they_may_open_a_session<
+    S: SessionRepository + ?Sized,
+>(
+    repo: &S,
+    tag: &str,
+) {
+    let base = oauth21_base_instant();
+    let other = format!("{tag}:other");
+    assert_eq!(listed(repo, tag, base).await, vec![], "no codes yet");
+
+    let mut expected = Vec::new();
+    for label in ["first", "second", "third"] {
+        expected.push(approved_code(repo, tag, label, base).await);
+        expected.sort_by(|a, b| a.family_id.cmp(&b.family_id));
+        assert_eq!(listed(repo, tag, base).await, expected);
+    }
+    let others_code = approved_code(repo, &other, "first", base).await;
+    assert_eq!(listed(repo, tag, base).await, expected);
+    assert_eq!(listed(repo, &other, base).await, vec![others_code]);
+
+    let mut consumed = expected.remove(1);
+    let consumed_at = base + secs(10);
+    let retain_until = base + secs(FIXTURE_RETAIN_SECS);
+    repo.consume_authorization_code(&consumed.code_hash, consumed_at, retain_until)
+        .await
+        .expect("consume");
+    consumed.consumed_at = Some(consumed_at);
+    consumed.retain_until = retain_until;
+    assert_eq!(
+        listed(repo, tag, consumed_at).await,
+        expected,
+        "a code consumed at `since` is left out"
+    );
+    let expires_at = expected[0].expires_at;
+    assert_eq!(listed(repo, tag, expires_at - secs(1)).await, expected);
+    assert_eq!(
+        listed(repo, tag, expires_at).await,
+        vec![],
+        "a code that expires at `since` is left out"
+    );
+    expected.insert(1, consumed);
+    assert_eq!(listed(repo, tag, consumed_at - secs(1)).await, expected);
+}
+
+/// **OA7.** [`OAUTH21_CONCURRENT_CALLS`] approvals by one user at the same time
+/// all apply, and every code is listed afterwards.
+pub async fn assert_concurrent_approvals_by_one_user_are_all_listed<
+    S: SessionRepository + ?Sized,
+>(
+    repo: &S,
+    tag: &str,
+) {
+    let base = oauth21_base_instant();
+    let mut expected = timeout(OAUTH21_RACE_TIMEOUT, async {
+        let (a, b, c, d) = tokio::join!(
+            approved_code(repo, tag, "a", base),
+            approved_code(repo, tag, "b", base),
+            approved_code(repo, tag, "c", base),
+            approved_code(repo, tag, "d", base),
+        );
+        [a, b, c, d]
+    })
+    .await
+    .expect("concurrent approvals must complete inside OAUTH21_RACE_TIMEOUT");
+    expected.sort_by(|a, b| a.family_id.cmp(&b.family_id));
+    assert_eq!(listed(repo, tag, base).await, expected);
+}
+
+/// **OA8.** Cancelling works once and for good, and only on a code that has not
+/// been consumed. A consumed code stays as replay evidence.
+pub async fn assert_cancel_only_before_consumption<S: SessionRepository + ?Sized>(
+    repo: &S,
+    tag: &str,
+) {
+    let base = oauth21_base_instant();
+    let now = base + secs(1);
+    let retain_until = base + secs(FIXTURE_RETAIN_SECS);
+    let cancel = async |code: &AuthorizationCode| {
+        repo.cancel_authorization_code(&code.code_hash)
+            .await
+            .expect("cancel_authorization_code")
+    };
+    let consume = async |code: &AuthorizationCode| {
+        repo.consume_authorization_code(&code.code_hash, now, retain_until)
+            .await
+            .expect("consume_authorization_code")
+    };
+
+    let cancelled = approved_code(repo, tag, "cancelled", base).await;
+    let kept = approved_code(repo, tag, "kept", base).await;
+    assert!(cancel(&cancelled).await);
+    assert!(!cancel(&cancelled).await, "a code is cancelled once");
+    assert_eq!(
+        consume(&cancelled).await,
+        AuthCodeConsumeResult::NotFoundOrExpired
+    );
+    assert_eq!(
+        listed(repo, tag, base).await,
+        vec![kept.clone()],
+        "the user's other code is untouched"
+    );
+
+    assert!(matches!(
+        consume(&kept).await,
+        AuthCodeConsumeResult::Consumed(_)
+    ));
+    assert!(!cancel(&kept).await, "a consumed code is not cancelled");
+    assert!(matches!(
+        consume(&kept).await,
+        AuthCodeConsumeResult::AlreadyConsumed { .. }
+    ));
+    assert_eq!(listed(repo, tag, base).await.len(), 1);
+}
+
+/// **OA8.** Scopes are replaced only from the expected ones, only on a code
+/// that has not been consumed, and nothing else changes. The empty list is a
+/// value like any other.
+pub async fn assert_code_scopes_are_compare_and_swap<S: SessionRepository + ?Sized>(
+    repo: &S,
+    tag: &str,
+) {
+    let base = oauth21_base_instant();
+    let mut code = approved_code(repo, tag, "narrowed", base).await;
+    let hash = code.code_hash.clone();
+    let narrow = async |from: &[&str], to: &[&str]| {
+        repo.update_authorization_code_scopes(&hash, &strings(from), &strings(to))
+            .await
+            .expect("update_authorization_code_scopes")
+    };
+
+    for wrong in [
+        &["mcp:read"][..],
+        &["mcp:write", "mcp:read"],
+        &["mcp:read", "mcp:write", "mcp:x"],
+        &[],
+    ] {
+        assert!(!narrow(wrong, &["mcp:read"]).await, "not stored: {wrong:?}");
+    }
+    assert_eq!(listed(repo, tag, base).await, vec![code.clone()]);
+
+    for (from, to) in [
+        (&["mcp:read", "mcp:write"][..], &["mcp:read"][..]),
+        (&["mcp:read"], &[]),
+        (&[], &[]),
+    ] {
+        assert!(narrow(from, to).await, "{from:?} to {to:?}");
+        code.scopes = strings(to);
+        assert_eq!(listed(repo, tag, base).await, vec![code.clone()]);
+    }
+
+    let now = base + secs(1);
+    let retain_until = base + secs(FIXTURE_RETAIN_SECS);
+    code.consumed_at = Some(now);
+    code.retain_until = retain_until;
+    assert_eq!(
+        repo.consume_authorization_code(&hash, now, retain_until)
+            .await
+            .expect("consume"),
+        AuthCodeConsumeResult::Consumed(code.clone()),
+        "redemption gets the narrowed scopes"
+    );
+    assert!(!narrow(&[], &[]).await, "a consumed code is not narrowed");
+    assert_eq!(listed(repo, tag, base).await, vec![code]);
+
+    let absent = repo
+        .update_authorization_code_scopes(&fixture_digest(&format!("{tag}:absent")), &[], &[])
+        .await
+        .expect("update_authorization_code_scopes");
+    assert!(!absent, "an absent code is not narrowed");
+}
+
+/// **OA8.** [`CODE_RACE_ROUNDS`] codes, each with a redemption, two cancels and
+/// two narrowings at once. A code is redeemed or cancelled, never both and
+/// never neither; one narrowing at most wins; and a redemption gets the scopes
+/// of the narrowing that did. Each call gets to start first in turn.
+pub async fn assert_cancel_and_narrowing_race_redemption<S: SessionRepository + ?Sized>(
+    repo: &S,
+    tag: &str,
+) {
+    enum Outcome {
+        Consume(Box<AuthCodeConsumeResult>),
+        Cancel(bool),
+        Narrow(&'static str, bool),
+    }
+    let base = oauth21_base_instant();
+    let granted = strings(&["mcp:read", "mcp:write"]);
+    for round in 0..CODE_RACE_ROUNDS {
+        // A user per round, so that no index shared by the rounds orders them.
+        let user = format!("{tag}:{round}");
+        let code = approved_code(repo, &user, "raced", base).await;
+        let call = async |which: usize| match which % 5 {
+            0 => Outcome::Consume(Box::new(
+                repo.consume_authorization_code(
+                    &code.code_hash,
+                    base + secs(1),
+                    base + secs(FIXTURE_RETAIN_SECS),
+                )
+                .await
+                .expect("a competing redemption must not error"),
+            )),
+            1 | 3 => Outcome::Cancel(
+                repo.cancel_authorization_code(&code.code_hash)
+                    .await
+                    .expect("a competing cancel must not error"),
+            ),
+            which => {
+                let scope = if which == 2 { "mcp:read" } else { "mcp:write" };
+                let narrowed = repo
+                    .update_authorization_code_scopes(&code.code_hash, &granted, &strings(&[scope]))
+                    .await
+                    .expect("a competing narrowing must not error");
+                Outcome::Narrow(scope, narrowed)
+            }
+        };
+        let (a, b, c, d, e) = timeout(OAUTH21_RACE_TIMEOUT, async {
+            tokio::join!(
+                call(round),
+                call(round + 1),
+                call(round + 2),
+                call(round + 3),
+                call(round + 4),
+            )
+        })
+        .await
+        .expect("competing calls must complete inside OAUTH21_RACE_TIMEOUT");
+
+        let mut redeemed = None;
+        let mut cancels = 0;
+        let mut narrowed_to = None;
+        for outcome in [a, b, c, d, e] {
+            match outcome {
+                Outcome::Consume(result) => match *result {
+                    AuthCodeConsumeResult::Consumed(code) => redeemed = Some(code),
+                    other => assert_eq!(other, AuthCodeConsumeResult::NotFoundOrExpired),
+                },
+                Outcome::Cancel(cancelled) => cancels += usize::from(cancelled),
+                Outcome::Narrow(scope, true) => {
+                    assert_eq!(narrowed_to, None, "round {round}: both narrowings won");
+                    narrowed_to = Some(scope);
+                }
+                Outcome::Narrow(_, false) => {}
+            }
+        }
+        assert_eq!(
+            cancels + usize::from(redeemed.is_some()),
+            1,
+            "round {round}: a code is redeemed or cancelled, exactly once"
+        );
+        let left = listed(repo, &user, base).await;
+        match redeemed {
+            Some(redeemed) => {
+                let expected = narrowed_to.map_or(granted.clone(), |scope| strings(&[scope]));
+                assert_eq!(redeemed.scopes, expected, "round {round}");
+                assert_eq!(left, vec![redeemed], "round {round}");
+            }
+            None => assert_eq!(left, vec![], "round {round}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Entry points
 // ---------------------------------------------------------------------------
 
@@ -1514,6 +1822,11 @@ async fn assert_oauth21_core_conformance<S: SessionRepository + Send + Sync + ?S
     assert_code_consumption_is_single_use_under_concurrency(repo, &format!("{tag}:consume")).await;
     assert_consumed_code_reports_replay_until_retain_until(repo, &format!("{tag}:replay")).await;
     assert_unconsumed_code_expires_at_expires_at(repo, &format!("{tag}:codeexpiry")).await;
+    assert_codes_are_listed_while_they_may_open_a_session(repo, &format!("{tag}:list")).await;
+    assert_concurrent_approvals_by_one_user_are_all_listed(repo, &format!("{tag}:listrace")).await;
+    assert_cancel_only_before_consumption(repo, &format!("{tag}:cancel")).await;
+    assert_code_scopes_are_compare_and_swap(repo, &format!("{tag}:scopes")).await;
+    assert_cancel_and_narrowing_race_redemption(repo, &format!("{tag}:cancelrace")).await;
 }
 
 /// Run the whole OAuth 2.1 persistence suite against a store whose

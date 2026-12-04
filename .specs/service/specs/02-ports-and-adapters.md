@@ -61,6 +61,7 @@ async fn count_active_sessions(&self) -> Result<u64>;
 async fn cleanup_expired_sessions(&self) -> Result<u64>;  // returns rows deleted
 async fn put_single_use(&self, key: &str, expires_at: Timestamp) -> Result<bool>;
 async fn take_single_use(&self, key: &str) -> Result<bool>;
+async fn single_use_exists(&self, key: &str) -> Result<bool>;
 ```
 
 ```rust
@@ -167,6 +168,18 @@ async fn consume_authorization_code(
     now: Timestamp,
     retain_until: Timestamp,
 ) -> Result<AuthCodeConsumeResult>;
+async fn list_authorization_codes(
+    &self,
+    user_id: &str,
+    since: Timestamp,
+) -> Result<Vec<AuthorizationCode>>;
+async fn cancel_authorization_code(&self, code_hash: &Secret<String>) -> Result<bool>;
+async fn update_authorization_code_scopes(
+    &self,
+    code_hash: &Secret<String>,
+    expected_scopes: &[String],
+    new_scopes: &[String],
+) -> Result<bool>;
 ```
 
 ```rust
@@ -190,6 +203,14 @@ pub enum AuthCodeConsumeResult {
 ```
 
 Every OAuth 2.1 transaction and authorization-code operation is strongly consistent with the most recent write and evaluates `expires_at` / `retain_until` against `now` directly, so correctness never depends on the reaper having swept expired rows. Digest parameters (`upstream_state_hash`, `nonce_hash`, `code_hash`) are `&Secret<String>`, preserving the compile-time span-redaction guarantee. `approve_auth_transaction` deletes `tx_id` and inserts `code` as one atomic unit; `consume_authorization_code` atomically transitions `consumed_at` from `None` to `Some(now)` and extends `retain_until`, returning `AlreadyConsumed` on any subsequent call until `retain_until`. `cleanup_expired_sessions` also reaps expired `AuthTransaction` rows (`expires_at < now`) and expired `AuthorizationCode` rows (`retain_until < now`), and its returned count includes them.
+
+Three operations let an operator reach a session whose code has not been redeemed. Core's use of them is described in [03-service-flows.md](03-service-flows.md) → Revoking or narrowing a session before its code is redeemed.
+
+- `list_authorization_codes` returns the codes of `user_id` that may still open a session: unconsumed ones with `expires_at > since`, and consumed ones with `consumed_at > since`, whose redemption may still be running. It returns every matching code whose approval returned before the call started, so an index that lags behind the approval does not qualify. `since` is never more than `AUTH_CODE_LOOKBACK_MAX` (1 hour) in the past; a store that keeps an index of a user's codes may drop an entry that long after the code's `expires_at`.
+- `cancel_authorization_code` deletes a code that has not been consumed and returns `true`, or returns `false` and writes nothing when the code is absent or consumed. It ignores `expires_at`, because an instance whose clock runs behind may still accept a code that the caller considers expired.
+- `update_authorization_code_scopes` is a compare-and-swap on a code that has not been consumed: it replaces `scopes` with `new_scopes` only if they still equal `expected_scopes`, and otherwise returns `false` and writes nothing. The slices and the division of work with core are those of `update_session_scopes`.
+
+Cancelling and narrowing are atomic with `consume_authorization_code`. A cancelled code is never `Consumed`, and `Consumed` carries the scopes of every narrowing that returned `true`.
 
 ## Session-store conformance suite
 
@@ -236,6 +257,10 @@ suite covers, at minimum:
 - `approve_auth_transaction` and `deny_auth_transaction` return `NonceMismatch` without mutating the transaction or writing a code when `nonce_hash` disagrees;
 - concurrent `approve_auth_transaction` calls on one transaction produce exactly one `Applied` and store one `AuthorizationCode`;
 - `consume_authorization_code` returns `Consumed` exactly once under concurrent calls, returns `AlreadyConsumed` with the code's `family_id` on subsequent calls before `retain_until`, and returns `NotFoundOrExpired` for unconsumed codes past `expires_at`;
+- `list_authorization_codes` returns every code of the user as it stands, right after each approval and after several approvals at once, and no other user's; `since` is exclusive for both deadlines;
+- `cancel_authorization_code` returns `true` once, after which the code reads as absent, and `false` for an absent or consumed code, which stays as replay evidence;
+- `update_authorization_code_scopes` writes only from exactly the expected scopes and only before consumption, changes nothing but `scopes`, and redemption gets the new ones;
+- a redemption, two cancels and two narrowings of one code at once, repeated for 24 codes, end with the code redeemed or cancelled and never both, with at most one narrowing applied, and with a redemption that carries its scopes;
 - `cleanup_expired_sessions` reclaims expired `AuthTransaction` rows and `AuthorizationCode`
   rows past `retain_until` without removing live or replay-retained rows.
 
@@ -243,20 +268,22 @@ Adapters needing a live backend keep their existing `#[ignore]` gating and envir
 URLs; the suite runs against them in the integration job, and against SQLite, LMDB and
 `MockRepository` on every build.
 
-The single-use pair backs nonces and assertion-replay markers (see
-[01-domain-model.md](01-domain-model.md) → SingleUseRecord). `put_single_use` is an atomic
+The single-use operations back nonces, assertion-replay markers and the redemption markers of
+OAuth 2.1 codes (see [01-domain-model.md](01-domain-model.md) → SingleUseRecord). `put_single_use` is an atomic
 insert-if-absent returning `true` when *this* call wrote the record and `false` when a live
 record already held the key; `take_single_use` is an atomic remove-and-report returning
-`true` when a live record was found and is now gone. **Both treat a record whose
-`expires_at` has passed as absent**, so correctness never depends on the reaper having run:
+`true` when a live record was found and is now gone; `single_use_exists` reports, strongly
+consistently, whether a live record holds the key, and leaves it there. **All three treat a
+record whose `expires_at` has passed as absent**, so correctness never depends on the reaper having run:
 an expired nonce cannot be taken, and an expired marker's key is reusable.
 `cleanup_expired_sessions` also reclaims expired single-use records where the store has no
 native expiry, and its return count covers sessions and single-use records. Nonces and
 markers are short-lived and high-churn, exactly like sessions, so they live wherever
 sessions live — the `[session_repository]` store when one is configured, otherwise the
 `[repository]` store — with no new configuration surface. `key` is always a namespaced
-digest (`"nonce:<sha256hex>"` or `"assertion:<provider>:[d:]<sha256hex>"`); storage never
-holds raw nonce or raw assertion material.
+digest (`"nonce:<sha256hex>"` or `"assertion:<provider>:[d:]<sha256hex>"`) or a redemption
+marker (`"oauth_code_replay:<family_id>"`); storage never holds raw nonce or raw assertion
+material.
 
 ### KeyManager (`ports/key_manager.rs`)
 
@@ -379,11 +406,11 @@ pub trait ClientResolver: Send + Sync {
 
 | Port | Adapter | Module | Notes |
 |---|---|---|---|
-| UserRepository + SessionRepository | DynamoDB | `adapters/dynamo` | single-table, GSI1; sessions, retirement items, single-use records, OAuth 2.1 `AUTH_TX#` and `AUTH_CODE#` items, and a transactionally maintained per-user roster; see [08-persistence.md](08-persistence.md) |
+| UserRepository + SessionRepository | DynamoDB | `adapters/dynamo` | single-table, GSI1; sessions, retirement items, single-use records, OAuth 2.1 `AUTH_TX#` and `AUTH_CODE#` items, and a transactionally maintained per-user roster of sessions and index of codes; see [08-persistence.md](08-persistence.md) |
 | UserRepository + SessionRepository | Postgres | `adapters/postgres` | `users` + `sessions` + `retired_refresh_tokens` + `single_use` + `oauth_auth_transactions` + `oauth_auth_codes` tables, JSONB columns, `sqlx` |
 | UserRepository + SessionRepository | SQLite | `adapters/sqlite` | JSON-as-TEXT, WAL mode, `sqlx`; same six tables |
 | SessionRepository | LMDB | `adapters/lmdb` | embedded; `heed`; seven DBs — `sessions`, `user_sessions`, `retired_tokens`, `family_index`, `single_use`, `oauth_auth_tx`, `oauth_auth_codes`; batched cleanup |
-| SessionRepository | Valkey/Redis | `adapters/valkey` | `fred`; `{prefix}session:{hash}`, `{prefix}retired:{hash}`, `{prefix}family:{family_id}` set, `{prefix}user_sessions:{user_id}` set (TTL bumped via `EXPIRE … GT`), `{prefix}active_sessions` counter, `{prefix}single_use:{digest}` (`SET NX EX` claim / `GETDEL` burn), `{prefix}oauth_tx:{tx_id}` and `{prefix}oauth_code:{code_hash}` JSON keys with Lua conditional transitions; Lua rotation and pipelined writes; cleanup prunes index sets and reconciles the counter |
+| SessionRepository | Valkey/Redis | `adapters/valkey` | `fred`; `{prefix}session:{hash}`, `{prefix}retired:{hash}`, `{prefix}family:{family_id}` set, `{prefix}user_sessions:{user_id}` set (TTL bumped via `EXPIRE … GT`), `{prefix}active_sessions` counter, `{prefix}single_use:{digest}` (`SET NX EX` claim / `GETDEL` burn), `{prefix}oauth_tx:{tx_id}` and `{prefix}oauth_code:{code_hash}` JSON keys with Lua conditional transitions, `{prefix}user_oauth_codes:{user_id}` set; Lua rotation and pipelined writes; cleanup prunes index sets and reconciles the counter |
 | KeyManager | AWS KMS | `adapters/kms` | RS/PS/ES 256/384/512; ECDSA DER→raw JWS conversion on sign; local verify against the cached public key; JWK cached on `OnceCell`; `Sign`/`GetPublicKey` |
 | KeyManager | Local | `adapters/local_keys` | Ed25519 (`EdDSA`) or P-384 (`ES384`) private keys in PKCS#8 PEM format (from a file or raw bytes) |
 | KeyManager | Key ring | `adapters/key_ring` | wraps the active signing adapter and adds verification-only public keys from SPKI PEM files; enabled only when `[key_manager.verification_keys.*]` is configured |

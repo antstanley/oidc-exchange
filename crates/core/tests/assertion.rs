@@ -1018,6 +1018,32 @@ impl SessionRepository for SingleUseFailRepo {
             .consume_authorization_code(code_hash, now, retain_until)
             .await
     }
+    async fn single_use_exists(&self, key: &str) -> oidc_exchange_core::error::Result<bool> {
+        self.inner.single_use_exists(key).await
+    }
+    async fn list_authorization_codes(
+        &self,
+        user_id: &str,
+        since: Timestamp,
+    ) -> oidc_exchange_core::error::Result<Vec<oidc_exchange_core::domain::AuthorizationCode>> {
+        self.inner.list_authorization_codes(user_id, since).await
+    }
+    async fn cancel_authorization_code(
+        &self,
+        code_hash: &oidc_exchange_core::secret::Secret<String>,
+    ) -> oidc_exchange_core::error::Result<bool> {
+        self.inner.cancel_authorization_code(code_hash).await
+    }
+    async fn update_authorization_code_scopes(
+        &self,
+        code_hash: &oidc_exchange_core::secret::Secret<String>,
+        expected_scopes: &[String],
+        new_scopes: &[String],
+    ) -> oidc_exchange_core::error::Result<bool> {
+        self.inner
+            .update_authorization_code_scopes(code_hash, expected_scopes, new_scopes)
+            .await
+    }
 }
 
 /// Build a service whose session repository is the failing decorator over

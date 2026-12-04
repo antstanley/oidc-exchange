@@ -18,19 +18,21 @@ use oidc_exchange_core::domain::{
     Session, SessionKind, User, UserPage, UserPatch, UserStatus, INITIAL_USER_VERSION,
     MAX_ADMIN_PAGE_SIZE,
 };
-use oidc_exchange_core::time::{Rfc3339, Timestamp};
+use oidc_exchange_core::time::{saturating_add, Rfc3339, SignedDuration, Timestamp};
 use tracing::instrument;
 
 use oidc_exchange_core::error::{Error, Result};
+use oidc_exchange_core::ports::repository::AUTH_CODE_LOOKBACK_MAX;
 use oidc_exchange_core::ports::{SessionRepository, UserRepository};
 use oidc_exchange_core::secret::Secret;
 
 use schema::{
     auth_code_pk, auth_code_to_item, auth_tx_pk, auth_tx_to_item, epoch_precise_attribute,
     epoch_ttl_attribute, guard_pk, guard_to_item, item_single_use_expiry, item_to_auth_code,
-    item_to_auth_tx, item_to_retired, item_to_session, item_to_user, retired_to_item,
-    scopes_attribute, session_to_item, single_use_pk, single_use_to_item, user_to_item,
-    FamilyRoster, UserRoster, AUTH_CODE_SK, AUTH_TX_SK, GUARD_SK, RETIRED_SK,
+    item_to_auth_code_index, item_to_auth_tx, item_to_retired, item_to_session, item_to_user,
+    retired_to_item, scopes_attribute, session_to_item, single_use_pk, single_use_to_item,
+    user_to_item, FamilyRoster, UserRoster, AUTH_CODE_INDEX_SK, AUTH_CODE_SK, AUTH_TX_SK, GUARD_SK,
+    RETIRED_SK,
 };
 
 /// DynamoDB cancellation-reason code reported for a failed `attribute_not_exists(pk)`
@@ -49,6 +51,15 @@ const TRANSACTION_CONFLICT_CODE: &str = "TransactionConflict";
 /// re-read that normally settles the outcome on the next pass; the bound
 /// stops a relentlessly contested row from looping forever.
 const OAUTH21_CAS_MAX_ATTEMPTS: u32 = 5;
+
+/// How long a user's authorization-code index outlives the last code added to
+/// it. Any value well above [`AUTH_CODE_LOOKBACK_MAX`] does: an index that is
+/// still needed must never reach its `ttl`, whichever instance wrote it last.
+const AUTH_CODE_INDEX_RETENTION: SignedDuration = SignedDuration::from_hours(24);
+
+/// Most old entries one approval removes from the index, which keeps the
+/// update expression far below DynamoDB's size limit.
+const AUTH_CODE_INDEX_PRUNE_MAX: usize = 50;
 
 /// Partition key of the transactionally-maintained user-status counter item
 /// (`count_by_status` reads this item instead of scanning the table).
@@ -1825,6 +1836,11 @@ impl DynamoRepository {
 /// and `:now` (see [`DynamoRepository::decision_condition_values`]).
 const DECISION_CONDITION: &str = "#state = :awaiting AND nonce_hash = :nonce AND expires_at > :now";
 
+/// The store-side condition of everything that may only happen to a code that
+/// has not been redeemed.
+const UNCONSUMED_CODE_CONDITION: &str =
+    "attribute_exists(pk) AND attribute_not_exists(consumed_at)";
+
 /// How a strongly consistent read classifies a consent decision before any
 /// write (`approve`/`deny` steps 1–2): either the transaction is decidable,
 /// or the read alone settles the outcome and nothing is written.
@@ -1871,6 +1887,66 @@ impl DynamoRepository {
             .await
             .map_err(Self::store_err)?;
         result.item.as_ref().map(item_to_auth_code).transpose()
+    }
+
+    /// Strongly consistent read of the user's authorization-code index, as
+    /// `(code_hash, expires_at)` pairs. An absent item is an empty index.
+    async fn get_auth_code_index(&self, user_id: &str) -> Result<Vec<(String, Timestamp)>> {
+        let result = self
+            .client
+            .get_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(format!("USER#{user_id}")))
+            .key("sk", AttributeValue::S(AUTH_CODE_INDEX_SK.to_string()))
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(Self::store_err)?;
+        result
+            .item
+            .as_ref()
+            .map_or_else(|| Ok(Vec::new()), item_to_auth_code_index)
+    }
+
+    /// The statement that adds `code` to its user's index, which approval runs
+    /// in the transaction that stores the code (OA7). It also drops entries
+    /// that no listing can want any more. They are never written again, so
+    /// removing what an earlier read saw needs no condition.
+    async fn auth_code_index_update(
+        &self,
+        code: &AuthorizationCode,
+        now: Timestamp,
+    ) -> Result<Update> {
+        let mut expression = "SET #code = :expires_at, #ttl = :ttl".to_string();
+        let mut names = HashMap::from([
+            ("#code".to_string(), code.code_hash.expose().clone()),
+            ("#ttl".to_string(), "ttl".to_string()),
+        ]);
+        let oldest_wanted = saturating_add(now, -AUTH_CODE_LOOKBACK_MAX);
+        let outdated = self
+            .get_auth_code_index(&code.user_id)
+            .await?
+            .into_iter()
+            .filter(|(_, expires_at)| *expires_at <= oldest_wanted)
+            .take(AUTH_CODE_INDEX_PRUNE_MAX);
+        for (i, (code_hash, _)) in outdated.enumerate() {
+            expression.push_str(if i == 0 { " REMOVE " } else { ", " });
+            expression.push_str(&format!("#old{i}"));
+            names.insert(format!("#old{i}"), code_hash);
+        }
+        Update::builder()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(format!("USER#{}", code.user_id)))
+            .key("sk", AttributeValue::S(AUTH_CODE_INDEX_SK.to_string()))
+            .update_expression(expression)
+            .set_expression_attribute_names(Some(names))
+            .expression_attribute_values(":expires_at", epoch_precise_attribute(code.expires_at))
+            .expression_attribute_values(
+                ":ttl",
+                epoch_ttl_attribute(saturating_add(code.expires_at, AUTH_CODE_INDEX_RETENTION)),
+            )
+            .build()
+            .map_err(Self::store_err)
     }
 
     /// Steps 1–2 of a consent decision, evaluated against a strongly
@@ -2917,9 +2993,32 @@ impl SessionRepository for DynamoRepository {
         }
     }
 
+    /// Strongly consistent `GetItem`. An expired record that TTL has not yet
+    /// removed counts as absent, by the same whole-second comparison that lets
+    /// `put_single_use` claim its key again.
+    #[instrument(skip(self, key))]
+    async fn single_use_exists(&self, key: &str) -> Result<bool> {
+        assert!(!key.is_empty(), "single-use key must be non-empty");
+
+        let result = self
+            .client
+            .get_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(single_use_pk(key)))
+            .key("sk", AttributeValue::S(schema::SINGLE_USE_SK.to_string()))
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(Self::store_err)?;
+        match result.item {
+            Some(item) => Ok(item_single_use_expiry(&item)? > Timestamp::now()),
+            None => Ok(false),
+        }
+    }
+
     // ------------------------------------------------------------------
     // OAuth 2.1 transactions and authorization codes (contract: the
-    // `SessionRepository` OA1–OA6 docs; conformance:
+    // `SessionRepository` OA1–OA8 docs; conformance:
     // `oidc_exchange_test_utils::oauth21_contract`). Every read is a strongly
     // consistent primary-key GetItem (OA1); every transition is one
     // conditioned write evaluated against the caller's `now` (OA2, OA3).
@@ -3142,8 +3241,9 @@ impl SessionRepository for DynamoRepository {
 
     /// Strongly consistent read for steps 1–2 (state, expiry, constant-time
     /// nonce check), then one `TransactWriteItems` (OA4): the transaction's
-    /// `Delete` conditioned on [`DECISION_CONDITION`] plus the code's
-    /// insert-only `Put` (OA6). A cancelled delete (condition failed, or a
+    /// `Delete` conditioned on [`DECISION_CONDITION`], the code's insert-only
+    /// `Put` (OA6), and the code's entry in its user's index. A cancelled
+    /// delete (condition failed, or a
     /// conflict with a concurrent decision) is re-classified by a fresh
     /// strongly consistent read — normally `NotFoundOrExpired`, the loser's
     /// answer. A cancelled code insert with the delete's condition intact is
@@ -3180,12 +3280,14 @@ impl SessionRepository for DynamoRepository {
                 .condition_expression("attribute_not_exists(pk)")
                 .build()
                 .map_err(Self::store_err)?;
+            let index_update = self.auth_code_index_update(code, now).await?;
 
             let outcome = self
                 .client
                 .transact_write_items()
                 .transact_items(TransactWriteItem::builder().delete(tx_delete).build())
                 .transact_items(TransactWriteItem::builder().put(code_put).build())
+                .transact_items(TransactWriteItem::builder().update(index_update).build())
                 .send()
                 .await;
             let err = match outcome {
@@ -3201,8 +3303,10 @@ impl SessionRepository for DynamoRepository {
                 tx_reason,
                 Some(CONDITIONAL_CHECK_FAILED_CODE | TRANSACTION_CONFLICT_CODE)
             ) || code_reason == Some(TRANSACTION_CONFLICT_CODE)
+                || Self::cancellation_code(&err, 2) == Some(TRANSACTION_CONFLICT_CODE)
             {
-                // Lost (or collided in) a race on the transaction: re-read.
+                // Lost (or collided in) a race on the transaction, or collided
+                // with another approval by the same user: re-read.
                 continue;
             }
             if code_reason == Some(CONDITIONAL_CHECK_FAILED_CODE) {
@@ -3326,10 +3430,7 @@ impl SessionRepository for DynamoRepository {
                 .update_expression(
                     "SET consumed_at = :consumed, retain_until = :retain, #ttl = :ttl",
                 )
-                .condition_expression(
-                    "attribute_exists(pk) AND attribute_not_exists(consumed_at) \
-                     AND expires_at > :now",
-                )
+                .condition_expression(format!("{UNCONSUMED_CODE_CONDITION} AND expires_at > :now"))
                 .expression_attribute_names("#ttl", "ttl")
                 .expression_attribute_values(":consumed", AttributeValue::S(now.to_rfc3339()))
                 .expression_attribute_values(":retain", epoch_precise_attribute(retain_until))
@@ -3385,6 +3486,102 @@ impl SessionRepository for DynamoRepository {
             detail: format!(
                 "consume_authorization_code: still contested after {OAUTH21_CAS_MAX_ATTEMPTS} \
                  attempts"
+            ),
+        })
+    }
+
+    /// Strongly consistent read of the user's code index, then of each code
+    /// that the listing can want. A code is only ever consumed before it
+    /// expires, so the `expires_at` in the index rules out the others.
+    #[instrument(skip(self), fields(user_id))]
+    async fn list_authorization_codes(
+        &self,
+        user_id: &str,
+        since: Timestamp,
+    ) -> Result<Vec<AuthorizationCode>> {
+        let mut codes = Vec::new();
+        for (code_hash, expires_at) in self.get_auth_code_index(user_id).await? {
+            if expires_at <= since {
+                continue;
+            }
+            // Absent once cancelled or swept.
+            if let Some(code) = self.get_auth_code_item(&code_hash).await? {
+                if code.pending_since(since) {
+                    codes.push(code);
+                }
+            }
+        }
+        Ok(codes)
+    }
+
+    /// One `DeleteItem` (OA8), conditioned on the code existing and being
+    /// unconsumed. The index entry stays until it is outdated.
+    #[instrument(skip(self, code_hash))]
+    async fn cancel_authorization_code(&self, code_hash: &Secret<String>) -> Result<bool> {
+        use aws_sdk_dynamodb::operation::delete_item::DeleteItemError;
+        for attempt in 1..=OAUTH21_CAS_MAX_ATTEMPTS {
+            Self::oauth21_backoff(attempt).await;
+            let outcome = self
+                .client
+                .delete_item()
+                .table_name(&self.table_name)
+                .key("pk", AttributeValue::S(auth_code_pk(code_hash.expose())))
+                .key("sk", Self::auth_code_key())
+                .condition_expression(UNCONSUMED_CODE_CONDITION)
+                .send()
+                .await;
+            let Err(err) = outcome else { return Ok(true) };
+            match err.as_service_error() {
+                Some(DeleteItemError::ConditionalCheckFailedException(_)) => return Ok(false),
+                // The transaction that inserts the code is still settling.
+                Some(DeleteItemError::TransactionConflictException(_)) => {}
+                _ => return Err(Self::store_err(err)),
+            }
+        }
+        Err(Error::StoreError {
+            detail: format!(
+                "cancel_authorization_code: still contested after {OAUTH21_CAS_MAX_ATTEMPTS} \
+                 attempts"
+            ),
+        })
+    }
+
+    /// One `UpdateItem` (OA8), conditioned on the code existing, being
+    /// unconsumed, and still holding exactly `expected_scopes`.
+    #[instrument(skip(self, code_hash, expected_scopes, new_scopes))]
+    async fn update_authorization_code_scopes(
+        &self,
+        code_hash: &Secret<String>,
+        expected_scopes: &[String],
+        new_scopes: &[String],
+    ) -> Result<bool> {
+        use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
+        for attempt in 1..=OAUTH21_CAS_MAX_ATTEMPTS {
+            Self::oauth21_backoff(attempt).await;
+            let outcome = self
+                .client
+                .update_item()
+                .table_name(&self.table_name)
+                .key("pk", AttributeValue::S(auth_code_pk(code_hash.expose())))
+                .key("sk", Self::auth_code_key())
+                .update_expression("SET #scopes = :new")
+                .condition_expression(format!("{UNCONSUMED_CODE_CONDITION} AND #scopes = :scopes"))
+                .expression_attribute_names("#scopes", "scopes")
+                .expression_attribute_values(":new", scopes_attribute(new_scopes))
+                .expression_attribute_values(":scopes", scopes_attribute(expected_scopes))
+                .send()
+                .await;
+            let Err(err) = outcome else { return Ok(true) };
+            match err.as_service_error() {
+                Some(UpdateItemError::ConditionalCheckFailedException(_)) => return Ok(false),
+                Some(UpdateItemError::TransactionConflictException(_)) => {}
+                _ => return Err(Self::store_err(err)),
+            }
+        }
+        Err(Error::StoreError {
+            detail: format!(
+                "update_authorization_code_scopes: still contested after \
+                 {OAUTH21_CAS_MAX_ATTEMPTS} attempts"
             ),
         })
     }
@@ -5339,14 +5536,14 @@ mod tests {
         let _ = client.delete_table().table_name(table_name).send().await;
     }
 
-    /// The full OA1–OA6 OAuth 2.1 persistence suite against the DynamoDB
+    /// The full OA1–OA8 OAuth 2.1 persistence suite against the DynamoDB
     /// store, including the sweep-reclamation case: DynamoDB TTL is eventual,
     /// so `cleanup_expired_sessions` must reap expired `AUTH_TX#` /
     /// `AUTH_CODE#` items itself. Own table, so concurrent ignored runs and
     /// re-runs cannot collide.
     #[tokio::test]
     #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
-    async fn dynamo_oauth21_store_meets_oa1_through_oa6() {
+    async fn dynamo_oauth21_store_meets_oa1_through_oa8() {
         let table_name = "oidc-exchange-test-oauth21-conformance";
         let client = create_test_client().await;
         create_test_table(&client, table_name).await;
@@ -5360,6 +5557,68 @@ mod tests {
             "dynamo-oauth21-conformance",
         )
         .await;
+
+        // Clean up
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    /// A user's code index carries a `ttl` well past the last code it lists; an
+    /// approval drops the entries that no listing can want any more, and the
+    /// sweep leaves the item alone.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn the_code_index_is_pruned_and_expires() {
+        use oidc_exchange_test_utils::oauth21_contract as oauth;
+
+        let table_name = "oidc-exchange-test-oauth21-code-index";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let repo = DynamoRepository::new(
+            client.clone(),
+            table_name.to_string(),
+            TEST_REUSE_RETENTION_SECS,
+        );
+        let tag = "dynamo-code-index";
+        let user_id = oauth::fixture_oauth_user_id(tag);
+        let base = oauth::oauth21_base_instant();
+        let indexed = async || {
+            let mut index = repo.get_auth_code_index(&user_id).await.expect("index");
+            index.sort();
+            index
+        };
+        let entries = |codes: &[&AuthorizationCode]| {
+            let mut entries: Vec<_> = codes
+                .iter()
+                .map(|code| (code.code_hash.expose().clone(), code.expires_at))
+                .collect();
+            entries.sort();
+            entries
+        };
+
+        let first = oauth::approved_code(&repo, tag, "first", base).await;
+        let second =
+            oauth::approved_code(&repo, tag, "second", base + SignedDuration::from_mins(1)).await;
+        repo.cleanup_expired_sessions().await.expect("sweep");
+        assert_eq!(indexed().await, entries(&[&first, &second]));
+
+        let later = first.expires_at + AUTH_CODE_LOOKBACK_MAX;
+        let third = oauth::approved_code(&repo, tag, "third", later).await;
+        assert_eq!(indexed().await, entries(&[&second, &third]));
+
+        let item = client
+            .get_item()
+            .table_name(table_name)
+            .key("pk", AttributeValue::S(format!("USER#{user_id}")))
+            .key("sk", AttributeValue::S(AUTH_CODE_INDEX_SK.to_string()))
+            .send()
+            .await
+            .expect("get index")
+            .item
+            .expect("index item");
+        assert_eq!(
+            item["ttl"],
+            epoch_ttl_attribute(third.expires_at + AUTH_CODE_INDEX_RETENTION)
+        );
 
         // Clean up
         let _ = client.delete_table().table_name(table_name).send().await;

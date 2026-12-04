@@ -10,6 +10,7 @@ use crate::domain::{
     UserPage, UserPatch, UserStatus, DEFAULT_ADMIN_PAGE_SIZE, MAX_ADMIN_PAGE_SIZE,
 };
 use crate::error::{Error, Result};
+use crate::service::oauth21::ScopeHolder;
 use crate::service::{claims::find_reserved_claim_key, AppService};
 
 /// Most sessions `admin_list_user_sessions` returns.
@@ -28,7 +29,7 @@ const SESSIONS_REVOKED_DETAIL_KEY: &str = "sessions_revoked";
 const SESSION_KIND_DETAIL_KEY: &str = "session_kind";
 
 /// Attempts `admin_narrow_user_session_scopes` makes before reporting
-/// `Conflict` when concurrent rotations or narrowings keep winning the
+/// `Conflict` when concurrent redemptions, rotations or narrowings keep winning the
 /// compare-and-swap.
 pub const MAX_SCOPE_NARROWING_ATTEMPTS: usize = 5;
 
@@ -180,14 +181,17 @@ impl AppService {
             .find(|s| session_id_for_family(&s.family_id) == session_id))
     }
 
-    /// Revoke the one live session of `user_id` whose opaque id is
-    /// `session_id` (a refresh-token family, retirement records included).
+    /// Revoke the one session of `user_id` whose opaque id is `session_id`: a
+    /// live session (a refresh-token family, retirement records included), or
+    /// one that was approved and whose authorization code has not been
+    /// redeemed yet. Once this returns `Ok`, that code cannot open the
+    /// session, even if a client was redeeming it at the same moment
+    /// ([`Self::cancel_authorization_codes`]).
     ///
-    /// The id is resolved by `find_live_session`, so another user's id and a
-    /// malformed id are both `NotFound`. A concurrent revocation that wins
-    /// the race (`revoke_family` removes nothing) is also `NotFound`, and
-    /// emits nothing. On success emits the operator-attributed `SessionRevoked`
-    /// event with `detail.session_id`.
+    /// Another user's id and a malformed id are both `NotFound`, as is a
+    /// session that has already ended, including when a concurrent revocation
+    /// was first; none of them emits anything. On success emits the
+    /// operator-attributed `SessionRevoked` event with `detail.session_id`.
     pub async fn admin_revoke_user_session(
         &self,
         operator: &OperatorPrincipal,
@@ -195,17 +199,17 @@ impl AppService {
         session_id: &str,
     ) -> Result<()> {
         let user = self.load_live_user(user_id).await?;
-        let not_found = || Error::NotFound {
-            detail: format!("session not found: {}", session_id),
+        let cancelled = self
+            .cancel_authorization_codes(user_id, Some(session_id))
+            .await?;
+        let removed = match self.find_live_session(user_id, session_id).await? {
+            Some(session) => self.session_repo.revoke_family(&session.family_id).await?,
+            None => 0,
         };
-        let session = self
-            .find_live_session(user_id, session_id)
-            .await?
-            .ok_or_else(not_found)?;
-
-        let removed = self.session_repo.revoke_family(&session.family_id).await?;
-        if removed == 0 {
-            return Err(not_found());
+        if cancelled == 0 && removed == 0 {
+            return Err(Error::NotFound {
+                detail: format!("session not found: {}", session_id),
+            });
         }
 
         let mut event = attributed(
@@ -228,12 +232,18 @@ impl AppService {
         self.emit_admin_mutation_with_detail(event).await
     }
 
-    /// Revoke the live sessions of `user_id` and return how many were
-    /// removed: every family when `session_kind` is `None`, or only families
-    /// of that kind (preserving the other kind) when it is `Some`. The user
-    /// stays active. Emits the operator-attributed `AllSessionsRevoked` event
-    /// with `detail.sessions_revoked`, including when the count is zero, and
-    /// `detail.session_kind` when filtered.
+    /// Revoke the sessions of `user_id` and return how many: every family when
+    /// `session_kind` is `None`, or only families of that kind (preserving the
+    /// other kind) when it is `Some`. Unless the filter is `FirstParty`, this
+    /// includes sessions that were approved and whose authorization codes have
+    /// not been redeemed yet; they count too, and once this returns `Ok` none
+    /// of those codes can open a session. The user stays active, and what they
+    /// approve afterwards is unaffected. Emits the operator-attributed
+    /// `AllSessionsRevoked` event with `detail.sessions_revoked`, including
+    /// when the count is zero, and `detail.session_kind` when filtered.
+    ///
+    /// The count is one too high if a code being redeemed has its session
+    /// stored just between the two steps below, each of which then stops it.
     pub async fn admin_revoke_user_sessions(
         &self,
         operator: &OperatorPrincipal,
@@ -241,7 +251,14 @@ impl AppService {
         session_kind: Option<SessionKind>,
     ) -> Result<u64> {
         let user = self.load_live_user(user_id).await?;
-        let revoked = match session_kind {
+        // Every authorization code opens an `oauth_client` session.
+        let cancelled = match session_kind {
+            Some(SessionKind::FirstParty) => 0,
+            None | Some(SessionKind::OauthClient) => {
+                self.cancel_authorization_codes(user_id, None).await?
+            }
+        };
+        let removed = match session_kind {
             None => self.session_repo.revoke_all_user_sessions(user_id).await?,
             Some(kind) => {
                 self.session_repo
@@ -249,6 +266,7 @@ impl AppService {
                     .await?
             }
         };
+        let revoked = cancelled + removed;
 
         let mut event = attributed(
             SecurityEvent::AdminMutation {
@@ -277,22 +295,26 @@ impl AppService {
         Ok(revoked)
     }
 
-    /// Permanently narrow the granted scopes of one live `oauth_client`
-    /// session family of `user_id`, returning the updated summary.
+    /// Permanently narrow the granted scopes of one `oauth_client` session
+    /// family of `user_id`, returning the updated summary. The session is live,
+    /// or it was approved and its authorization code has not been redeemed yet
+    /// ([`SessionSummary::from_authorization_code`]); redemption then opens it
+    /// with the narrowed scopes.
     ///
     /// The requested scopes are validated (RFC 6749 §3.3, at most 64),
     /// deduplicated, and sorted before any store read. The session id is
-    /// resolved by `find_live_session` (`NotFound` when absent or
+    /// resolved by `find_scope_holder` (`NotFound` when absent or
     /// another user's); a `first_party` session or a scope not already
     /// granted is `InvalidRequest`. A request equal to the current scopes is
     /// an accepted no-op that writes and audits nothing. Otherwise the write
     /// is a compare-and-swap on the scopes the subset check ran against,
     /// retried (re-resolving and re-checking) up to
-    /// [`MAX_SCOPE_NARROWING_ATTEMPTS`] times when a concurrent rotation,
-    /// revocation, or narrowing wins; exhaustion is `Conflict`. On success
-    /// emits the operator-attributed `SessionScopesNarrowed` event. The write
-    /// is not rolled back if that mandatory emit then fails under enforce
-    /// durability — the fail-safe direction; a repeat is a no-op.
+    /// [`MAX_SCOPE_NARROWING_ATTEMPTS`] times when a concurrent redemption,
+    /// rotation, revocation, or narrowing wins; exhaustion is `Conflict`, and
+    /// means that nothing was narrowed. On success emits the
+    /// operator-attributed `SessionScopesNarrowed` event. The write is not
+    /// rolled back if that mandatory emit then fails under enforce durability —
+    /// the fail-safe direction; a repeat is a no-op.
     pub async fn admin_narrow_user_session_scopes(
         &self,
         operator: &OperatorPrincipal,
@@ -315,43 +337,56 @@ impl AppService {
         };
 
         for _ in 0..MAX_SCOPE_NARROWING_ATTEMPTS {
-            let live = self
-                .find_live_session(user_id, session_id)
+            let holder = self
+                .find_scope_holder(user_id, session_id)
                 .await?
                 .ok_or_else(not_found)?;
-            if live.session_kind != SessionKind::OauthClient {
+            let mut summary = match &holder {
+                ScopeHolder::Session(live) => SessionSummary::from_session(live, default_audience),
+                ScopeHolder::Code(code) => SessionSummary::from_authorization_code(code),
+            };
+            if summary.session_kind != SessionKind::OauthClient {
                 return Err(Error::InvalidRequest {
                     reason: "only oauth_client session scopes can be narrowed".to_string(),
                 });
             }
-            let current_scopes = live.scopes.clone();
-            if !scopes_subset(&new_scopes, &current_scopes) {
+            if !scopes_subset(&new_scopes, &summary.scopes) {
                 return Err(Error::InvalidRequest {
                     reason: "scopes can only be narrowed, not added".to_string(),
                 });
             }
-            if new_scopes == current_scopes {
-                return Ok(SessionSummary::from_session(&live, default_audience));
+            if new_scopes == summary.scopes {
+                return Ok(summary);
             }
 
-            let swapped = self
-                .session_repo
-                .update_session_scopes(
-                    &live.refresh_token_hash,
-                    &live.family_id,
-                    &current_scopes,
-                    &new_scopes,
-                )
-                .await?;
+            let swapped = match &holder {
+                ScopeHolder::Session(live) => {
+                    self.session_repo
+                        .update_session_scopes(
+                            &live.refresh_token_hash,
+                            &live.family_id,
+                            &summary.scopes,
+                            &new_scopes,
+                        )
+                        .await?
+                }
+                ScopeHolder::Code(code) => {
+                    self.session_repo
+                        .update_authorization_code_scopes(
+                            &code.code_hash,
+                            &summary.scopes,
+                            &new_scopes,
+                        )
+                        .await?
+                }
+            };
             if !swapped {
-                // A concurrent rotation, revocation, or narrowing won:
-                // re-resolve and re-check against what is stored now.
+                // A concurrent redemption, rotation, revocation, or narrowing
+                // won: re-resolve and re-check against what is stored now.
                 continue;
             }
 
-            let mut narrowed = live;
-            narrowed.scopes = new_scopes.clone();
-            let summary = SessionSummary::from_session(&narrowed, default_audience);
+            let current_scopes = std::mem::replace(&mut summary.scopes, new_scopes.clone());
             let removed_scopes: Vec<&String> = current_scopes
                 .iter()
                 .filter(|scope| !new_scopes.contains(scope))

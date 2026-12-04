@@ -236,10 +236,11 @@ pub struct SessionsRevokedResponse {
     pub sessions_revoked: u64,
 }
 
-/// `DELETE /internal/users/{id}/sessions/{sessionId}`: revoke one live session
-/// by the opaque id the list returned. `204`; `404` for an unknown or
-/// soft-deleted user, or an id that is not one of that user's live sessions.
-/// Access tokens already issued stay valid until they expire.
+/// `DELETE /internal/users/{id}/sessions/{sessionId}`: revoke one session by
+/// the opaque id that the list or `/approve` returned, cancelling its
+/// authorization code if that has not been redeemed. `204`; `404` for an
+/// unknown or soft-deleted user, or an id that names no such session of that
+/// user. Access tokens already issued stay valid until they expire.
 pub async fn revoke_user_session(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
@@ -265,7 +266,9 @@ pub struct RevokeUserSessionsQuery {
 const INVALID_SESSION_KIND_REASON: &str = "session_kind must be one of: first_party, oauth_client";
 
 /// `DELETE /internal/users/{id}/sessions[?session_kind=first_party|oauth_client]`:
-/// revoke every live session of the user, or only those of one kind.
+/// revoke every session of the user, or only those of one kind, cancelling
+/// authorization codes that have not been redeemed unless the kind is
+/// `first_party`.
 /// `200 { "sessions_revoked": n }`; the user stays active. The filter is
 /// validated before the user is looked up (`400 invalid_request` for any
 /// other value, including empty or repeated); `404` for an unknown or
@@ -297,9 +300,10 @@ pub async fn revoke_user_sessions(
 }
 
 /// `PATCH /internal/users/{id}/sessions/{session_id}/scopes`: permanently
-/// narrow a live `oauth_client` session's granted scopes. `200` with the
-/// updated `SessionSummary`; `404` for an unknown user or session; `400` for
-/// a `first_party` session, malformed or too many scopes, or any scope not
+/// narrow an `oauth_client` session's granted scopes, also before its
+/// authorization code has been redeemed. `200` with the updated
+/// `SessionSummary`; `404` for an unknown user or session; `400` for a
+/// `first_party` session, malformed or too many scopes, or any scope not
 /// already granted; `409` when concurrent changes exhaust the retry budget.
 /// A body equal to the current scopes is a `200` no-op.
 pub async fn narrow_user_session_scopes(

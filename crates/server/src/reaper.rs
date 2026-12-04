@@ -595,6 +595,31 @@ mod tests {
         {
             unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
         }
+        async fn single_use_exists(&self, _: &str) -> oidc_exchange_core::error::Result<bool> {
+            unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
+        }
+        async fn list_authorization_codes(
+            &self,
+            _: &str,
+            _: Timestamp,
+        ) -> oidc_exchange_core::error::Result<Vec<oidc_exchange_core::domain::AuthorizationCode>>
+        {
+            unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
+        }
+        async fn cancel_authorization_code(
+            &self,
+            _: &oidc_exchange_core::secret::Secret<String>,
+        ) -> oidc_exchange_core::error::Result<bool> {
+            unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
+        }
+        async fn update_authorization_code_scopes(
+            &self,
+            _: &oidc_exchange_core::secret::Secret<String>,
+            _: &[String],
+            _: &[String],
+        ) -> oidc_exchange_core::error::Result<bool> {
+            unreachable!("the reaper never touches OAuth 2.1 transactions or codes")
+        }
     }
 
     /// Negative space for the failure path: a sweep that errors is reported

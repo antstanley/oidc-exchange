@@ -1,10 +1,11 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 
 use async_trait::async_trait;
 use oidc_exchange_core::time::{SignedDuration, Timestamp};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 use oidc_exchange_core::config::DEFAULT_REFRESH_REUSE_RETENTION;
 use oidc_exchange_core::cursor::KeysetCursor;
@@ -68,6 +69,8 @@ pub struct MockRepository {
     /// unreachable during the `/revoke` presence-check read, distinct from
     /// `session_fail_mode` which only fires on the mutating revoke calls.
     session_lookup_fail_mode: Arc<Mutex<bool>>,
+    /// See [`Self::set_step_mode`].
+    step_mode: Arc<AtomicBool>,
     /// How long a retirement record stays readable after its rotation:
     /// `retired_at + reuse_retention_secs`, capped per record at the family's
     /// absolute `expires_at`. Mirrors what each persistent adapter computes
@@ -89,6 +92,7 @@ impl MockRepository {
             })),
             session_fail_mode: Arc::new(Mutex::new(false)),
             session_lookup_fail_mode: Arc::new(Mutex::new(false)),
+            step_mode: Arc::new(AtomicBool::new(false)),
             reuse_retention_secs: Self::default_reuse_retention_secs(),
         }
     }
@@ -217,6 +221,31 @@ impl MockRepository {
     }
 }
 
+impl MockRepository {
+    /// When on, the future of every port call is pending once before the call
+    /// touches any state. A test that polls two requests by hand can then
+    /// decide which of them makes the next store call, and so try every order
+    /// in which their calls can interleave.
+    pub fn set_step_mode(&self, on: bool) {
+        self.step_mode.store(on, Ordering::SeqCst);
+    }
+
+    async fn locked(&self) -> MutexGuard<'_, MockRepositoryState> {
+        if self.step_mode.load(Ordering::SeqCst) {
+            let mut stepped = false;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut stepped, true) {
+                    return Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
+        }
+        self.state.lock().await
+    }
+}
+
 impl Default for MockRepository {
     fn default() -> Self {
         Self::new()
@@ -226,7 +255,7 @@ impl Default for MockRepository {
 #[async_trait]
 impl UserRepository for MockRepository {
     async fn get_user_by_id(&self, user_id: &str) -> Result<Option<User>> {
-        let state = self.state.lock().await;
+        let state = self.locked().await;
         Ok(state.users.get(user_id).cloned())
     }
 
@@ -235,7 +264,7 @@ impl UserRepository for MockRepository {
         external_id: &str,
         provider: &str,
     ) -> Result<Option<User>> {
-        let state = self.state.lock().await;
+        let state = self.locked().await;
         Ok(state
             .users
             .values()
@@ -248,7 +277,7 @@ impl UserRepository for MockRepository {
     }
 
     async fn create_user(&self, new_user: &NewUser) -> Result<User> {
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
 
         // Mirror the durable backends' uniqueness constraint on the live
         // (provider, external_id) pair: a deleted user frees the slot, but a
@@ -288,7 +317,7 @@ impl UserRepository for MockRepository {
     }
 
     async fn update_user(&self, user_id: &str, patch: &UserPatch) -> Result<User> {
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
         let user = state
             .users
             .get_mut(user_id)
@@ -321,7 +350,7 @@ impl UserRepository for MockRepository {
     }
 
     async fn delete_user(&self, user_id: &str) -> Result<()> {
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
         let user = state
             .users
             .get_mut(user_id)
@@ -334,7 +363,7 @@ impl UserRepository for MockRepository {
     }
 
     async fn count_by_status(&self) -> Result<HashMap<String, u64>> {
-        let state = self.state.lock().await;
+        let state = self.locked().await;
         let mut counts: HashMap<String, u64> = HashMap::new();
         for user in state.users.values() {
             let status_str = match user.status {
@@ -359,7 +388,7 @@ impl UserRepository for MockRepository {
 
         let resume_after = cursor.map(KeysetCursor::decode).transpose()?;
 
-        let state = self.state.lock().await;
+        let state = self.locked().await;
         let mut users: Vec<User> = state.users.values().cloned().collect();
         users.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
 
@@ -419,7 +448,7 @@ impl SessionRepository for MockRepository {
             "store_refresh_token: refresh_token_hash must not be empty"
         );
 
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
         state
             .sessions
             .insert(session.refresh_token_hash.expose().clone(), session.clone());
@@ -435,7 +464,7 @@ impl SessionRepository for MockRepository {
                 detail: "mock session store lookup failure".into(),
             });
         }
-        let state = self.state.lock().await;
+        let state = self.locked().await;
         Ok(state.sessions.get(token_hash.expose()).cloned())
     }
 
@@ -445,7 +474,7 @@ impl SessionRepository for MockRepository {
     /// under one lock acquisition, so the answer can never straddle a
     /// concurrent rotation (SR1).
     async fn resolve_refresh_token(&self, token_hash: &str) -> Result<RefreshResolution> {
-        let state = self.state.lock().await;
+        let state = self.locked().await;
 
         if let Some(live) = state.sessions.get(token_hash) {
             return Ok(RefreshResolution::Live(live.clone()));
@@ -492,7 +521,7 @@ impl SessionRepository for MockRepository {
             "rotate_refresh_token: replacement must be a fresh generation"
         );
 
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
 
         // CAS condition: the named hash must still be a live generation whose
         // stored scopes still equal the replacement's (SR2: a concurrent
@@ -577,7 +606,7 @@ impl SessionRepository for MockRepository {
                 detail: "mock session store failure".into(),
             });
         }
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
         state.sessions.remove(token_hash);
         Ok(())
     }
@@ -595,7 +624,7 @@ impl SessionRepository for MockRepository {
             });
         }
 
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
 
         let live_before = state.sessions.len();
         state
@@ -618,7 +647,7 @@ impl SessionRepository for MockRepository {
         now: Timestamp,
         limit: usize,
     ) -> Result<Vec<Session>> {
-        let state = self.state.lock().await;
+        let state = self.locked().await;
         let mut live: Vec<Session> = state
             .sessions
             .values()
@@ -631,7 +660,7 @@ impl SessionRepository for MockRepository {
     }
 
     async fn count_active_sessions(&self) -> Result<u64> {
-        let state = self.state.lock().await;
+        let state = self.locked().await;
         let now = Timestamp::now();
         let count = state
             .sessions
@@ -650,7 +679,7 @@ impl SessionRepository for MockRepository {
                 detail: "mock session store failure".into(),
             });
         }
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
         // One live generation per family (or one pre-rotation row): live rows
         // removed are the sessions removed. Retirement records are not counted.
         let live_before = state.sessions.len();
@@ -672,7 +701,7 @@ impl SessionRepository for MockRepository {
                 detail: "mock session store failure".into(),
             });
         }
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
         let live_before = state.sessions.len();
         state
             .sessions
@@ -696,7 +725,7 @@ impl SessionRepository for MockRepository {
                 detail: "mock session store failure".into(),
             });
         }
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
         match state.sessions.get_mut(token_hash.expose()) {
             Some(session)
                 if session.family_id == family_id && session.scopes == expected_scopes =>
@@ -711,7 +740,7 @@ impl SessionRepository for MockRepository {
     /// Sweep both expired sessions and expired retirement records; the count
     /// covers both, mirroring the SQL adapters' two-table sweep.
     async fn cleanup_expired_sessions(&self) -> Result<u64> {
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
         let now = Timestamp::now();
 
         let sessions_before = state.sessions.len();
@@ -750,7 +779,7 @@ impl SessionRepository for MockRepository {
     async fn put_single_use(&self, key: &str, expires_at: Timestamp) -> Result<bool> {
         assert!(!key.is_empty(), "single-use key must be non-empty");
 
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
         // Expired-is-absent: a record whose expiry has passed never blocks a fresh claim.
         if state
             .single_use
@@ -766,12 +795,22 @@ impl SessionRepository for MockRepository {
     async fn take_single_use(&self, key: &str) -> Result<bool> {
         assert!(!key.is_empty(), "single-use key must be non-empty");
 
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
         match state.single_use.remove(key) {
             Some(expires_at) if expires_at > Timestamp::now() => Ok(true),
             // Absent, already-burned, and expired are indistinguishable: all report false.
             _ => Ok(false),
         }
+    }
+
+    async fn single_use_exists(&self, key: &str) -> Result<bool> {
+        assert!(!key.is_empty(), "single-use key must be non-empty");
+
+        let state = self.locked().await;
+        Ok(state
+            .single_use
+            .get(key)
+            .is_some_and(|expires_at| *expires_at > Timestamp::now()))
     }
 
     // OAuth 2.1 transactions and codes. Every method holds the one state
@@ -780,7 +819,7 @@ impl SessionRepository for MockRepository {
 
     async fn put_auth_transaction(&self, tx: &AuthTransaction) -> Result<()> {
         assert!(!tx.tx_id.is_empty(), "transaction id must be non-empty");
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
         if state.auth_transactions.contains_key(&tx.tx_id) {
             return Err(Error::StoreError {
                 detail: "auth transaction already exists".to_string(),
@@ -796,7 +835,7 @@ impl SessionRepository for MockRepository {
         upstream_state_hash: &Secret<String>,
         now: Timestamp,
     ) -> Result<Option<AuthTransaction>> {
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
         match state.auth_transactions.get_mut(tx_id) {
             Some(tx)
                 if tx.state == AuthTransactionState::PendingUpstream
@@ -820,7 +859,7 @@ impl SessionRepository for MockRepository {
         expires_at: Timestamp,
         now: Timestamp,
     ) -> Result<bool> {
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
         match state.auth_transactions.get_mut(tx_id) {
             Some(tx) if tx.state == AuthTransactionState::Exchanging && tx.expires_at > now => {
                 tx.state = AuthTransactionState::AwaitingConsent;
@@ -840,7 +879,7 @@ impl SessionRepository for MockRepository {
         tx_id: &str,
         now: Timestamp,
     ) -> Result<Option<AuthTransaction>> {
-        let state = self.state.lock().await;
+        let state = self.locked().await;
         Ok(state
             .auth_transactions
             .get(tx_id)
@@ -855,7 +894,7 @@ impl SessionRepository for MockRepository {
         code: &AuthorizationCode,
         now: Timestamp,
     ) -> Result<AuthTxDecisionResult> {
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
         if let Some(refusal) =
             decide_auth_transaction(&state.auth_transactions, tx_id, nonce_hash, now)
         {
@@ -883,7 +922,7 @@ impl SessionRepository for MockRepository {
         nonce_hash: &Secret<String>,
         now: Timestamp,
     ) -> Result<AuthTxDecisionResult> {
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
         if let Some(refusal) =
             decide_auth_transaction(&state.auth_transactions, tx_id, nonce_hash, now)
         {
@@ -897,7 +936,7 @@ impl SessionRepository for MockRepository {
     }
 
     async fn delete_auth_transaction(&self, tx_id: &str) -> Result<()> {
-        self.state.lock().await.auth_transactions.remove(tx_id);
+        self.locked().await.auth_transactions.remove(tx_id);
         Ok(())
     }
 
@@ -907,7 +946,7 @@ impl SessionRepository for MockRepository {
         now: Timestamp,
         retain_until: Timestamp,
     ) -> Result<AuthCodeConsumeResult> {
-        let mut state = self.state.lock().await;
+        let mut state = self.locked().await;
         let Some(code) = state.auth_codes.get_mut(code_hash.expose()) else {
             return Ok(AuthCodeConsumeResult::NotFoundOrExpired);
         };
@@ -925,6 +964,48 @@ impl SessionRepository for MockRepository {
                 scopes: code.scopes.clone(),
             }),
             _ => Ok(AuthCodeConsumeResult::NotFoundOrExpired),
+        }
+    }
+
+    async fn list_authorization_codes(
+        &self,
+        user_id: &str,
+        since: Timestamp,
+    ) -> Result<Vec<AuthorizationCode>> {
+        let state = self.locked().await;
+        Ok(state
+            .auth_codes
+            .values()
+            .filter(|code| code.user_id == user_id && code.pending_since(since))
+            .cloned()
+            .collect())
+    }
+
+    async fn cancel_authorization_code(&self, code_hash: &Secret<String>) -> Result<bool> {
+        let mut state = self.locked().await;
+        let unconsumed = state
+            .auth_codes
+            .get(code_hash.expose())
+            .is_some_and(|code| code.consumed_at.is_none());
+        if unconsumed {
+            state.auth_codes.remove(code_hash.expose());
+        }
+        Ok(unconsumed)
+    }
+
+    async fn update_authorization_code_scopes(
+        &self,
+        code_hash: &Secret<String>,
+        expected_scopes: &[String],
+        new_scopes: &[String],
+    ) -> Result<bool> {
+        let mut state = self.locked().await;
+        match state.auth_codes.get_mut(code_hash.expose()) {
+            Some(code) if code.consumed_at.is_none() && code.scopes == expected_scopes => {
+                code.scopes = new_scopes.to_vec();
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 }
@@ -1789,8 +1870,15 @@ pub mod single_use_conformance {
             .expect("claim before consume");
         assert!(claimed, "setup claim must succeed");
 
+        for _ in 0..2 {
+            let exists = repo.single_use_exists(&key).await.expect("exists");
+            assert!(exists, "looking at a live record must not burn it");
+        }
+
         let first_take = repo.take_single_use(&key).await.expect("first take");
         assert!(first_take, "taking a live record must report true");
+        let exists = repo.single_use_exists(&key).await.expect("exists");
+        assert!(!exists, "a burned record is gone");
 
         let second_take = repo.take_single_use(&key).await.expect("second take");
         assert!(
@@ -1798,6 +1886,8 @@ pub mod single_use_conformance {
             "an already-burned key must be indistinguishable from an absent one"
         );
 
+        let exists = repo.single_use_exists(&absent).await.expect("exists");
+        assert!(!exists, "a key that was never inserted has no record");
         let never_existed = repo.take_single_use(&absent).await.expect("absent take");
         assert!(
             !never_existed,
@@ -1820,6 +1910,9 @@ pub mod single_use_conformance {
         assert!(claimed, "setup claim must succeed");
 
         tokio::time::sleep(std::time::Duration::from_millis(EXPIRY_WAIT_MS)).await;
+
+        let exists = repo.single_use_exists(&key).await.expect("exists");
+        assert!(!exists, "an expired record counts as absent");
 
         let taken = repo.take_single_use(&key).await.expect("take after expiry");
         assert!(

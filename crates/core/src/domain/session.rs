@@ -1,6 +1,7 @@
 use crate::time::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
+use crate::domain::AuthorizationCode;
 use crate::secret::Secret;
 
 /// Prefix every session-family identifier carries (`fam_` + lowercase ULID).
@@ -313,6 +314,28 @@ impl SessionSummary {
             location: s.location.clone(),
             created_at: s.created_at,
             expires_at: s.expires_at,
+        }
+    }
+
+    /// Build the read model of the session `code` will open when its client
+    /// redeems it. No client has connected yet, so `user_agent`, `ip_address`
+    /// and `location` are `None`; `created_at` is the time of approval, and
+    /// `expires_at` the time by which the code must be redeemed. Redemption
+    /// sets all five.
+    pub fn from_authorization_code(code: &AuthorizationCode) -> Self {
+        Self {
+            id: session_id_for_family(&code.family_id),
+            provider: code.provider.clone(),
+            session_kind: SessionKind::OauthClient,
+            audience: code.resource.clone(),
+            client_id: Some(code.client_id.clone()),
+            client_name: Some(code.client_name.clone()),
+            scopes: code.scopes.clone(),
+            user_agent: None,
+            ip_address: None,
+            location: None,
+            created_at: code.created_at,
+            expires_at: code.expires_at,
         }
     }
 }
