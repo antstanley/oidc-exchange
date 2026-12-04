@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS oauth_auth_codes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_retain_until ON oauth_auth_codes (retain_until);
+CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_user_id ON oauth_auth_codes (user_id);
 "#;
 
 pub struct PostgresRepository {
@@ -1475,9 +1476,22 @@ impl SessionRepository for PostgresRepository {
         Ok(row.is_some())
     }
 
+    #[instrument(skip(self, key))]
+    async fn single_use_exists(&self, key: &str) -> Result<bool> {
+        assert!(!key.is_empty(), "single-use key must be non-empty");
+
+        let row = sqlx::query("SELECT 1 FROM single_use WHERE key = $1 AND expires_at > NOW()")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(Self::store_err)?;
+
+        Ok(row.is_some())
+    }
+
     // ------------------------------------------------------------------
     // OAuth 2.1 transactions and authorization codes (contract: the
-    // `SessionRepository` OA1–OA6 docs; conformance:
+    // `SessionRepository` OA1–OA8 docs; conformance:
     // `oidc_exchange_test_utils::oauth21_contract`). Every expiry check is
     // evaluated against the caller's `now` (OA2), never the database clock;
     // only the sweep in `cleanup_expired_sessions` reads `NOW()`.
@@ -1758,6 +1772,61 @@ impl SessionRepository for PostgresRepository {
             }
             _ => AuthCodeConsumeResult::NotFoundOrExpired,
         })
+    }
+
+    #[instrument(skip(self))]
+    async fn list_authorization_codes(
+        &self,
+        user_id: &str,
+        since: Timestamp,
+    ) -> Result<Vec<AuthorizationCode>> {
+        let rows = sqlx::query(
+            "SELECT * FROM oauth_auth_codes \
+             WHERE user_id = $1 AND COALESCE(consumed_at, expires_at) > $2",
+        )
+        .bind(user_id)
+        .bind(since.to_sqlx())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::store_err)?;
+        rows.iter().map(row_to_auth_code).collect()
+    }
+
+    /// Single conditional `DELETE` (OA8). Against a concurrent consumption,
+    /// whichever takes the row lock second re-evaluates its `WHERE` on the
+    /// result of the first and matches nothing.
+    #[instrument(skip(self, code_hash))]
+    async fn cancel_authorization_code(&self, code_hash: &Secret<String>) -> Result<bool> {
+        let deleted = sqlx::query(
+            "DELETE FROM oauth_auth_codes WHERE code_hash = $1 AND consumed_at IS NULL",
+        )
+        .bind(code_hash.expose())
+        .execute(&self.pool)
+        .await
+        .map_err(Self::store_err)?;
+        Ok(deleted.rows_affected() == 1)
+    }
+
+    /// Single conditional `UPDATE` (OA8), serialized against a concurrent
+    /// consumption by the row lock like [`Self::cancel_authorization_code`].
+    #[instrument(skip(self, code_hash, expected_scopes, new_scopes))]
+    async fn update_authorization_code_scopes(
+        &self,
+        code_hash: &Secret<String>,
+        expected_scopes: &[String],
+        new_scopes: &[String],
+    ) -> Result<bool> {
+        let updated = sqlx::query(
+            "UPDATE oauth_auth_codes SET scopes = $1 \
+             WHERE code_hash = $2 AND consumed_at IS NULL AND scopes = $3",
+        )
+        .bind(scopes_to_jsonb(new_scopes))
+        .bind(code_hash.expose())
+        .bind(scopes_to_jsonb(expected_scopes))
+        .execute(&self.pool)
+        .await
+        .map_err(Self::store_err)?;
+        Ok(updated.rows_affected() == 1)
     }
 }
 
@@ -2904,7 +2973,7 @@ mod tests {
         session_contract::assert_full_conformance(&repo, tag).await;
     }
 
-    /// The full OA1–OA6 shared OAuth 2.1 suite against the Postgres store,
+    /// The full OA1–OA8 shared OAuth 2.1 suite against the Postgres store,
     /// including sweep reclamation by `cleanup_expired_sessions`. The OAuth
     /// tables carry no foreign key to `users`, so no fixture users are
     /// seeded. The isolated schema is recreated per run, so the suite's
@@ -2912,7 +2981,7 @@ mod tests {
     /// run's.
     #[tokio::test]
     #[ignore] // Requires a live Postgres: see `test_database_url`.
-    async fn postgres_oauth21_store_meets_oa1_through_oa6() {
+    async fn postgres_oauth21_store_meets_oa1_through_oa8() {
         let repo = create_isolated_schema_repo("oidc_pg_oauth21_conformance").await;
         oidc_exchange_test_utils::oauth21_contract::assert_full_oauth21_conformance(
             &repo,

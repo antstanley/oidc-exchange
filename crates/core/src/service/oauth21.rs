@@ -35,6 +35,7 @@ use crate::domain::{
     SessionLocation, TokenResponse, UserStatus, MAX_DENY_ERROR_DESCRIPTION_LEN,
 };
 use crate::error::{Error, Result};
+use crate::ports::repository::AUTH_CODE_LOOKBACK_MAX;
 use crate::ports::IdentityProvider;
 use crate::secret::Secret;
 use crate::service::assertion::{AssertionBindError, AssertionContext, AssertionRejection};
@@ -92,15 +93,46 @@ const ERR_ACCESS_DENIED: &str = "access_denied";
 const ERR_SERVER_ERROR: &str = "server_error";
 const ERR_TEMPORARILY_UNAVAILABLE: &str = "temporarily_unavailable";
 
-/// Namespace of the single-use marker a code replay leaves for the family
-/// the code issued ([`code_replay_marker_key`]).
-const CODE_REPLAY_MARKER_PREFIX: &str = "oauth_code_replay:";
+/// Namespace of the redemption marker ([`code_redemption_marker_key`]). The
+/// spelling is from when only a replay could claim the marker against a
+/// redemption. It stays, so that instances of different versions share the
+/// marker.
+const CODE_REDEMPTION_MARKER_PREFIX: &str = "oauth_code_replay:";
 
-/// The single-use key under which a replayed authorization code marks the
-/// session family it issued as revoked-on-arrival. See
-/// [`AppService::oauth_exchange_code`] for the protocol.
-pub fn code_replay_marker_key(family_id: &str) -> String {
-    format!("{CODE_REPLAY_MARKER_PREFIX}{family_id}")
+/// Longest a redemption may take from consuming its code to claiming the
+/// redemption marker; one that took longer is refused. It is a constant, and
+/// not `server.request_timeout`, because the process that revokes has to know
+/// it too and may be configured differently.
+const CODE_REDEMPTION_LIMIT: SignedDuration = SignedDuration::from_mins(1);
+
+/// How far back a revocation looks for codes that may still open a session:
+/// [`CODE_REDEMPTION_LIMIT`], and as much again for instances whose clocks
+/// differ.
+const CODE_LOOKBACK: SignedDuration = SignedDuration::from_mins(2);
+const _: () = assert!(CODE_LOOKBACK.as_secs() < AUTH_CODE_LOOKBACK_MAX.as_secs());
+
+/// How long a redemption marker is kept. Longer than [`CODE_LOOKBACK`], because
+/// for a code that a revocation still looks at, a missing marker means that the
+/// redemption is running.
+const CODE_REDEMPTION_MARKER_LIFETIME: SignedDuration = SignedDuration::from_mins(4);
+
+/// The single-use key that decides what becomes of a consumed authorization
+/// code, per session family. The redemption claims it once its session is
+/// stored; a replay or a revocation claims it to stop the redemption. Whoever
+/// is first wins. See [`AppService::oauth_exchange_code`] for the protocol.
+pub fn code_redemption_marker_key(family_id: &str) -> String {
+    format!("{CODE_REDEMPTION_MARKER_PREFIX}{family_id}")
+}
+
+/// Where the granted scopes of a `ses_…` id are stored at the moment
+/// ([`AppService::find_scope_holder`]).
+pub(crate) enum ScopeHolder {
+    /// The session is live.
+    Session(Session),
+    /// The session is approved but not stored yet. If the code is consumed, a
+    /// redemption is about to store the session: the code can no longer be
+    /// narrowed, and looking again finds the session.
+    Code(AuthorizationCode),
 }
 
 /// Fixed reason for every redeem-time refusal; the client sees only the
@@ -1195,15 +1227,21 @@ impl AppService {
     /// it issued and emits `OauthCodeReplayDetected`. Every refusal of a
     /// presented code is the same `InvalidGrant`.
     ///
-    /// Replay revocation holds even when the replay races the first
-    /// redemption between its consume and its session store. Both sides
-    /// write the family's single-use replay marker
-    /// ([`code_replay_marker_key`]) and then act: the replay marks, then
-    /// revokes the family; the redemption stores the session, then tries to
-    /// claim the marker and revokes its own session if the claim fails.
-    /// Whichever order the two interleave in, either the replay's revocation
-    /// runs after the store (and removes the session) or its mark precedes
-    /// the redemption's claim (and the redemption removes it).
+    /// A replay, or a revocation by an operator
+    /// ([`Self::cancel_authorization_codes`]), holds even when it races the
+    /// redemption between its consume and its session store. Both sides write
+    /// the family's single-use redemption marker
+    /// ([`code_redemption_marker_key`]) and then act: the other side marks,
+    /// then revokes the family; the redemption stores the session, then tries
+    /// to claim the marker and revokes its own session if the claim fails.
+    /// Whichever order the two interleave in, either the other side's
+    /// revocation runs after the store (and removes the session) or its mark
+    /// precedes the redemption's claim (and the redemption removes it).
+    ///
+    /// From the claim on, the session can be revoked or narrowed like any
+    /// other. The redemption reads it back after signing, so that what it
+    /// returns is never from before a revocation or narrowing that has
+    /// already returned.
     pub async fn oauth_exchange_code(
         &self,
         request: OAuthCodeExchangeRequest,
@@ -1261,8 +1299,8 @@ impl AppService {
                 // already marked the family.
                 self.session_repo
                     .put_single_use(
-                        &code_replay_marker_key(&family_id),
-                        self.code_replay_marker_deadline(now),
+                        &code_redemption_marker_key(&family_id),
+                        saturating_add(now, CODE_REDEMPTION_MARKER_LIFETIME),
                     )
                     .await?;
                 // Revoke before auditing so an enforce-mode audit failure
@@ -1303,6 +1341,7 @@ impl AppService {
             && auth_code.redirect_uri == request.redirect_uri
             && auth_code.resource == request.resource)
         {
+            self.end_redemption(&auth_code, now).await?;
             return self
                 .refuse_code(
                     Some(auth_code.user_id.clone()),
@@ -1316,6 +1355,7 @@ impl AppService {
         let user = match self.user_repo.get_user_by_id(&auth_code.user_id).await? {
             Some(user) if user.status != UserStatus::Deleted => user,
             _ => {
+                self.end_redemption(&auth_code, now).await?;
                 return self
                     .refuse_code(
                         Some(auth_code.user_id.clone()),
@@ -1326,6 +1366,7 @@ impl AppService {
             }
         };
         if user.status == UserStatus::Suspended {
+            self.end_redemption(&auth_code, now).await?;
             self.emit_security_event(
                 SecurityEvent::PrincipalSuspended,
                 AuditOutcome::Failure(AuditFailure::PrincipalSuspended),
@@ -1340,7 +1381,7 @@ impl AppService {
 
         // ---- 5. Store the generation-0 oauth_client session ----
         let refresh_token = mint_secret();
-        let session = Session {
+        let mut session = Session {
             user_id: user.id.clone(),
             refresh_token_hash: Secret::new(hex::encode(Sha256::digest(
                 refresh_token.expose().as_bytes(),
@@ -1366,20 +1407,25 @@ impl AppService {
         };
         self.session_repo.store_refresh_token(&session).await?;
 
-        // A replay that arrived after this request consumed the code but
-        // before the store above revoked a family that did not exist yet. It
-        // left the marker first, so claiming the marker here fails exactly
-        // when that happened: the session just stored is the replayed one
-        // and must not survive. (Winning the claim is harmless: a replay
+        // A replay or revocation that arrived after this request consumed the
+        // code but before the store above revoked a family that did not exist
+        // yet. It left the marker first, so claiming the marker here fails
+        // exactly when that happened: the session just stored must not
+        // survive. (Winning the claim is harmless: a replay or revocation
         // from now on finds the session stored and revokes it itself.)
-        let unreplayed = self
+        //
+        // A revocation stops looking at a consumed code after CODE_LOOKBACK,
+        // so a redemption that was held up for long (a slow store, a suspended
+        // process) may have been missed by one and must not go on either.
+        let undisturbed = self
             .session_repo
             .put_single_use(
-                &code_replay_marker_key(&session.family_id),
-                self.code_replay_marker_deadline(now),
+                &code_redemption_marker_key(&session.family_id),
+                saturating_add(now, CODE_REDEMPTION_MARKER_LIFETIME),
             )
             .await?;
-        if !unreplayed {
+        let in_time = Timestamp::now() <= saturating_add(now, CODE_REDEMPTION_LIMIT);
+        if !(undisturbed && in_time) {
             self.session_repo.revoke_family(&session.family_id).await?;
             return self
                 .refuse_code(
@@ -1391,25 +1437,51 @@ impl AppService {
         }
 
         // ---- 6. Sign ----
-        let effective_scopes: Vec<String> = auth_code
-            .scopes
-            .iter()
-            .filter(|scope| resource.scopes.contains(scope))
-            .cloned()
-            .collect();
-        let (access_token, expires_in) = match self
-            .build_access_token(&user, &session, &effective_scopes)
-            .await
-        {
-            Ok(minted) => minted,
-            Err(error) => {
-                self.session_repo.revoke_family(&session.family_id).await?;
-                return Err(error);
+        let (access_token, expires_in, effective_scopes) = loop {
+            let effective_scopes: Vec<String> = session
+                .scopes
+                .iter()
+                .filter(|scope| resource.scopes.contains(scope))
+                .cloned()
+                .collect();
+            let (access_token, expires_in) = match self
+                .build_access_token(&user, &session, &effective_scopes)
+                .await
+            {
+                Ok(minted) => minted,
+                Err(error) => {
+                    self.session_repo.revoke_family(&session.family_id).await?;
+                    return Err(error);
+                }
+            };
+            // The session may have been revoked or narrowed since it was
+            // stored. Reading it back after signing means that a token which
+            // is returned was signed before any such change.
+            match self
+                .session_repo
+                .get_session_by_refresh_token(&session.refresh_token_hash)
+                .await?
+            {
+                Some(stored) if stored.scopes == session.scopes => {
+                    break (access_token, expires_in, effective_scopes)
+                }
+                // Narrowed: drop the token and sign again. Stored scopes only
+                // ever shrink, so this ends.
+                Some(stored) => session.scopes = stored.scopes,
+                None => {
+                    return self
+                        .refuse_code(
+                            Some(auth_code.user_id.clone()),
+                            Some(auth_code.provider.clone()),
+                            &request,
+                        )
+                        .await;
+                }
             }
         };
 
         // ---- 7. Audit ----
-        let mut detail = oauth_detail(&auth_code.client_id, &auth_code.resource, &auth_code.scopes);
+        let mut detail = oauth_detail(&auth_code.client_id, &auth_code.resource, &session.scopes);
         detail.insert(
             DETAIL_SESSION_ID.to_string(),
             Value::from(session_id_for_family(&auth_code.family_id)),
@@ -1440,17 +1512,134 @@ impl AppService {
         })
     }
 
-    /// How long a code-replay marker must outlive `now`: long enough to cover
-    /// any redemption of the same code still in flight — the code's own
-    /// redemption window, and never less than one request's lifetime.
-    fn code_replay_marker_deadline(&self, now: Timestamp) -> Timestamp {
-        deadline_after(
-            now,
-            self.config
-                .oauth21
-                .auth_code_ttl
-                .max(self.config.server.request_timeout),
-        )
+    /// Record that the redemption of `code` ended without opening a session,
+    /// so that a revocation or narrowing reports nothing left to act on.
+    async fn end_redemption(&self, code: &AuthorizationCode, now: Timestamp) -> Result<()> {
+        self.session_repo
+            .put_single_use(
+                &code_redemption_marker_key(&code.family_id),
+                saturating_add(now, CODE_REDEMPTION_MARKER_LIFETIME),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The codes of `user_id` that may still open a session, whether or not
+    /// they have been consumed: all of them, or only the one behind
+    /// `session_id`. Empty when `oauth21` is disabled, because then no code
+    /// can be redeemed and the store may have no place for them.
+    async fn pending_authorization_codes(
+        &self,
+        user_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<Vec<AuthorizationCode>> {
+        if !self.config.oauth21.enabled {
+            return Ok(Vec::new());
+        }
+        let since = saturating_add(Timestamp::now(), -CODE_LOOKBACK);
+        let mut codes = self
+            .session_repo
+            .list_authorization_codes(user_id, since)
+            .await?;
+        codes.retain(|code| {
+            session_id.is_none_or(|id| session_id_for_family(&code.family_id) == id)
+        });
+        Ok(codes)
+    }
+
+    /// Stop approved codes of `user_id` from opening a session: all of them,
+    /// or only the one behind `session_id`. Returns how many sessions that
+    /// prevented. A code approved after this call has returned is unaffected.
+    ///
+    /// Revoke the stored sessions **after** this call. A redemption that
+    /// claimed its marker first is left to finish here, and has stored its
+    /// session by then.
+    pub(crate) async fn cancel_authorization_codes(
+        &self,
+        user_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<u64> {
+        let now = Timestamp::now();
+        let mut cancelled = 0;
+        let mut codes = self
+            .pending_authorization_codes(user_id, session_id)
+            .await?;
+
+        let mut lost_race = false;
+        for code in codes.iter().filter(|code| code.consumed_at.is_none()) {
+            if self
+                .session_repo
+                .cancel_authorization_code(&code.code_hash)
+                .await?
+            {
+                // An expired code is deleted too, because an instance whose
+                // clock runs behind could still accept it, but it was not
+                // about to open a session.
+                cancelled += u64::from(code.expires_at > now);
+            } else {
+                lost_race = true;
+            }
+        }
+        if lost_race {
+            // Redeemed, or cancelled by another call, since it was listed.
+            codes = self
+                .pending_authorization_codes(user_id, session_id)
+                .await?;
+        }
+
+        for code in codes.iter().filter(|code| code.consumed_at.is_some()) {
+            let stopped = self
+                .session_repo
+                .put_single_use(
+                    &code_redemption_marker_key(&code.family_id),
+                    saturating_add(now, CODE_REDEMPTION_MARKER_LIFETIME),
+                )
+                .await?;
+            if stopped {
+                // The redemption will find the marker and remove the session
+                // itself. Removing it here as well keeps it from being counted
+                // again with the stored sessions.
+                self.session_repo.revoke_family(&code.family_id).await?;
+                cancelled += 1;
+            }
+        }
+        Ok(cancelled)
+    }
+
+    /// What narrowing the scopes of `session_id` has to write to, or `None`
+    /// when the id names neither a live session of `user_id` nor one that an
+    /// approved code can still open.
+    pub(crate) async fn find_scope_holder(
+        &self,
+        user_id: &str,
+        session_id: &str,
+    ) -> Result<Option<ScopeHolder>> {
+        let mut being_redeemed = None;
+        if let Some(code) = self
+            .pending_authorization_codes(user_id, Some(session_id))
+            .await?
+            .pop()
+        {
+            if code.consumed_at.is_none() {
+                if code.expires_at > Timestamp::now() {
+                    return Ok(Some(ScopeHolder::Code(code)));
+                }
+            } else if !self
+                .session_repo
+                .single_use_exists(&code_redemption_marker_key(&code.family_id))
+                .await?
+            {
+                being_redeemed = Some(code);
+            }
+        }
+        // The marker is read before the session is looked up. Once it exists,
+        // the redemption has stored its session, so not finding that session
+        // means that it has ended.
+        Ok(self
+            .find_live_session(user_id, session_id)
+            .await?
+            .map(ScopeHolder::Session)
+            .or(being_redeemed.map(ScopeHolder::Code)))
     }
 
     /// Audit `AuthenticationFailed` and refuse a presented code with the one

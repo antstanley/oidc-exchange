@@ -69,6 +69,12 @@
       "pk": "SINGLEUSE#<namespaced digest>",
       "sk": "SINGLEUSE"
     },
+    "single_use_exists": {
+      "operation": "GetItem (consistent)",
+      "description": "Whether a live record holds the key, decided from the item's expires_at. Writes nothing.",
+      "pk": "SINGLEUSE#<namespaced digest>",
+      "sk": "SINGLEUSE"
+    },
     "put_auth_transaction": {
       "operation": "PutItem (conditioned)",
       "description": "Insert-only: conditioned on attribute_not_exists(pk), so an existing row under the same tx_id (live or expired but not yet reaped) is never overwritten and the call fails with StoreError. Writes numeric expires_at and ttl (epoch seconds). No GSI keys: embedding tx_id in the upstream state keeps every lookup a strongly consistent primary-key operation.",
@@ -94,8 +100,8 @@
       "sk": "AUTH_TX"
     },
     "approve_auth_transaction": {
-      "operation": "GetItem (consistent) + TransactWriteItems (Delete + Put)",
-      "description": "Strongly consistent GetItem classifies absent / expired / wrong state (NotFoundOrExpired) and a constant-time nonce_hash mismatch (NonceMismatch) with nothing written. Otherwise one TransactWriteItems: Delete of AUTH_TX#<tx_id> conditioned on state = awaiting_consent AND nonce_hash = :nonce AND expires_at > :now, plus Put of AUTH_CODE#<code_hash> conditioned on attribute_not_exists(pk). A cancellation on the Delete (ConditionalCheckFailed or TransactionConflict) is re-classified by a fresh consistent read (a concurrent loser observes NotFoundOrExpired); a cancellation on the Put alone is an existing code_hash and fails with StoreError, applying neither effect. Bounded retries.",
+      "operation": "GetItem (consistent) x2 + TransactWriteItems (Delete + Put + Update)",
+      "description": "Strongly consistent GetItem classifies absent / expired / wrong state (NotFoundOrExpired) and a constant-time nonce_hash mismatch (NonceMismatch) with nothing written. Otherwise one TransactWriteItems: Delete of AUTH_TX#<tx_id> conditioned on state = awaiting_consent AND nonce_hash = :nonce AND expires_at > :now, plus Put of AUTH_CODE#<code_hash> conditioned on attribute_not_exists(pk), plus Update of USER#<user_id> / AUTH_CODES adding the code to its user's index, setting the index's ttl, and removing up to 50 entries (found by a consistent GetItem) that expired more than 1 hour ago. A cancellation on the Delete (ConditionalCheckFailed or TransactionConflict), or a TransactionConflict on the Update (the same user approving twice at once), is re-classified by a fresh consistent read (a concurrent loser observes NotFoundOrExpired); a cancellation on the Put alone is an existing code_hash and fails with StoreError, applying neither effect. Bounded retries.",
       "pk": "AUTH_TX#<tx_id>",
       "sk": "AUTH_TX"
     },
@@ -114,6 +120,24 @@
     "consume_authorization_code": {
       "operation": "UpdateItem (conditioned, ReturnValues=ALL_NEW) + GetItem (consistent) on refusal",
       "description": "SET consumed_at = :now (ISO 8601), retain_until and ttl = :retain (epoch seconds), conditioned on attribute_exists(pk) AND attribute_not_exists(consumed_at) AND expires_at > :now; returns Consumed with the row as it now stands. On ConditionalCheckFailedException a strongly consistent GetItem classifies: consumed_at present and retain_until > now is AlreadyConsumed (family_id, user_id, client_id, resource, scopes); absent, unconsumed past expires_at, or consumed past retain_until is NotFoundOrExpired. Nothing is written on refusal.",
+      "pk": "AUTH_CODE#<code_hash>",
+      "sk": "AUTH_CODE"
+    },
+    "list_authorization_codes": {
+      "operation": "GetItem (consistent) + GetItem (consistent) per code",
+      "description": "Reads the user's code index, then each code in it whose expires_at is after since. Returns the unconsumed ones that expire after since and the consumed ones with consumed_at after since; an index entry whose code is gone is skipped.",
+      "pk": "USER#<user_id>",
+      "sk": "AUTH_CODES"
+    },
+    "cancel_authorization_code": {
+      "operation": "DeleteItem (conditioned)",
+      "description": "Conditioned on attribute_exists(pk) AND attribute_not_exists(consumed_at). A ConditionalCheckFailedException maps to Ok(false); a TransactionConflictException is retried (bounded). The index entry is left in place.",
+      "pk": "AUTH_CODE#<code_hash>",
+      "sk": "AUTH_CODE"
+    },
+    "update_authorization_code_scopes": {
+      "operation": "UpdateItem (conditioned)",
+      "description": "SET scopes = :new, conditioned on attribute_exists(pk) AND attribute_not_exists(consumed_at) AND scopes = :expected. A ConditionalCheckFailedException maps to Ok(false) and writes nothing; a TransactionConflictException is retried (bounded).",
       "pk": "AUTH_CODE#<code_hash>",
       "sk": "AUTH_CODE"
     },
@@ -226,6 +250,15 @@
         "consumed_at": "S (ISO 8601; absent until first redemption)",
         "retain_until": "N (epoch seconds; reap deadline, extended on redemption)",
         "ttl": "N (epoch seconds, DynamoDB TTL; tracks retain_until)"
+      }
+    },
+    "AuthorizationCodeIndex": {
+      "pk": "USER#<user_id>",
+      "sk": "AUTH_CODES",
+      "description": "The user's recent authorization codes, written in the transaction that stores each code, so that revoking the user's sessions finds codes that have not been redeemed. No GSI keys. Absent for codes approved by a version that did not write it.",
+      "attributes": {
+        "<code_hash>": "N (epoch seconds; the code's expires_at; one attribute per code)",
+        "ttl": "N (epoch seconds, DynamoDB TTL; 24 hours after the last code expires)"
       }
     }
   }

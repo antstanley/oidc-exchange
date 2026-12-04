@@ -85,6 +85,10 @@ with `detail.sessions_revoked` (and `detail.session_kind` when filtered by the o
 `SessionScopesNarrowed` (`Notice`) for the subject user id with `detail.session_id`,
 `detail.audience`, optional `detail.client_id`, `detail.previous_scopes`, `detail.new_scopes`, and
 `detail.removed_scopes`. None of those `detail` maps ever holds a token, hash, or family id.
+A session whose authorization code has not been redeemed is revoked or narrowed with the same events:
+`SessionRevoked` when its code is cancelled, one more in `detail.sessions_revoked` of a bulk
+revocation, and `SessionScopesNarrowed` when the scopes of its code are narrowed. A client that then
+presents the cancelled code causes an ordinary `AuthenticationFailed`, not `OauthCodeReplayDetected`.
 CIMD fetch and validation refusals emit `SecurityEvent::CimdFetchRejected { reason }` (`AuditEventType::CimdFetchRejected`, `AuditSeverity::Warning`, `AuditOutcome::Failure(AuditFailure::CimdFetchRejected)`) on the mandatory channel with `detail.reason` carrying the fixed `CimdRejectionReason` value and `detail.client_id` carrying the sanitised, 256-character-bounded `client_id`. Response bodies and resolved internal IP addresses are never written to `detail`. As with `ThrottleExceeded`, an enforce-mode audit-sink failure is recorded through the durability contract without replacing the terminal `400 invalid_client` response or allowing the blocked client.
 
 The OAuth 2.1 flows emit five mandatory-channel security events (`audit.durability`-governed, never threshold-filtered):

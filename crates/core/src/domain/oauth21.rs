@@ -311,6 +311,15 @@ pub struct AuthorizationCode {
     pub retain_until: Timestamp,
 }
 
+impl AuthorizationCode {
+    /// Whether `SessionRepository::list_authorization_codes` returns this code
+    /// for `since`: it can still be redeemed, or was consumed, after `since`.
+    #[must_use]
+    pub fn pending_since(&self, since: Timestamp) -> bool {
+        self.consumed_at.unwrap_or(self.expires_at) > since
+    }
+}
+
 impl std::fmt::Debug for AuthorizationCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthorizationCode")

@@ -5,6 +5,8 @@
 
 use oidc_exchange_core::time::{SignedDuration, Timestamp};
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -15,15 +17,15 @@ use oidc_exchange_core::config::{Config, RawConfig};
 use oidc_exchange_core::domain::{
     is_valid_session_id, oauth21_digest, session_id_for_family, AccessTokenClaims, AuditEvent,
     AuditEventType, AuditFailure, AuditOutcome, AuditSeverity, AuthCodeConsumeResult,
-    AuthTransactionState, IdentityClaims, NewUser, OAuthApproveRequest, OAuthApproveResponse,
-    OAuthDenyError, OAuthDenyRequest, OperatorAuthMechanism, OperatorPrincipal, SessionKind,
-    UserPatch, UserStatus,
+    AuthTransactionState, IdentityClaims, NarrowSessionScopesRequest, NewUser, OAuthApproveRequest,
+    OAuthApproveResponse, OAuthDenyError, OAuthDenyRequest, OperatorAuthMechanism,
+    OperatorPrincipal, SessionKind, TokenResponse, UserPatch, UserStatus,
 };
 use oidc_exchange_core::error::Error;
-use oidc_exchange_core::ports::{IdentityProvider, SessionRepository, UserRepository};
+use oidc_exchange_core::ports::{IdentityProvider, KeyManager, SessionRepository, UserRepository};
 use oidc_exchange_core::secret::Secret;
 use oidc_exchange_core::service::oauth21::{
-    code_replay_marker_key, parse_query, AuthorizeOutcome, AuthorizeRequest, CallbackOutcome,
+    code_redemption_marker_key, parse_query, AuthorizeOutcome, AuthorizeRequest, CallbackOutcome,
     CallbackRequest, ConsentRedirect, OAuthCodeExchangeRequest,
 };
 use oidc_exchange_core::service::refresh::RefreshRequest;
@@ -108,6 +110,10 @@ impl Harness {
     }
 
     fn over(config: Config, repo: MockRepository) -> Self {
+        Self::with_keys(config, repo, Box::new(MockKeyManager::new()))
+    }
+
+    fn with_keys(config: Config, repo: MockRepository, keys: Box<dyn KeyManager>) -> Self {
         let provider = MockIdentityProvider::new(PROVIDER);
         let resolver =
             MockClientResolver::new().with_client(mock_resolved_client(CLIENT_ID, &[REDIRECT_URI]));
@@ -118,7 +124,7 @@ impl Harness {
         let service = AppService::new(
             Box::new(repo.clone()),
             Box::new(repo.clone()),
-            Box::new(MockKeyManager::new()),
+            keys,
             Box::new(audit.clone()),
             Box::new(MockUserSync::new()),
             Box::new(limiter.clone()),
@@ -1444,7 +1450,7 @@ async fn replay_before_the_first_session_is_stored_marks_the_family() {
 
     let marker = h
         .repo
-        .get_single_use_record(&code_replay_marker_key(&family_id))
+        .get_single_use_record(&code_redemption_marker_key(&family_id))
         .await
         .expect("the replay marks the family before revoking it");
     assert!(marker.expires_at > now);
@@ -1464,7 +1470,7 @@ async fn redemption_of_a_family_marked_by_a_replay_stores_no_surviving_session()
     assert!(h
         .repo
         .put_single_use(
-            &code_replay_marker_key(&family_id),
+            &code_redemption_marker_key(&family_id),
             Timestamp::now() + SignedDuration::from_mins(5),
         )
         .await
@@ -1483,6 +1489,553 @@ async fn redemption_of_a_family_marked_by_a_replay_stores_no_surviving_session()
         .events_of(AuditEventType::OauthCodeExchanged)
         .await
         .is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Revoking and narrowing a session whose code has not been redeemed
+// ---------------------------------------------------------------------------
+
+/// The user the harness's consent flow signs in.
+async fn only_user_id(h: &Harness) -> String {
+    let users = h.repo.get_all_users().await;
+    assert_eq!(users.len(), 1);
+    users[0].id.clone()
+}
+
+fn narrow_to(scopes: &[&str]) -> NarrowSessionScopesRequest {
+    NarrowSessionScopesRequest {
+        scopes: scopes.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+/// Presenting `code` is refused, opens no session, and is not reported as a
+/// replay.
+async fn assert_code_refused(h: &Harness, code: &str) {
+    let redeemed = h
+        .service
+        .oauth_exchange_code(exchange_request(code, VERIFIER))
+        .await;
+    assert!(
+        matches!(redeemed, Err(Error::InvalidGrant { .. })),
+        "{redeemed:?}"
+    );
+    assert!(h.repo.get_all_sessions().await.is_empty());
+    for event_type in [
+        AuditEventType::OauthCodeExchanged,
+        AuditEventType::OauthCodeReplayDetected,
+    ] {
+        assert!(h.events_of(event_type).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn revoking_by_session_id_cancels_the_unredeemed_code() {
+    let h = Harness::new(config());
+    let (code, approved) = issued_code(&h, &["mcp:read"]).await;
+    let user_id = only_user_id(&h).await;
+
+    h.service
+        .admin_revoke_user_session(&operator(), &user_id, &approved.session_id)
+        .await
+        .expect("the approved session can be revoked before it is opened");
+
+    let revoked = h.events_of(AuditEventType::SessionRevoked).await;
+    assert_eq!(revoked.len(), 1);
+    assert_eq!(
+        revoked[0].detail["session_id"],
+        approved.session_id.as_str()
+    );
+    assert_code_refused(&h, &code).await;
+
+    // Nothing is left to revoke.
+    let again = h
+        .service
+        .admin_revoke_user_session(&operator(), &user_id, &approved.session_id)
+        .await;
+    assert!(matches!(again, Err(Error::NotFound { .. })), "{again:?}");
+}
+
+#[tokio::test]
+async fn revoking_all_or_oauth_client_sessions_cancels_unredeemed_codes() {
+    for session_kind in [None, Some(SessionKind::OauthClient)] {
+        let h = Harness::new(config());
+        let (code, _) = issued_code(&h, &["mcp:read"]).await;
+        let user_id = only_user_id(&h).await;
+
+        let revoked = h
+            .service
+            .admin_revoke_user_sessions(&operator(), &user_id, session_kind)
+            .await
+            .expect("revoke");
+        assert_eq!(revoked, 1, "the approved session counts");
+        let events = h.events_of(AuditEventType::AllSessionsRevoked).await;
+        assert_eq!(events[0].detail["sessions_revoked"], 1);
+        assert_code_refused(&h, &code).await;
+
+        // What the user approves afterwards is unaffected.
+        let (later, _) = issued_code(&h, &["mcp:read"]).await;
+        h.service
+            .oauth_exchange_code(exchange_request(&later, VERIFIER))
+            .await
+            .expect("a code approved after the revocation is redeemable");
+        assert_eq!(h.repo.get_all_sessions().await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn revoking_first_party_sessions_leaves_unredeemed_codes_alone() {
+    let h = Harness::new(config());
+    let (code, _) = issued_code(&h, &["mcp:read"]).await;
+    let user_id = only_user_id(&h).await;
+
+    let revoked = h
+        .service
+        .admin_revoke_user_sessions(&operator(), &user_id, Some(SessionKind::FirstParty))
+        .await
+        .expect("revoke");
+    assert_eq!(revoked, 0);
+    h.service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await
+        .expect("the code is still redeemable");
+}
+
+#[tokio::test]
+async fn narrowing_by_session_id_narrows_the_unredeemed_code() {
+    let h = Harness::new(config());
+    let (code, approved) = issued_code(&h, &["mcp:read", "mcp:write"]).await;
+    let user_id = only_user_id(&h).await;
+
+    let summary = h
+        .service
+        .admin_narrow_user_session_scopes(
+            &operator(),
+            &user_id,
+            &approved.session_id,
+            &narrow_to(&["mcp:read"]),
+        )
+        .await
+        .expect("narrow");
+    assert_eq!(summary.id, approved.session_id);
+    assert_eq!(summary.session_kind, SessionKind::OauthClient);
+    assert_eq!(summary.audience, MCP);
+    assert_eq!(summary.client_id.as_deref(), Some(CLIENT_ID));
+    assert_eq!(summary.scopes, vec!["mcp:read"]);
+
+    let narrowed = h.events_of(AuditEventType::SessionScopesNarrowed).await;
+    assert_eq!(narrowed.len(), 1);
+    assert_eq!(
+        narrowed[0].detail["removed_scopes"],
+        serde_json::json!(["mcp:write"])
+    );
+
+    let tokens = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await
+        .expect("exchange");
+    assert_eq!(tokens.scope.as_deref(), Some("mcp:read"));
+    assert_eq!(
+        decode_claims(&tokens.access_token).scope.as_deref(),
+        Some("mcp:read")
+    );
+    assert_eq!(h.repo.get_all_sessions().await[0].scopes, vec!["mcp:read"]);
+}
+
+#[tokio::test]
+async fn an_expired_unredeemed_code_leaves_nothing_to_revoke_or_narrow() {
+    let mut raw = raw_config();
+    raw.oauth21.auth_code_ttl = "1s".to_string();
+    let h = Harness::new(Config::resolve(raw).expect("resolves"));
+    let (_, approved) = issued_code(&h, &["mcp:read"]).await;
+    let user_id = only_user_id(&h).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    assert_nothing_left(&h, &user_id, &approved.session_id).await;
+}
+
+/// The id names nothing: both operations by id are `404`, the bulk call counts
+/// zero, and the two `404`s are not audited.
+async fn assert_nothing_left(h: &Harness, user_id: &str, session_id: &str) {
+    let narrowed = h
+        .service
+        .admin_narrow_user_session_scopes(&operator(), user_id, session_id, &narrow_to(&[]))
+        .await;
+    assert!(
+        matches!(narrowed, Err(Error::NotFound { .. })),
+        "{narrowed:?}"
+    );
+    let revoked = h
+        .service
+        .admin_revoke_user_session(&operator(), user_id, session_id)
+        .await;
+    assert!(
+        matches!(revoked, Err(Error::NotFound { .. })),
+        "{revoked:?}"
+    );
+    for event_type in [
+        AuditEventType::SessionRevoked,
+        AuditEventType::SessionScopesNarrowed,
+    ] {
+        assert!(h.events_of(event_type).await.is_empty());
+    }
+    let count = h
+        .service
+        .admin_revoke_user_sessions(&operator(), user_id, None)
+        .await
+        .expect("bulk revocation");
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn ids_that_name_nothing_stay_not_found() {
+    // Another user's id, while the code is still redeemable.
+    let h = Harness::new(config());
+    let (code, approved) = issued_code(&h, &["mcp:read"]).await;
+    let other = h
+        .repo
+        .create_user(&NewUser {
+            external_id: "someone-else".to_string(),
+            provider: PROVIDER.to_string(),
+            email: None,
+            display_name: None,
+        })
+        .await
+        .expect("create user");
+    assert_nothing_left(&h, &other.id, &approved.session_id).await;
+
+    // A session that was opened and has ended.
+    h.service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await
+        .expect("the other user's calls did not touch the code");
+    let session = h.repo.get_all_sessions().await.remove(0);
+    h.repo
+        .revoke_family(&session.family_id)
+        .await
+        .expect("the client signs out");
+    assert_nothing_left(&h, &session.user_id, &approved.session_id).await;
+
+    // A code that a failed redemption used up.
+    let h = Harness::new(config());
+    let (code, approved) = issued_code(&h, &["mcp:read"]).await;
+    let user_id = only_user_id(&h).await;
+    let refused = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, &"x".repeat(43)))
+        .await;
+    assert!(matches!(refused, Err(Error::InvalidGrant { .. })));
+    assert_nothing_left(&h, &user_id, &approved.session_id).await;
+}
+
+#[tokio::test]
+async fn narrowing_an_unredeemed_code_keeps_the_rules_for_scopes() {
+    let h = Harness::new(config());
+    let (_, approved) = issued_code(&h, &["mcp:read"]).await;
+    let user_id = only_user_id(&h).await;
+    for refused in [&["mcp:write"][..], &["mcp:read", "mcp:write"][..]] {
+        let result = h
+            .service
+            .admin_narrow_user_session_scopes(
+                &operator(),
+                &user_id,
+                &approved.session_id,
+                &narrow_to(refused),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(Error::InvalidRequest { .. })),
+            "{result:?}"
+        );
+    }
+    // The current scopes are an accepted no-op, which is not audited.
+    let unchanged = h
+        .service
+        .admin_narrow_user_session_scopes(
+            &operator(),
+            &user_id,
+            &approved.session_id,
+            &narrow_to(&["mcp:read"]),
+        )
+        .await
+        .expect("no-op");
+    assert_eq!(unchanged.scopes, vec!["mcp:read"]);
+    assert!(h
+        .events_of(AuditEventType::SessionScopesNarrowed)
+        .await
+        .is_empty());
+}
+
+/// A redemption that stopped for good after consuming its code (a timeout or a
+/// crash) has stored no session and never will. A revocation cannot know that,
+/// so it succeeds and makes sure of it; a narrowing has nothing to write to.
+#[tokio::test]
+async fn a_redemption_cut_off_after_consuming_the_code_can_be_revoked_but_not_narrowed() {
+    let h = Harness::new(config());
+    let (code, approved) = issued_code(&h, &["mcp:read", "mcp:write"]).await;
+    let user_id = only_user_id(&h).await;
+    let now = Timestamp::now();
+    h.repo
+        .consume_authorization_code(
+            &oauth21_digest(&code),
+            now,
+            now + SignedDuration::from_hours(1),
+        )
+        .await
+        .expect("consume");
+
+    let narrowed = h
+        .service
+        .admin_narrow_user_session_scopes(
+            &operator(),
+            &user_id,
+            &approved.session_id,
+            &narrow_to(&["mcp:read"]),
+        )
+        .await;
+    assert!(
+        matches!(narrowed, Err(Error::Conflict { .. })),
+        "{narrowed:?}"
+    );
+    h.service
+        .admin_revoke_user_session(&operator(), &user_id, &approved.session_id)
+        .await
+        .expect("revoke");
+    let again = h
+        .service
+        .admin_revoke_user_session(&operator(), &user_id, &approved.session_id)
+        .await;
+    assert!(matches!(again, Err(Error::NotFound { .. })), "{again:?}");
+}
+
+/// The operations that race a redemption in the tests below.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum OperatorCall {
+    RevokeById,
+    RevokeAll,
+    RevokeOauthClient,
+    Narrow,
+}
+
+/// Both requests' results, and whether the redemption had finished before the
+/// operator's call returned.
+struct Race {
+    redeemed: oidc_exchange_core::error::Result<TokenResponse>,
+    /// The number of sessions revoked, or `0` for a narrowing.
+    operator: oidc_exchange_core::error::Result<u64>,
+    redeemed_first: bool,
+}
+
+/// Run one redemption and one operator call against each other, one store call
+/// at a time. `order` says who makes each next call (`true`: the operator); it
+/// is extended with `false` whenever it runs out while both are unfinished.
+async fn race(
+    h: &Harness,
+    code: &str,
+    session_id: &str,
+    call: OperatorCall,
+    order: &mut Vec<bool>,
+) -> Race {
+    let user_id = only_user_id(h).await;
+    h.repo.set_step_mode(true);
+    let mut redemption = Box::pin(tokio::task::unconstrained(
+        h.service
+            .oauth_exchange_code(exchange_request(code, VERIFIER)),
+    ));
+    let mut operator_call = Box::pin(tokio::task::unconstrained(async {
+        let operator = operator();
+        match call {
+            OperatorCall::RevokeById => h
+                .service
+                .admin_revoke_user_session(&operator, &user_id, session_id)
+                .await
+                .map(|()| 1),
+            OperatorCall::RevokeAll => {
+                h.service
+                    .admin_revoke_user_sessions(&operator, &user_id, None)
+                    .await
+            }
+            OperatorCall::RevokeOauthClient => {
+                h.service
+                    .admin_revoke_user_sessions(&operator, &user_id, Some(SessionKind::OauthClient))
+                    .await
+            }
+            OperatorCall::Narrow => h
+                .service
+                .admin_narrow_user_session_scopes(
+                    &operator,
+                    &user_id,
+                    session_id,
+                    &narrow_to(&["mcp:read"]),
+                )
+                .await
+                .map(|_| 0),
+        }
+    }));
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let (mut redeemed, mut operator) = (None, None);
+    let mut redeemed_first = false;
+    let mut step = 0;
+    while redeemed.is_none() || operator.is_none() {
+        let operators_turn = match (&redeemed, &operator) {
+            (None, None) => {
+                if step == order.len() {
+                    order.push(false);
+                }
+                step += 1;
+                order[step - 1]
+            }
+            (redeemed, _) => redeemed.is_some(),
+        };
+        if operators_turn {
+            if let Poll::Ready(result) = operator_call.as_mut().poll(&mut cx) {
+                operator = Some(result);
+            }
+        } else if let Poll::Ready(result) = redemption.as_mut().poll(&mut cx) {
+            redeemed = Some(result);
+            redeemed_first = operator.is_none();
+        }
+    }
+    drop((redemption, operator_call));
+    h.repo.set_step_mode(false);
+    Race {
+        redeemed: redeemed.expect("finished"),
+        operator: operator.expect("finished"),
+        redeemed_first,
+    }
+}
+
+/// Signs nothing. The tests below run tens of thousands of redemptions, and a
+/// debug build spends most of that time on real signatures.
+struct UnsignedKeys;
+
+#[async_trait::async_trait]
+impl KeyManager for UnsignedKeys {
+    async fn sign(&self, _payload: &[u8]) -> oidc_exchange_core::error::Result<Vec<u8>> {
+        Ok(vec![0; 64])
+    }
+    async fn verify(&self, _: &[u8], _: &[u8]) -> oidc_exchange_core::error::Result<bool> {
+        Ok(true)
+    }
+    async fn public_jwk(&self) -> oidc_exchange_core::error::Result<Value> {
+        Ok(Value::Null)
+    }
+    fn algorithm(&self) -> &str {
+        "EdDSA"
+    }
+    fn key_id(&self) -> &str {
+        "unsigned"
+    }
+}
+
+/// Every order in which the store calls of a redemption and of `call` can
+/// interleave, including each of them running entirely before the other.
+/// `check` gets the outcome of each.
+async fn in_every_order<F>(call: OperatorCall, check: F)
+where
+    F: AsyncFn(&Harness, &str, Race, &[bool]),
+{
+    let config = config();
+    let mut order: Vec<bool> = Vec::new();
+    let mut orders = 0;
+    loop {
+        let h = Harness::with_keys(
+            config.clone(),
+            MockRepository::new(),
+            Box::new(UnsignedKeys),
+        );
+        let (code, approved) = issued_code(&h, &["mcp:read", "mcp:write"]).await;
+        let outcome = race(&h, &code, &approved.session_id, call, &mut order).await;
+        check(&h, &code, outcome, &order).await;
+        orders += 1;
+        // The next order: turn the last `false` into `true`, drop the rest.
+        while order.last() == Some(&true) {
+            order.pop();
+        }
+        match order.last_mut() {
+            Some(last) => *last = true,
+            None => break,
+        }
+    }
+    assert!(orders > 1_000, "{call:?}: only {orders} orders were tried");
+}
+
+#[tokio::test]
+async fn no_order_lets_a_redemption_outlive_a_revocation() {
+    for call in [
+        OperatorCall::RevokeById,
+        OperatorCall::RevokeAll,
+        OperatorCall::RevokeOauthClient,
+    ] {
+        in_every_order(call, async |h, code, outcome, order| {
+            // The grant exists from before both calls until one of them ends
+            // it, so the revocation always finds it.
+            let revoked = outcome
+                .operator
+                .unwrap_or_else(|e| panic!("{call:?} {order:?}: {e:?}"));
+            assert!(
+                (1..=2).contains(&revoked),
+                "{call:?} {order:?}: counted {revoked}"
+            );
+            assert!(
+                h.repo.get_all_sessions().await.is_empty(),
+                "{call:?} {order:?}: a session survived"
+            );
+            if !outcome.redeemed_first {
+                assert!(
+                    matches!(outcome.redeemed, Err(Error::InvalidGrant { .. })),
+                    "{call:?} {order:?}: redeemed after the revocation returned"
+                );
+            }
+            assert_eq!(
+                h.events_of(AuditEventType::OauthCodeExchanged).await.len(),
+                usize::from(outcome.redeemed.is_ok()),
+                "{call:?} {order:?}: the audit trail matches the response"
+            );
+            // The code is dead for good.
+            let again = h
+                .service
+                .oauth_exchange_code(exchange_request(code, VERIFIER))
+                .await;
+            assert!(again.is_err(), "{call:?} {order:?}");
+            assert!(h.repo.get_all_sessions().await.is_empty());
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn no_order_lets_a_redemption_escape_a_narrowing() {
+    in_every_order(OperatorCall::Narrow, async |h, _, outcome, order| {
+        let tokens = outcome
+            .redeemed
+            .unwrap_or_else(|e| panic!("{order:?}: narrowing ended the grant: {e:?}"));
+        let token_scope = decode_claims(&tokens.access_token).scope;
+        assert_eq!(tokens.scope, token_scope, "{order:?}");
+        let sessions = h.repo.get_all_sessions().await;
+        assert_eq!(sessions.len(), 1, "{order:?}");
+        let narrowed_events = h
+            .events_of(AuditEventType::SessionScopesNarrowed)
+            .await
+            .len();
+        match outcome.operator {
+            Ok(_) => {
+                assert_eq!(sessions[0].scopes, vec!["mcp:read"], "{order:?}");
+                assert_eq!(narrowed_events, 1, "{order:?}");
+                if !outcome.redeemed_first {
+                    assert_eq!(token_scope.as_deref(), Some("mcp:read"), "{order:?}");
+                }
+            }
+            // Nothing was narrowed, and the caller is told to try again.
+            Err(Error::Conflict { .. }) => {
+                assert_eq!(sessions[0].scopes, vec!["mcp:read", "mcp:write"]);
+                assert_eq!(token_scope.as_deref(), Some("mcp:read mcp:write"));
+                assert_eq!(narrowed_events, 0, "{order:?}");
+            }
+            Err(other) => panic!("{order:?}: {other:?}"),
+        }
+    })
+    .await;
 }
 
 #[tokio::test]

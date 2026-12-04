@@ -151,6 +151,12 @@ refresh token or its hash.
 
 `SessionSummary::from_session(session, default_audience)` builds the read model from a live `Session`, setting `audience = session.effective_audience(default_audience)` (`[token].audience` for every `first_party` family, the stored resource URI for an `oauth_client` family) so `SessionSummary.audience` is always non-empty for a well-formed row. `NarrowSessionScopesRequest` is the JSON body accepted by `PATCH /internal/users/{id}/sessions/{sessionId}/scopes`; `scopes` must be a list of valid RFC 6749 §3.3 `scope-token` strings that is a subset of the session family's currently granted `scopes` (the empty list is valid and removes all scopes).
 
+`SessionSummary::from_authorization_code(code)` builds the same read model for a session that was
+approved and whose code has not been redeemed yet. No client has connected, so `user_agent`,
+`ip_address` and `location` are `None`; `created_at` is the time of approval, and `expires_at` the time
+by which the code must be redeemed. Redemption sets all five. Only a scope narrowing returns such a
+summary; the session list does not.
+
 ### RetiredRefreshToken (`domain/session.rs`)
 
 ```rust
@@ -176,6 +182,7 @@ no alarm. `session_kind` is copied from the retired live generation during `rota
 ```rust
 struct SingleUseRecord {
     key: String,                  // "nonce:<sha256hex>" | "assertion:<provider>:…"
+                                  // | "oauth_code_replay:<family_id>" (redemption marker)
     expires_at: Timestamp,
 }
 ```
@@ -477,6 +484,7 @@ User.provider / external_id ── upstream provider subject
 AuthTransaction (AwaitingConsent) ──► User          (AuthTransaction.user_id → User.id)
 AuthTransaction ──approve (atomic)──► AuthorizationCode (pre-allocates Session.family_id)
 AuthorizationCode ──redeem (atomic)─► Session       (oauth_client family with code.family_id)
+User 1 ──────< AuthorizationCode   (AuthorizationCode.user_id → User.id; revoking sessions cancels them)
 ```
 
 ## Lifecycles
@@ -574,6 +582,8 @@ on reuse detection. A rotated generation also inherits the family's `session_kin
 
 Every state transition is a strongly consistent compare-and-swap conditioned on the expected state, digest match, and `expires_at > now`. A nonce mismatch on `/approve` or `/deny` leaves the `AwaitingConsent` transaction intact so a forged submission cannot cancel a victim's legitimate consent flow. A transaction abandoned in any state — including one left in `Exchanging` by a process that died mid-callback, and an `AwaitingConsent` transaction the user never decides — is unreachable once `expires_at` passes and is removed by the reaper; no state has an unbounded lifetime. An unredeemed `AuthorizationCode` likewise becomes unredeemable at `expires_at` and is reaped at `retain_until`.
 
+An operator who revokes the session named by an unredeemed code deletes the code, and one who narrows that session's scopes changes the code's `scopes` (each a compare-and-swap on `consumed_at` being `None`). A consumed code is never changed or deleted before `retain_until`. See [03-service-flows.md](03-service-flows.md) → Revoking or narrowing a session before its code is redeemed.
+
 
 ## Required query patterns
 
@@ -593,6 +603,7 @@ Every state transition is a strongly consistent compare-and-swap conditioned on 
 | Reap expired sessions | `SessionRepository::cleanup_expired_sessions` |
 | Claim a single-use key | `SessionRepository::put_single_use(key, expires_at)` |
 | Burn a single-use key | `SessionRepository::take_single_use(key)` |
+| Check a single-use key without burning it | `SessionRepository::single_use_exists(key)` |
 | Resolve an OAuth 2.1 client by `client_id` | `ClientResolver::resolve(client_id)` |
 | Persist a new OAuth 2.1 transaction | `SessionRepository::put_auth_transaction` |
 | Atomically claim a `PendingUpstream` transaction for callback | `SessionRepository::claim_auth_transaction_for_callback` |
@@ -602,6 +613,9 @@ Every state transition is a strongly consistent compare-and-swap conditioned on 
 | Atomically consume a transaction on denial | `SessionRepository::deny_auth_transaction` |
 | Remove an aborted `Exchanging` transaction | `SessionRepository::delete_auth_transaction` |
 | Atomically consume or detect replay of an `AuthorizationCode` | `SessionRepository::consume_authorization_code` |
+| List a user's codes that may still open a session | `SessionRepository::list_authorization_codes(user_id, since)` |
+| Cancel a code that has not been redeemed | `SessionRepository::cancel_authorization_code(code_hash)` |
+| Narrow the scopes of a code that has not been redeemed | `SessionRepository::update_authorization_code_scopes(code_hash, expected_scopes, new_scopes)` |
 
 ## Assumptions and open questions
 

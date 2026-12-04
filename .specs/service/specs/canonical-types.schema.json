@@ -236,7 +236,7 @@
     },
     "SessionSummary": {
       "type": "object",
-      "description": "Read model of one live session family, returned by GET /internal/users/{id}/sessions and PATCH /internal/users/{id}/sessions/{sessionId}/scopes. Carries no refresh-token hash, device_id, or family_id.",
+      "description": "Read model of one live session family, returned by GET /internal/users/{id}/sessions and PATCH /internal/users/{id}/sessions/{sessionId}/scopes. The latter also returns it for a session whose authorization code has not been redeemed: user_agent and ip_address are then null, location is omitted, created_at is the time of approval, and expires_at the time by which the code must be redeemed. Carries no refresh-token hash, device_id, or family_id.",
       "additionalProperties": false,
       "required": ["id", "provider", "session_kind", "audience", "scopes", "created_at", "expires_at"],
       "properties": {
@@ -316,7 +316,7 @@
       "properties": {
         "key": {
           "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString",
-          "description": "Namespaced digest: 'nonce:<sha256hex>' or 'assertion:<provider>:[d:]<sha256hex>'. Never a raw nonce or assertion."
+          "description": "Namespaced digest: 'nonce:<sha256hex>' or 'assertion:<provider>:[d:]<sha256hex>'; or a redemption marker: 'oauth_code_replay:<family_id>'. Never a raw nonce or assertion."
         },
         "expires_at": { "$ref": "../../canonical-types.schema.json#/$defs/Timestamp" }
       }

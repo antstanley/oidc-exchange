@@ -51,6 +51,7 @@ Single-table design with one global secondary index (`GSI1`). Keys `pk`/`sk`, GS
 | Retired refresh token | `RETIRED#<refresh_token_hash>` | `RETIRED` | `USER#<user_id>` | `FAM#<family_id>#RETIRED#<retired_at>` |
 | OAuth 2.1 transaction | `AUTH_TX#<tx_id>` | `AUTH_TX` | — | — |
 | OAuth 2.1 auth code | `AUTH_CODE#<code_hash>` | `AUTH_CODE` | — | — |
+| A user's recent auth codes | `USER#<user_id>` | `AUTH_CODES` | — | — |
 
 GSI1 is retired for the User item; it remains for the admin listing paths, where a stale
 read is a cosmetic defect rather than a surviving credential — the revocation paths read
@@ -74,10 +75,13 @@ Access patterns:
 | `claim_auth_transaction_for_callback` | `UpdateItem` conditioned on `state = :pending AND upstream_state_hash = :hash AND expires_at > :now`, setting `state = :exchanging`, `ReturnValues=ALL_NEW` |
 | `set_auth_transaction_awaiting_consent` | `UpdateItem` conditioned on `state = :exchanging AND expires_at > :now`, setting `state = :awaiting`, user fields, `nonce_hash`, numeric `expires_at`, and `ttl` |
 | `get_auth_transaction` | strongly consistent `GetItem` on `AUTH_TX#<tx_id>` / `AUTH_TX`, filtered on `state == AwaitingConsent` and `expires_at > now` |
-| `approve_auth_transaction` | strongly consistent `GetItem` to check state/expiry and constant-time `nonce_hash`, then `TransactWriteItems` (`Delete` of `AUTH_TX#<tx_id>` conditioned on `state = :awaiting AND nonce_hash = :hash AND expires_at > :now` + `Put` of `AUTH_CODE#<code_hash>` conditioned on `attribute_not_exists(pk)`) |
+| `approve_auth_transaction` | strongly consistent `GetItem` to check state/expiry and constant-time `nonce_hash`, then `TransactWriteItems` (`Delete` of `AUTH_TX#<tx_id>` conditioned on `state = :awaiting AND nonce_hash = :hash AND expires_at > :now` + `Put` of `AUTH_CODE#<code_hash>` conditioned on `attribute_not_exists(pk)` + `Update` of `USER#<user_id>` / `AUTH_CODES` adding the code; a strongly consistent `GetItem` of that item first finds outdated entries for the same `Update` to remove) |
 | `deny_auth_transaction` | strongly consistent `GetItem` for constant-time `nonce_hash` check, then `DeleteItem` on `AUTH_TX#<tx_id>` conditioned on `state = :awaiting AND nonce_hash = :hash AND expires_at > :now` |
 | `delete_auth_transaction` | `DeleteItem` on `AUTH_TX#<tx_id>` / `AUTH_TX` |
 | `consume_authorization_code` | conditioned `UpdateItem` (`attribute_exists(pk) AND attribute_not_exists(consumed_at) AND expires_at > :now`) setting `consumed_at`, numeric `retain_until`, and `ttl`; on `ConditionalCheckFailed`, strongly consistent `GetItem` distinguishes `AlreadyConsumed` (`consumed_at` present and `retain_until > now`) from `NotFoundOrExpired` |
+| `list_authorization_codes` | strongly consistent `GetItem` on `USER#<user_id>` / `AUTH_CODES`, then one on `AUTH_CODE#<code_hash>` for each code in it with `expires_at > since` |
+| `cancel_authorization_code` | `DeleteItem` conditioned on `attribute_exists(pk) AND attribute_not_exists(consumed_at)` |
+| `update_authorization_code_scopes` | `UpdateItem` setting `scopes`, conditioned on `attribute_exists(pk) AND attribute_not_exists(consumed_at) AND scopes = :expected` |
 
 Session items carry an optional `location` map attribute (`city`, `region`, `country`; absent when
 none was recorded). `list_live_sessions` reads the roster with a strongly consistent read for the
@@ -100,6 +104,10 @@ Retirement items carry the same numeric `ttl` attribute as sessions, so DynamoDB
 natively. `revoke_family` deletes by family id from the same roster (below). The `Delete` of the live session item in `TransactWriteItems` additionally conditions on the stored `scopes` list matching `replacement.scopes` (treating an absent `scopes` attribute as empty when `replacement.scopes` is empty), so a concurrent `update_session_scopes` cancels the rotation with `ConditionalCheckFailed` (`Ok(false)`) instead of resurrecting narrowed scopes. `update_session_scopes` issues one `UpdateItem` on `pk = SESSION#<hash>, sk = SESSION` setting `scopes = :new_scopes` conditioned on `attribute_exists(pk) AND family_id = :family_id AND scopes = :expected` (with `OR attribute_not_exists(scopes)` admitted on the last term only when `expected_scopes` is empty, mirroring the rotation condition), mapping `ConditionalCheckFailedException` to `Ok(false)` (the per-user roster item is untouched because neither the live hash nor family membership changes).
 
 OAuth 2.1 items (`AUTH_TX#`, `AUTH_CODE#`): Neither item uses GSI1: embedding `tx_id` in `upstream_state` keeps every lookup a strongly consistent primary-key operation. Both store `expires_at` (and `retain_until` on `AUTH_CODE`) as a DynamoDB number of **decimal epoch seconds with nine fractional digits** (`1767225600.123456789`), and every `:now` they are compared against uses the same encoding, so `ConditionExpression` comparisons are numeric and unambiguous and a deadline round-trips to the nanosecond — the consent UI and every expiry check see exactly the deadline the service computed, as on the other stores. The separate numeric `ttl` attribute DynamoDB's native expiry reaps on must be whole epoch seconds, so it is the deadline **rounded up** (the table never reaps a row before its precise deadline; TTL reaping is lazy in any case and every read evaluates the precise attribute). `cleanup_expired_sessions` removes any expired `AUTH_TX#` (`expires_at < now`) and `AUTH_CODE#` (`retain_until < now`) items TTL has not yet reaped, but treats its scan only as a candidate list: each such row is deleted by its own `DeleteItem` conditioned on the deadline still being past (`ConditionalCheckFailed` → skipped, not counted), because a request holding a slightly earlier `now` can consume a code or move a transaction to `AwaitingConsent` — extending its deadline — after the scan saw it expired, and an unconditioned delete would then destroy replay evidence or a live transaction. Expired session rows are still batch-deleted.
+
+**The index of a user's codes.** The code's own key is a digest, so revoking a user's sessions needs another way to their codes. The item `USER#<user_id>` / `AUTH_CODES` holds one attribute per code, named by the `code_hash`, with the code's `expires_at` as its value. Approval writes the entry in the transaction that stores the code, so the index never lags behind (OA7); a GSI would, and would have to be added to every deployed table. Concurrent approvals by one user meet on this item, and a cancellation with `TransactionConflict` there is retried like one on the transaction row. Cancelling or redeeming a code leaves its entry in place, and a listing skips an entry whose code is gone. An approval removes up to 50 entries that expired more than `AUTH_CODE_LOOKBACK_MAX` (1 hour) ago, and the item's `ttl` is 24 hours after the last code expires. All of this uses actions the adapter already needed: `GetItem`, `UpdateItem`, `DeleteItem`.
+
+A code approved by an older version has no entry. Revoking or narrowing its session misses it until it expires, as it did in that version.
 
 **The GSI is an index, not the roster.** GSI1 is eventually consistent, so a session written
 moments before a revocation can be absent from the index at query time and survive the sweep
@@ -280,9 +288,12 @@ CREATE TABLE IF NOT EXISTS oauth_auth_codes (
     retain_until        TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_retain_until ON oauth_auth_codes (retain_until);
+CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_user_id ON oauth_auth_codes (user_id);
 ```
 
 `approve_auth_transaction`, `deny_auth_transaction`, and `consume_authorization_code` execute inside `BEGIN … COMMIT` transactions (`SELECT … FOR UPDATE` for constant-time `nonce_hash` verification so a mismatch leaves the row intact, and atomic consume/insert). `cleanup_expired_sessions` additionally deletes from `oauth_auth_transactions WHERE expires_at < $1` and `oauth_auth_codes WHERE retain_until < $1`, folding both row counts into its return value. The `42501` privilege-degradation probe in `create_pool` also verifies that `oauth_auth_transactions` and `oauth_auth_codes` exist when DDL is denied.
+
+`list_authorization_codes` selects `WHERE user_id = $1 AND COALESCE(consumed_at, expires_at) > $2`. `cancel_authorization_code` is one `DELETE … WHERE code_hash = $1 AND consumed_at IS NULL`, and `update_authorization_code_scopes` one `UPDATE … WHERE code_hash = $2 AND consumed_at IS NULL AND scopes = $3`; against a concurrent consumption, the statement that gets the row lock second matches nothing. `idx_oauth_auth_codes_user_id` only makes the listing faster: without it (`run_migrations = false`, or DDL denied) the listing reads the whole table, and the probe does not look for it.
 
 ## SQLite (`adapters/sqlite`)
 
@@ -314,7 +325,7 @@ neither repository reads the other's tables.
 
 As in Postgres, `sessions` carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, `audience TEXT NOT NULL DEFAULT ''`, `client_id TEXT`, `client_name TEXT`, and `scopes TEXT NOT NULL DEFAULT '[]'` (compact canonical JSON array text produced by `serde_json::to_string`, `"[]"` when empty), and `retired_refresh_tokens` carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, added by the same `pragma_table_info`-guarded idempotent `ALTER TABLE` upgrade step (`SESSION_FAMILY_COLUMNS` and a matching `retired_refresh_tokens` column guard). `rotate_refresh_token` conditions its `DELETE FROM sessions` on `refresh_token_hash = ?1 AND scopes = ?2` inside `BEGIN IMMEDIATE … COMMIT` and copies `live.session_kind` onto the inserted `retired_refresh_tokens` row. `revoke_user_sessions_by_kind` runs `DELETE FROM sessions WHERE user_id = ?1 AND session_kind = ?2` and `DELETE FROM retired_refresh_tokens WHERE user_id = ?1 AND session_kind = ?2` inside one `BEGIN … COMMIT` and returns `sessions` rows affected. `update_session_scopes` runs `UPDATE sessions SET scopes = ?1 WHERE refresh_token_hash = ?2 AND family_id = ?3 AND scopes = ?4` (`?4` = the canonical JSON text of `expected_scopes`) and reports `rows_affected == 1`.
 
-`MIGRATIONS` also creates the same `oauth_auth_transactions` and `oauth_auth_codes` tables (with `TEXT` ISO-8601 timestamps and `TEXT` JSON arrays for `requested_scopes` / `scopes`, plus the two expiry indexes). Atomic transitions (`claim_auth_transaction_for_callback`, `approve_auth_transaction`, `deny_auth_transaction`, `consume_authorization_code`) execute inside `BEGIN … COMMIT` transactions, and `cleanup_expired_sessions` sweeps both tables alongside `sessions`, `retired_refresh_tokens`, and `single_use`.
+`MIGRATIONS` also creates the same `oauth_auth_transactions` and `oauth_auth_codes` tables (with `TEXT` ISO-8601 timestamps and `TEXT` JSON arrays for `requested_scopes` / `scopes`, plus the three indexes). Atomic transitions (`claim_auth_transaction_for_callback`, `approve_auth_transaction`, `deny_auth_transaction`, `consume_authorization_code`) execute inside `BEGIN … COMMIT` transactions, and `cleanup_expired_sessions` sweeps both tables alongside `sessions`, `retired_refresh_tokens`, and `single_use`. Listing, cancelling and narrowing codes are the same single statements as in Postgres.
 
 ## Session-only stores
 
@@ -373,8 +384,8 @@ Both stores persist `session_kind`, `audience`, `client_id`, `client_name`, and 
 
 OAuth 2.1 transactions and authorization codes in the session-only stores:
 
-- **LMDB (`adapters/lmdb`)** — OAuth 2.1 storage: `oauth_auth_tx` (`tx_id` → JSON `AuthTransaction`) and `oauth_auth_codes` (`code_hash` → JSON `AuthorizationCode`). Every transition, `approve_auth_transaction`, and `consume_authorization_code` runs inside a single `heed::RwTxn`. `cleanup_expired_sessions` sweeps expired entries from both databases in the existing `LMDB_CLEANUP_BATCH_SIZE` (256-key) batched write transactions.
-- **Valkey/Redis (`adapters/valkey`)** — adds JSON string keys `{prefix}oauth_tx:{tx_id}` (TTL `expires_at - now`) and `{prefix}oauth_code:{code_hash}` (TTL `retain_until - now`), enforcing the same `>= 1s` TTL floor as sessions so no immortal key is written. Conditional transitions (`claim_auth_transaction_for_callback`, `set_auth_transaction_awaiting_consent`, `approve_auth_transaction`, `deny_auth_transaction`, `consume_authorization_code`) execute as `EVAL`'d Lua scripts so read-check-write is atomic (`consume_authorization_code` updates the key's `EXPIRE` to `retain_until - now`). Both key families expire natively and do not touch `{prefix}active_sessions`.
+- **LMDB (`adapters/lmdb`)** — OAuth 2.1 storage: `oauth_auth_tx` (`tx_id` → JSON `AuthTransaction`) and `oauth_auth_codes` (`code_hash` → JSON `AuthorizationCode`). Every transition, `approve_auth_transaction`, `consume_authorization_code`, `cancel_authorization_code`, and `update_authorization_code_scopes` runs inside a single `heed::RwTxn`. `list_authorization_codes` reads every stored code in one read transaction, since there is no index by user; it skips rows that do not decode, as the sweep does. `cleanup_expired_sessions` sweeps expired entries from both databases in the existing `LMDB_CLEANUP_BATCH_SIZE` (256-key) batched write transactions.
+- **Valkey/Redis (`adapters/valkey`)** — adds JSON string keys `{prefix}oauth_tx:{tx_id}` (TTL `expires_at - now`) and `{prefix}oauth_code:{code_hash}` (TTL `retain_until - now`), enforcing the same `>= 1s` TTL floor as sessions so no immortal key is written. Conditional transitions (`claim_auth_transaction_for_callback`, `set_auth_transaction_awaiting_consent`, `approve_auth_transaction`, `deny_auth_transaction`, `consume_authorization_code`, `cancel_authorization_code`, `update_authorization_code_scopes`) execute as `EVAL`'d Lua scripts so read-check-write is atomic (`consume_authorization_code` updates the key's `EXPIRE` to `retain_until - now`). Both key families expire natively and do not touch `{prefix}active_sessions`. The set `{prefix}user_oauth_codes:{user_id}` indexes a user's recent codes. Its members are `{expires_at}:{code_hash}`, with `expires_at` in whole epoch seconds rounded up. The approval script adds the member together with the code, drops members that expired more than `AUTH_CODE_LOOKBACK_MAX` (1 hour) ago, and keeps the set's TTL at least that long after the last code expires. `list_authorization_codes` reads the set and then the codes that can match, and skips members whose code is gone. A code approved by an older version is not in the set, so revoking or narrowing its session misses it until it expires, as it did in that version.
 
 Both implement `SessionRepository` only and are selected via `[session_repository]`. Every
 session adapter stores retirement records alongside sessions and passes the session-store
@@ -385,8 +396,9 @@ a deployment happens to configure.
 ## Single-use records
 
 Every store holds the [`SingleUseRecord`](01-domain-model.md) entities behind the
-`SessionRepository` single-use pair, using each adapter's natural atomic primitive, so
-`put_single_use` and `take_single_use` are one round trip everywhere:
+`SessionRepository` single-use operations, using each adapter's natural atomic primitive, so
+each is one round trip everywhere. `single_use_exists` is a strongly consistent `GetItem`, a
+`SELECT`, an `EXISTS`, or a read transaction, and evaluates `expires_at` like the other two:
 
 | Adapter | Layout | `put_single_use` | `take_single_use` |
 |---|---|---|---|

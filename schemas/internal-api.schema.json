@@ -73,7 +73,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["id", "provider", "session_kind", "audience", "scopes", "created_at", "expires_at"],
-      "description": "A user's live session (one per refresh-token family). Carries no refresh-token hash, device id, or family id.",
+      "description": "A user's live session (one per refresh-token family), or, as the response to narrowing its scopes, a session whose authorization code has not been redeemed. In that case user_agent and ip_address are null, location is omitted, created_at is the time of approval, and expires_at the time by which the code must be redeemed. Carries no refresh-token hash, device id, or family id.",
       "properties": {
         "id": { "type": "string", "pattern": "^ses_[A-Za-z0-9_-]{22}$", "description": "Opaque; stable per family across rotation." },
         "provider": { "type": "string" },
@@ -354,7 +354,7 @@
       },
       "delete": {
         "operationId": "revokeUserSessions",
-        "description": "Revoke every live session of the user, or only those of one session_kind when the filter is supplied (families of the other kind are preserved). The user stays active. Access tokens already issued remain valid until they expire. 400 (invalid_request) for an unrecognized or empty session_kind, checked before the user lookup; 404 for an unknown or soft-deleted user.",
+        "description": "Revoke every session of the user, or only those of one session_kind when the filter is supplied (families of the other kind are preserved). Unless limited to first_party, this includes sessions whose authorization code has not been redeemed: the codes are cancelled and counted. The user stays active, and what they approve afterwards is unaffected. Access tokens already issued remain valid until they expire. 400 (invalid_request) for an unrecognized or empty session_kind, checked before the user lookup; 404 for an unknown or soft-deleted user.",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "session_kind", "in": "query", "schema": { "$ref": "#/$defs/SessionKind" }, "description": "Optional filter; omitted revokes every family regardless of kind." }
@@ -371,7 +371,7 @@
     "/internal/users/{id}/sessions/{sessionId}": {
       "delete": {
         "operationId": "revokeUserSession",
-        "description": "Revoke one live session by the opaque id listUserSessions returned. 404 for an unknown or soft-deleted user, or an id that is not one of that user's live sessions. Access tokens already issued remain valid until they expire.",
+        "description": "Revoke one session by the opaque id that listUserSessions or the approval returned. A session whose authorization code has not been redeemed is revoked by cancelling the code. 404 for an unknown or soft-deleted user, or an id that is neither one of that user's live sessions nor one of those. Access tokens already issued remain valid until they expire.",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "sessionId", "in": "path", "required": true, "schema": { "type": "string" } }
@@ -387,7 +387,7 @@
     "/internal/users/{id}/sessions/{sessionId}/scopes": {
       "patch": {
         "operationId": "narrowUserSessionScopes",
-        "description": "Permanently narrow the granted scopes of one live oauth_client session; takes effect on the next refresh. A body equal to the current scopes is a 200 no-op. 400 (invalid_request) for a first_party session, malformed scopes, more than 64 scopes, or any scope not already granted; 404 for an unknown or soft-deleted user, or an id that is not one of that user's live sessions; 409 (conflict) when concurrent rotations or narrowings exhaust the retry budget. Access tokens already issued keep their scopes until they expire.",
+        "description": "Permanently narrow the granted scopes of one oauth_client session; takes effect on the next refresh, or, when the session's authorization code has not been redeemed, when the client redeems it. A body equal to the current scopes is a 200 no-op. 400 (invalid_request) for a first_party session, malformed scopes, more than 64 scopes, or any scope not already granted; 404 for an unknown or soft-deleted user, or an id that names no such session of that user; 409 (conflict) when concurrent rotations or narrowings exhaust the retry budget. Access tokens already issued keep their scopes until they expire.",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "sessionId", "in": "path", "required": true, "schema": { "type": "string" } }

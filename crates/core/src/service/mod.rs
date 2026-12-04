@@ -1017,6 +1017,30 @@ mod validate_access_token_tests {
         ) -> Result<crate::domain::AuthCodeConsumeResult> {
             unreachable!("validate_access_token must not consume authorization codes")
         }
+        async fn single_use_exists(&self, _: &str) -> crate::error::Result<bool> {
+            unreachable!("validate_access_token must not touch authorization codes")
+        }
+        async fn list_authorization_codes(
+            &self,
+            _: &str,
+            _: Timestamp,
+        ) -> crate::error::Result<Vec<crate::domain::AuthorizationCode>> {
+            unreachable!("validate_access_token must not touch authorization codes")
+        }
+        async fn cancel_authorization_code(
+            &self,
+            _: &crate::secret::Secret<String>,
+        ) -> crate::error::Result<bool> {
+            unreachable!("validate_access_token must not touch authorization codes")
+        }
+        async fn update_authorization_code_scopes(
+            &self,
+            _: &crate::secret::Secret<String>,
+            _: &[String],
+            _: &[String],
+        ) -> crate::error::Result<bool> {
+            unreachable!("validate_access_token must not touch authorization codes")
+        }
     }
 
     struct NeverTouchedClientResolver;

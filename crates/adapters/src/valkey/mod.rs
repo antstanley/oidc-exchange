@@ -7,9 +7,10 @@ use oidc_exchange_core::domain::{
     SessionKind,
 };
 use oidc_exchange_core::error::{Error, Result};
+use oidc_exchange_core::ports::repository::AUTH_CODE_LOOKBACK_MAX;
 use oidc_exchange_core::ports::SessionRepository;
 use oidc_exchange_core::secret::Secret;
-use oidc_exchange_core::time::{parse_rfc3339, Rfc3339, Timestamp};
+use oidc_exchange_core::time::{parse_rfc3339, saturating_add, Rfc3339, Timestamp};
 use tracing::instrument;
 
 /// The minimum TTL, in seconds, a session may be stored with. `store_refresh_token` computes
@@ -330,13 +331,18 @@ return 1
 "#
 );
 
-/// `approve_auth_transaction`: the pre-check, then delete the transaction and
-/// insert the code as one unit (OA4), never overwriting a code (OA6).
+/// `approve_auth_transaction`: the pre-check, then delete the transaction,
+/// insert the code, and add it to the user's code index as one unit (OA4),
+/// never overwriting a code (OA6).
 ///
-/// KEYS[1] transaction key · KEYS[2] code key. ARGV[1] presented
+/// KEYS[1] transaction key · KEYS[2] code key · KEYS[3] the user's code index
+/// ([`ValkeySessionRepository::user_codes_key`]). ARGV[1] presented
 /// `nonce_hash` · ARGV[2]/ARGV[3] `now` as epoch seconds/nanoseconds ·
 /// ARGV[4] the `awaiting_consent` state spelling · ARGV[5] the code row ·
-/// ARGV[6] the code's TTL in milliseconds. Returns `{0, ''}` (absent,
+/// ARGV[6] the code's TTL in milliseconds · ARGV[7] the code's index member
+/// ([`code_index_member`]) · ARGV[8] the index key's TTL in seconds · ARGV[9]
+/// epoch seconds before which an indexed `expires_at` is out of every
+/// listing's reach; those members are dropped. Returns `{0, ''}` (absent,
 /// expired, or wrong state), `{1, ''}` (nonce mismatch), `{3, ''}` (a code
 /// already exists under the hash) — all having written nothing — or `{2,
 /// row}` with the transaction as it stood before deletion.
@@ -353,6 +359,15 @@ if redis.call('EXISTS', KEYS[2]) == 1 then
 end
 redis.call('DEL', KEYS[1])
 redis.call('SET', KEYS[2], ARGV[5], 'PX', ARGV[6])
+for _, member in ipairs(redis.call('SMEMBERS', KEYS[3])) do
+  if tonumber(string.match(member, '^%d+')) < tonumber(ARGV[9]) then
+    redis.call('SREM', KEYS[3], member)
+  end
+end
+redis.call('SADD', KEYS[3], ARGV[7])
+if redis.call('TTL', KEYS[3]) < tonumber(ARGV[8]) then
+  redis.call('EXPIRE', KEYS[3], ARGV[8])
+end
 return {2, raw}
 "#
 );
@@ -413,6 +428,54 @@ return {0, ''}
 "#
 );
 
+/// `cancel_authorization_code`: delete the code unless it is consumed (OA8).
+/// Its index member stays behind; a member without a code is skipped when
+/// listing, and dropped like any other old one.
+///
+/// KEYS[1] code key. Returns `1` after the delete, `0` having written nothing.
+const OAUTH_CANCEL_SCRIPT: &str = r#"
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+  return 0
+end
+local rec = cjson.decode(raw)
+if rec.consumed_at ~= nil and rec.consumed_at ~= cjson.null then
+  return 0
+end
+return redis.call('DEL', KEYS[1])
+"#;
+
+/// `update_authorization_code_scopes`'s compare-and-swap (OA8).
+///
+/// KEYS[1] code key. ARGV[1] JSON patch (`scopes`) · ARGV[2..] the expected
+/// scopes, in order. Returns `1` after the write, `0` having written nothing.
+/// The key keeps its TTL.
+const OAUTH_CODE_SCOPES_SCRIPT: &str = concat!(
+    oauth_lua_prelude!(),
+    r#"
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+  return 0
+end
+local rec = cjson.decode(raw)
+if rec.consumed_at ~= nil and rec.consumed_at ~= cjson.null then
+  return 0
+end
+local scopes = rec.scopes or {}
+if #scopes ~= #ARGV - 1 then
+  return 0
+end
+for i, scope in ipairs(scopes) do
+  if scope ~= ARGV[i + 1] then
+    return 0
+  end
+end
+merge(rec, ARGV[1])
+redis.call('SET', KEYS[1], encode(rec), 'KEEPTTL')
+return 1
+"#
+);
+
 /// Script status codes shared by the OAuth 2.1 scripts above.
 const OAUTH_SCRIPT_REFUSED: i64 = 0;
 const OAUTH_SCRIPT_NONCE_MISMATCH: i64 = 1;
@@ -442,6 +505,17 @@ fn oauth_ttl_millis(deadline: Timestamp) -> i64 {
     i64::try_from((deadline - Timestamp::now()).as_millis())
         .unwrap_or(i64::MAX)
         .max(OAUTH_TTL_MILLIS_MIN)
+}
+
+/// A code's member in its user's code index: `{expires_at}:{code_hash}`, with
+/// `expires_at` in epoch seconds, rounded up. A code is only ever consumed
+/// before it expires, so the member alone tells whether a listing can want it.
+fn code_index_member(code: &AuthorizationCode) -> String {
+    format!(
+        "{}:{}",
+        code.expires_at.as_second() + 1,
+        code.code_hash.expose()
+    )
 }
 
 fn oauth_encode_err(e: serde_json::Error) -> Error {
@@ -836,6 +910,34 @@ impl ValkeySessionRepository {
 
     fn oauth_code_key(&self, code_hash: &Secret<String>) -> String {
         format!("{}oauth_code:{}", self.key_prefix, code_hash.expose())
+    }
+
+    /// The set of [`code_index_member`]s of one user's recent codes. Must not
+    /// match the key patterns `cleanup_expired_sessions` scans for.
+    fn user_codes_key(&self, user_id: &str) -> String {
+        format!("{}user_oauth_codes:{}", self.key_prefix, user_id)
+    }
+
+    /// `EVAL` an OAuth 2.1 script returning whether it wrote.
+    async fn eval_oauth_write(
+        &self,
+        operation: &str,
+        script: &str,
+        key: String,
+        args: Vec<String>,
+    ) -> Result<bool> {
+        let status: i64 = self
+            .client
+            .eval(script, vec![key], args)
+            .await
+            .map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })?;
+        match status {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(unexpected_script_status(operation, other)),
+        }
     }
 
     /// `EVAL` an OAuth 2.1 script returning `{status, payload}`.
@@ -1876,9 +1978,24 @@ impl SessionRepository for ValkeySessionRepository {
         Ok(removed.is_some())
     }
 
+    /// The key's TTL is the record's, so a key that exists is live.
+    #[instrument(skip(self, key))]
+    async fn single_use_exists(&self, key: &str) -> Result<bool> {
+        assert!(!key.is_empty(), "single-use key must be non-empty");
+
+        let present: i64 = self
+            .client
+            .exists(self.single_use_key(key))
+            .await
+            .map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })?;
+        Ok(present == 1)
+    }
+
     // ------------------------------------------------------------------
     // OAuth 2.1 transactions and authorization codes (contract: the
-    // `SessionRepository` OA1–OA6 docs; conformance:
+    // `SessionRepository` OA1–OA8 docs; conformance:
     // `oidc_exchange_test_utils::oauth21_contract`). Rows are JSON strings
     // under `{prefix}oauth_tx:{tx_id}` (TTL `expires_at - now`) and
     // `{prefix}oauth_code:{code_hash}` (TTL `retain_until - now`), both
@@ -2047,12 +2164,15 @@ impl SessionRepository for ValkeySessionRepository {
             "authorization code hash must be non-empty"
         );
         let [now_s, now_ns] = epoch_args(now);
+        let index_ttl_millis =
+            oauth_ttl_millis(saturating_add(code.expires_at, AUTH_CODE_LOOKBACK_MAX));
         let (status, row) = self
             .eval_oauth(
                 OAUTH_APPROVE_SCRIPT,
                 vec![
                     self.oauth_tx_key(tx_id),
                     self.oauth_code_key(&code.code_hash),
+                    self.user_codes_key(&code.user_id),
                 ],
                 vec![
                     /* ARGV[1] */ nonce_hash.expose().clone(),
@@ -2061,6 +2181,12 @@ impl SessionRepository for ValkeySessionRepository {
                     /* ARGV[4] */ AuthTransactionState::AwaitingConsent.as_str().to_string(),
                     /* ARGV[5] */ encode_auth_code(code)?,
                     /* ARGV[6] */ oauth_ttl_millis(code.retain_until).to_string(),
+                    /* ARGV[7] */ code_index_member(code),
+                    /* ARGV[8] */ (index_ttl_millis / 1_000 + 1).to_string(),
+                    /* ARGV[9] */
+                    saturating_add(now, -AUTH_CODE_LOOKBACK_MAX)
+                        .as_second()
+                        .to_string(),
                 ],
             )
             .await?;
@@ -2163,6 +2289,81 @@ impl SessionRepository for ValkeySessionRepository {
                 other,
             )),
         }
+    }
+
+    /// `SMEMBERS` of the user's code index, then one `GET` per code that the
+    /// listing can want. Approval adds the member in the script that stores the
+    /// code, so the index never lags behind (OA7).
+    #[instrument(skip_all, fields(user_id = %user_id))]
+    async fn list_authorization_codes(
+        &self,
+        user_id: &str,
+        since: Timestamp,
+    ) -> Result<Vec<AuthorizationCode>> {
+        let members: Vec<String> = self
+            .client
+            .smembers(self.user_codes_key(user_id))
+            .await
+            .map_err(|e| Error::StoreError {
+                detail: e.to_string(),
+            })?;
+        let mut codes = Vec::new();
+        for member in members {
+            let (expires_at, code_hash) = member
+                .split_once(':')
+                .and_then(|(seconds, hash)| Some((seconds.parse::<i64>().ok()?, hash)))
+                .ok_or_else(|| Error::StoreError {
+                    detail: "malformed user_oauth_codes member".to_string(),
+                })?;
+            if expires_at < since.as_second() {
+                continue;
+            }
+            let raw: Option<String> = self
+                .client
+                .get(self.oauth_code_key(&Secret::new(code_hash.to_string())))
+                .await
+                .map_err(|e| Error::StoreError {
+                    detail: e.to_string(),
+                })?;
+            // Cancelled, or expired natively.
+            let Some(raw) = raw else { continue };
+            let code = decode_auth_code(&raw)?;
+            if code.pending_since(since) {
+                codes.push(code);
+            }
+        }
+        Ok(codes)
+    }
+
+    /// One `EVAL` of [`OAUTH_CANCEL_SCRIPT`].
+    #[instrument(skip_all)]
+    async fn cancel_authorization_code(&self, code_hash: &Secret<String>) -> Result<bool> {
+        self.eval_oauth_write(
+            "cancel_authorization_code",
+            OAUTH_CANCEL_SCRIPT,
+            self.oauth_code_key(code_hash),
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// One `EVAL` of [`OAUTH_CODE_SCOPES_SCRIPT`].
+    #[instrument(skip_all)]
+    async fn update_authorization_code_scopes(
+        &self,
+        code_hash: &Secret<String>,
+        expected_scopes: &[String],
+        new_scopes: &[String],
+    ) -> Result<bool> {
+        let mut args = vec![serde_json::json!({ "scopes": new_scopes }).to_string()];
+        args.extend_from_slice(expected_scopes);
+        self.eval_oauth_write(
+            "update_authorization_code_scopes",
+            OAUTH_CODE_SCOPES_SCRIPT,
+            self.oauth_code_key(code_hash),
+            args,
+        )
+        .await
     }
 }
 
@@ -2742,19 +2943,65 @@ mod tests {
         }
     }
 
-    /// The full OAuth 2.1 persistence suite (OA1–OA6) against the Valkey
+    /// The full OAuth 2.1 persistence suite (OA1–OA8) against the Valkey
     /// store, with native-TTL reclamation in place of the sweep. A fresh key
     /// prefix per run keeps re-runs independent (fixture ids derive from the
     /// tag alone).
     #[tokio::test]
     #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
-    async fn valkey_oauth21_store_meets_oa1_through_oa6() {
+    async fn valkey_oauth21_store_meets_oa1_through_oa8() {
         let repo = create_test_repo().await;
         oidc_exchange_test_utils::oauth21_contract::assert_full_oauth21_conformance_native_expiry(
             &repo,
             "valkey-oauth21-conformance",
         )
         .await;
+        cleanup_prefix(&repo).await;
+    }
+
+    /// A user's code index expires on its own, some time after the last code in
+    /// it could matter; until then an approval drops the members that no longer
+    /// do, and the sweep leaves the index alone.
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn the_code_index_is_pruned_and_expires() {
+        use oidc_exchange_test_utils::oauth21_contract as oauth;
+
+        let repo = create_test_repo().await;
+        let tag = "valkey-code-index";
+        let index = repo.user_codes_key(&oauth::fixture_oauth_user_id(tag));
+        let base = oauth::oauth21_base_instant();
+        let lookback = AUTH_CODE_LOOKBACK_MAX;
+        let members = async || -> HashSet<String> {
+            repo.client.smembers(&index).await.expect("SMEMBERS probe")
+        };
+        let ttl = async || -> i64 { repo.client.ttl(&index).await.expect("TTL probe") };
+
+        let first = oauth::approved_code(&repo, tag, "first", base).await;
+        let first_ttl = ttl().await;
+        let wanted = lookback.as_secs() + oauth::FIXTURE_CODE_TTL_SECS;
+        assert!(
+            (wanted - 5..=wanted + 1).contains(&first_ttl),
+            "TTL={first_ttl}"
+        );
+        repo.cleanup_expired_sessions().await.expect("sweep");
+        assert_eq!(members().await, HashSet::from([code_index_member(&first)]));
+
+        // An approval from an instance whose clock is behind does not shorten
+        // the index's life.
+        let earlier = base - SignedDuration::from_mins(30);
+        let second = oauth::approved_code(&repo, tag, "second", earlier).await;
+        assert!(ttl().await > first_ttl - 5);
+        assert_eq!(members().await.len(), 2);
+
+        // Now out of every listing's reach: the older code but not the newer.
+        let later = first.expires_at + lookback;
+        let third = oauth::approved_code(&repo, tag, "third", later).await;
+        assert!(second.expires_at < first.expires_at);
+        assert_eq!(
+            members().await,
+            HashSet::from([code_index_member(&first), code_index_member(&third)])
+        );
         cleanup_prefix(&repo).await;
     }
 
