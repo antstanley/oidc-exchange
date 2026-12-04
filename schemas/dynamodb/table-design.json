@@ -33,13 +33,21 @@
       "pk": "SESSION#<refresh_token_hash>",
       "sk": "SESSION"
     },
+    "store_refresh_token": {
+      "operation": "TransactWriteItems (Put + Update)",
+      "description": "Put of the session, conditioned on attribute_not_exists(pk), and Update of the user roster (pk USER#<user_id>, sk USER), which adds the session to sessions and its family to families. See prune_session_roster for what comes first in about 1 of 8 calls."
+    },
+    "prune_session_roster": {
+      "operation": "GetItem (consistent) + TransactGetItems + BatchWrite (delete, only if expired items are left) + UpdateItem (conditioned, only if something has ended)",
+      "description": "Runs before the write in about 1 of 8 sign-ins and refreshes (the new token hash ends in 0 or 1), and when DynamoDB refuses the write because the roster item would exceed 400 KB, which is then tried once more. Reads the user roster (pk USER#<user_id>, sk USER), then in one transaction the roster and the items of up to 50 hashes in it: SESSION# for a live hash, RETIRED# for an old one. Deletes the items that expired more than 1 hour ago, and removes their hashes and those whose item is missing from the roster, on condition that the live hash of every family it changes is unchanged. A failure is logged and does not fail the sign-in or refresh."
+    },
     "list_live_sessions": {
       "operation": "GetItem (consistent) + BatchGetItem (consistent) + TransactGetItems (only if a session is missing)",
       "description": "Read the user roster (pk USER#<user_id>, sk USER), then the live session of each family it names. Sessions that are missing have expired or have just been refreshed: read them again together with the roster, at most 99 in one transaction. A session that is missing there while the roster still names it has ended; if the roster names another one for its family, read that one in the same way. Bounded retries, then an error."
     },
     "revoke_all_user_sessions": {
       "operation": "GetItem (consistent) + BatchWrite (delete) + UpdateItem (conditioned)",
-      "description": "Read the user roster, batch delete the live and retired items it names, then clear the roster on condition that its sessions set is unchanged (a refresh or a sign-in in between fails the condition, and the revocation starts again, bounded). Returns the number of sessions removed: families with a live generation (plus any pre-rotation live hash no family claims), not the number of hashes deleted"
+      "description": "Read the user roster, batch delete the live and retired items it names, then clear the roster on condition that its sessions set is unchanged (a refresh or a sign-in in between fails the condition, and the revocation starts again, bounded). Returns the number of sessions removed: families with a live generation (plus any pre-rotation live hash no family claims), each counted once across retries, not the number of hashes deleted"
     },
     "revoke_user_sessions_by_kind": {
       "operation": "GetItem (consistent) + BatchWrite (delete) + UpdateItem (conditioned)",
@@ -181,6 +189,15 @@
         "client_name": "S (optional)",
         "scopes": "L of S (canonical sorted order; absent on pre-migration items, read as [])",
         "ttl": "N (epoch seconds, DynamoDB TTL)"
+      }
+    },
+    "SessionRoster": {
+      "pk": "USER#<user_id>",
+      "sk": "USER",
+      "description": "Names every live session of the user and every retirement item, so that listings and revocations find them with a strongly consistent read. Written in the transaction that stores or refreshes a session. Expired entries stay until a sign-in or refresh prunes them. No GSI keys and no TTL.",
+      "attributes": {
+        "sessions": "SS (refresh_token_hash of each live session; absent if there are none)",
+        "families": "M (family_id -> M: live S, the live session's hash, empty once it is revoked or expired; members SS, the live hash and those of the family's RETIRED# items; session_kind S, absent on pre-migration entries, read as first_party)"
       }
     },
     "UserUniquenessGuard": {
