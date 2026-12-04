@@ -1,6 +1,6 @@
 # Configuration
 
-**Status:** Implemented · **Date:** 2026-12-03 · **Owner:** Ant Stanley · **Scope:** crates/core/src/config.rs, crates/server/src/bootstrap.rs, config/
+**Status:** Implemented · **Date:** 2026-12-04 · **Owner:** Ant Stanley · **Scope:** crates/core/src/config.rs, crates/server/src/bootstrap.rs, config/
 
 One TOML file drives the whole service. `RawConfig` mirrors the merged TOML input; `AppConfig`
 is the resolved configuration held by the service. Every entry point that constructs a running
@@ -339,7 +339,8 @@ optional `[audit.sqs] { queue_url, region }`.
 (default `"1m"`), per-window budgets `per_ip` (60), `per_ip_failures` (10), `per_subject`
 (10), `per_provider` (600), `max_concurrent_requests` (256), and `max_entries` (10000).
 Budgets are per key and per process; zero disables a scope. `per_ip_failures` is consumed only
-for authentication failures, preserving the normal IP allowance for legitimate requests.
+by authentication failures; an address that spends it is refused on every throttled route until
+that window ends ([04-http-api.md](04-http-api.md) → Middleware stack).
 
 ### `[key_manager]`
 

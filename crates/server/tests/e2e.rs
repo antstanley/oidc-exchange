@@ -1053,6 +1053,108 @@ async fn router_counts_invalid_grant_failures_but_not_malformed_requests() {
     );
 }
 
+/// An address that spends its `per_ip_failures` budget is refused before any
+/// provider work until the window ends, even with normal budget left. Another
+/// address is unaffected, refusals do not extend the lockout, and successful
+/// requests never draw the failure budget down.
+#[tokio::test]
+async fn failed_authentications_lock_an_address_out_until_the_window_ends() {
+    const FAILURE_BUDGET: u64 = 3;
+    let mut raw = base_raw();
+    raw.server.role = "exchange".to_string();
+    raw.server.issuer = "https://auth.example.com".to_string();
+    raw.rate_limit.enabled = true;
+    raw.audit.durability = "observe".to_string();
+    let config = Config::resolve(raw).expect("test config resolves");
+
+    let provider = MockIdentityProvider::new("test");
+    let audit = MockAuditLog::new();
+    let mut providers: HashMap<String, Box<dyn IdentityProvider>> = HashMap::new();
+    providers.insert("test".to_string(), Box::new(provider.clone()));
+    let service = AppService::new(
+        Box::new(MockRepository::new()),
+        Box::new(MockRepository::new()),
+        Box::new(MockKeyManager::new()),
+        Box::new(audit.clone()),
+        Box::new(MockUserSync::new()),
+        Box::new(oidc_exchange_adapters::noop::NoopRateLimiter::new()),
+        providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
+        config.clone(),
+    );
+    let window = Duration::from_secs(60);
+    let clock = TestClock::new(Instant::now());
+    let limiter = FixedWindowRateLimiter::with_clock(
+        window,
+        RateLimitBudgets {
+            per_ip: 1000,
+            per_ip_failures: FAILURE_BUDGET,
+            per_subject: 0,
+            per_provider: 0,
+        },
+        16,
+        Arc::new(clock.clone()),
+    )
+    .expect("valid fixed window limiter");
+    let app = build_router_with_rate_limiter(&config, service, Arc::new(limiter));
+
+    let exchange = "grant_type=authorization_code&code=test-code&redirect_uri=http://localhost/callback&provider=test";
+    let bad_refresh = "grant_type=refresh_token&refresh_token=not-a-token";
+    let send = |request: Request<Body>| {
+        let app = app.clone();
+        async move { app.oneshot(request).await.expect("router response") }
+    };
+
+    for _ in 0..FAILURE_BUDGET + 1 {
+        assert_eq!(send(token_request(exchange)).await.status(), StatusCode::OK);
+    }
+    for _ in 0..FAILURE_BUDGET {
+        assert_eq!(
+            send(token_request(bad_refresh)).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    let calls_before = provider.exchange_code_call_count().await;
+    clock.advance(window / 2);
+    for body in [bad_refresh, exchange] {
+        let response = send(token_request(body)).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response.headers().get("retry-after").unwrap(),
+            "30",
+            "Retry-After is the rest of the window the first failure opened"
+        );
+        assert_eq!(
+            body_to_json(response.into_body()).await["error"],
+            "slow_down"
+        );
+    }
+    assert_eq!(
+        provider.exchange_code_call_count().await,
+        calls_before,
+        "a locked-out address must not reach the provider"
+    );
+    let throttled = audit
+        .events()
+        .await
+        .into_iter()
+        .filter(|event| event.event_type == AuditEventType::ThrottleExceeded)
+        .count();
+    assert_eq!(throttled, 2, "each refusal is audited");
+
+    let mut other_address = token_request(exchange);
+    other_address
+        .extensions_mut()
+        .get_mut::<oidc_exchange::middleware::audit_context::AuditContext>()
+        .expect("token_request sets an audit context")
+        .client_addr = oidc_exchange_core::domain::ClientAddr::Peer("192.0.2.2".parse().unwrap());
+    assert_eq!(send(other_address).await.status(), StatusCode::OK);
+
+    clock.advance(window / 2);
+    assert_eq!(send(token_request(exchange)).await.status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn e2e_registration_policy_existing_users_only() {
     let planes = build_e2e_planes_with_config(test_config("existing_users_only"));

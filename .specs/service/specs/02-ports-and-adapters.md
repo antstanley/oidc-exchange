@@ -1,6 +1,6 @@
 # Ports and Adapters
 
-**Status:** Implemented · **Date:** 2026-12-03 · **Owner:** Ant Stanley · **Scope:** crates/core/src/ports, crates/adapters
+**Status:** Implemented · **Date:** 2026-12-04 · **Owner:** Ant Stanley · **Scope:** crates/core/src/ports, crates/adapters
 
 > **Read first:** [.specs/architecture-principles.md](../../architecture-principles.md) for
 > the inward-dependency rule and why ports are `Box<dyn Trait>`.
@@ -315,10 +315,13 @@ Builds the upstream provider's authorization redirect URL with `response_type=co
 
 ```rust
 async fn check_and_consume(&self, key: &RateLimitKey) -> Result<RateLimitDecision>;
+async fn check(&self, key: &RateLimitKey) -> Result<RateLimitDecision>;
+async fn consume(&self, key: &RateLimitKey) -> Result<RateLimitDecision>;
 
 enum RateLimitKey {
     ClientAddr(IpAddr),
     ClientAddrFailure(IpAddr),
+    OperatorAuth(IpAddr),
     Subject { provider: Option<String>, subject_hash: String },
     Provider(String),
 }
@@ -329,7 +332,10 @@ enum RateLimitDecision {
 }
 ```
 
-One call consumes one unit against one key and reports whether the caller may proceed.
+`check_and_consume` consumes one unit against one key and reports whether the caller may
+proceed. `check` reports whether the key's budget is already spent and consumes nothing; it
+guards the two budgets that only failed authentications draw down (`ClientAddrFailure`,
+`OperatorAuth`). `consume` draws down one unit after such a failure.
 `Subject.subject_hash` is a SHA-256 hex digest of the provider subject, so limiter state never
 holds a raw provider subject. A limiter error is logged and callers proceed; the in-process
 limiter is a backstop, not a global control.

@@ -144,11 +144,37 @@ impl FixedWindowRateLimiter {
             bucket.consumed += 1;
             return Ok(RateLimitDecision::Allow);
         }
+        Ok(self.deny(bucket, now))
+    }
+
+    /// Whether `key`'s budget is already spent at `now`, consuming nothing and
+    /// creating no bucket.
+    fn consult_at(&self, key: &RateLimitKey, now: Instant) -> Result<RateLimitDecision> {
+        let budget = self.budgets.for_key(key);
+        if budget == 0 {
+            return Ok(RateLimitDecision::Allow);
+        }
+
+        let state = self.state.lock().map_err(|_| Error::ConfigError {
+            detail: "in-process rate limiter state lock is poisoned".to_string(),
+        })?;
+        match state.get(key) {
+            Some(bucket)
+                if bucket.consumed >= budget
+                    && now.duration_since(bucket.started_at) < self.window =>
+            {
+                Ok(self.deny(bucket, now))
+            }
+            _ => Ok(RateLimitDecision::Allow),
+        }
+    }
+
+    /// Refuse until the window that `bucket` opened has ended.
+    fn deny(&self, bucket: &Bucket, now: Instant) -> RateLimitDecision {
         let elapsed = now.duration_since(bucket.started_at);
-        let remaining = self.window.saturating_sub(elapsed).as_secs().max(1);
-        Ok(RateLimitDecision::Deny {
-            retry_after_secs: remaining,
-        })
+        RateLimitDecision::Deny {
+            retry_after_secs: self.window.saturating_sub(elapsed).as_secs().max(1),
+        }
     }
 
     #[cfg(test)]
@@ -163,15 +189,8 @@ impl RateLimiter for FixedWindowRateLimiter {
         self.check_at(key, self.clock.now())
     }
 
-    // The exchange-plane fixed window has no consult-without-consume shape:
-    // its budgets meter requests, not failed attempts. The admin plane uses
-    // `AdminAuthRateLimiter`; routing an operator-auth key here is a wiring
-    // bug, surfaced loudly.
     async fn check(&self, key: &RateLimitKey) -> Result<RateLimitDecision> {
-        unreachable!(
-            "FixedWindowRateLimiter meters requests via check_and_consume; \
-             consult-only check is not part of its contract (key {key:?})"
-        )
+        self.consult_at(key, self.clock.now())
     }
 
     async fn consume(&self, key: &RateLimitKey) -> Result<RateLimitDecision> {
@@ -277,6 +296,35 @@ mod tests {
     }
 
     #[test]
+    fn consulting_a_budget_neither_consumes_it_nor_opens_a_window() {
+        let limiter = FixedWindowRateLimiter::new(Duration::from_secs(60), budgets(1), 4).unwrap();
+        let now = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(
+                limiter.consult_at(&key(1), now).unwrap(),
+                RateLimitDecision::Allow
+            );
+        }
+        assert_eq!(limiter.entry_count(), 0);
+
+        limiter.check_at(&key(1), now).unwrap();
+        assert_eq!(
+            limiter
+                .consult_at(&key(1), now + Duration::from_secs(20))
+                .unwrap(),
+            RateLimitDecision::Deny {
+                retry_after_secs: 40
+            }
+        );
+        assert_eq!(
+            limiter
+                .consult_at(&key(1), now + Duration::from_secs(60))
+                .unwrap(),
+            RateLimitDecision::Allow
+        );
+    }
+
+    #[test]
     fn zero_scope_budget_disables_only_that_scope() {
         let limiter = FixedWindowRateLimiter::new(
             Duration::from_secs(60),
@@ -294,6 +342,10 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(
                 limiter.check_at(&failure_key, now).unwrap(),
+                RateLimitDecision::Allow
+            );
+            assert_eq!(
+                limiter.consult_at(&failure_key, now).unwrap(),
                 RateLimitDecision::Allow
             );
         }

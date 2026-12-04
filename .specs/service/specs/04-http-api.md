@@ -1,6 +1,6 @@
 # HTTP API, Roles, and Bootstrap
 
-**Status:** Implemented · **Date:** 2026-12-03 · **Owner:** Ant Stanley · **Scope:** crates/server
+**Status:** Implemented · **Date:** 2026-12-04 · **Owner:** Ant Stanley · **Scope:** crates/server
 
 The axum layer: routes, middleware, the `role`-based route/adapter selection, the
 startup sequence, and the domain-error-to-HTTP mapping. Lives in `crates/server/src/`.
@@ -261,7 +261,10 @@ Applied to the router, outermost first:
 
 Public routes additionally use, in route-layer execution order, the per-IP throttle, access
 log, and concurrency guard. The throttle runs before handler/provider work; only `Peer`,
-`Forwarded` and `Reported` values become rate-limit keys. A denial returns `429 slow_down` and
+`Forwarded` and `Reported` values become rate-limit keys. It first consults the address's
+`per_ip_failures` budget without consuming it, and refuses the request when that budget is spent;
+otherwise the request consumes one unit of `per_ip`. A response that is a `401`, a `403`, or a
+`400 invalid_grant` then consumes one unit of `per_ip_failures`. A denial returns `429 slow_down` and
 `Retry-After`; every direct per-IP denial also emits the mandatory `ThrottleExceeded`
 `SecurityEvent` using the resolved `ClientAddr` and bounded User-Agent. Audit-sink failure is
 recorded through the mandatory-channel durability contract but cannot replace or otherwise alter
@@ -419,6 +422,13 @@ These mappings govern direct responses only. Errors delivered to a client by red
 
 ### Decisions
 
+- *Spent failure budget refuses the address.* **Once an address spends `per_ip_failures`, every
+  throttled route answers `429` until the window ends, valid requests included.** A guess cannot be
+  told from a valid request without evaluating it, and evaluating it answers the guess. Refusals
+  consume nothing, so they do not extend the window. The cost is that users behind one address
+  (a NAT gateway, an application backend) share the lockout, bounded by `window`; `0` disables it.
+  The check and the later consumption are separate steps, so requests already in flight can
+  overshoot the budget, up to `per_ip`.
 - *Role-driven wiring.* **`server.role` selects routes and adapters together.** A single
   build artifact covers public-only, admin-only, and combined deployments.
 - *Constant-time secret compare.* **Internal auth uses `subtle`.** Avoids timing oracles on

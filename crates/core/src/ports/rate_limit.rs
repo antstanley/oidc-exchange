@@ -1,15 +1,14 @@
 //! The rate-limit port: bounded budgets over [`RateLimitKey`]s.
 //!
-//! Two consumption shapes coexist because two planes need them:
+//! Two consumption shapes coexist because budgets meter two things:
 //!
-//! - The exchange plane throttles *requests*: every attempt draws down the
-//!   budget, so [`RateLimiter::check_and_consume`] decides and consumes in
-//!   one step.
-//! - The admin plane throttles *failed authentications only* (the source
-//!   spec requires that "a unit is consumed only by a failed attempt"), so
-//!   its callers consult [`RateLimiter::check`] before evaluating a
-//!   credential — consuming nothing — and call [`RateLimiter::consume`]
-//!   only when the attempt fails.
+//! - *Requests* (the exchange plane's per-IP, per-subject and per-provider
+//!   budgets): every attempt draws down the budget, so
+//!   [`RateLimiter::check_and_consume`] decides and consumes in one step.
+//! - *Failed authentications only* (the admin plane's operator budget and the
+//!   exchange plane's per-IP failure budget): callers consult
+//!   [`RateLimiter::check`] before evaluating a credential — consuming
+//!   nothing — and draw down a unit only when the attempt fails.
 
 use async_trait::async_trait;
 
