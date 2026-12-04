@@ -20,7 +20,7 @@
 // Cargo.toml stays the canonical source of the number. Idempotent: a no-op when the
 // versions already agree (e.g. no pending changesets).
 
-import { readFileSync, writeFileSync, existsSync, copyFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, copyFileSync, readdirSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -64,15 +64,27 @@ const DOC_TAG_PINS = [
 
 // Examples that install the published packages. They are outside the pnpm workspace, so
 // changesets does not update their ranges, and `^0.x` never accepts the next minor version.
-const EXAMPLE_PINS = [
-  ['express', ['node']],
-  ['fastify', ['node']],
-  ['hono', ['node']],
-  ['lambda', ['lambda', 'node']],
-  ['nextjs', ['node']],
-  ['serverless', ['lambda', 'node']],
-  ['sveltekit', ['node']],
-]
+// Every example is read from the folder, so a new one cannot be left behind.
+const EXAMPLES_DIR = 'examples/nodejs'
+const PUBLISHED_PIN = /"@oidc-exchange\/[a-z0-9-]+": "([^"]*)"/g
+
+function bumpExamplePins() {
+  const manifests = readdirSync(R(EXAMPLES_DIR), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => `${EXAMPLES_DIR}/${entry.name}/package.json`)
+    .filter((manifest) => existsSync(R(manifest)))
+    .sort()
+  if (manifests.length === 0) die(`${EXAMPLES_DIR}: found no example with a package.json`)
+  for (const manifest of manifests) {
+    const text = readFileSync(R(manifest), 'utf8')
+    const ranges = [...text.matchAll(PUBLISHED_PIN)].map((match) => match[1])
+    if (ranges.length === 0) die(`${manifest}: expected a range for an @oidc-exchange package, found none`)
+    const drifted = ranges.filter((range) => range !== `^${oldVersion}`)
+    if (drifted.length > 0) die(`${manifest}: expected every @oidc-exchange range to be ^${oldVersion}, found ${drifted.join(', ')}`)
+    writeFileSync(R(manifest), text.replace(PUBLISHED_PIN, (pin, range) => pin.replace(range, `^${newVersion}`)))
+    console.log(`  ✓ ${manifest}`)
+  }
+}
 
 // Replace the whole tag `v<oldVersion>` only: `v0.6.0` must not match inside
 // `v0.6.0-rc.1` or `v0.6.01`. Asserts the exact count like `sub`.
@@ -109,12 +121,7 @@ if (oldVersion !== newVersion) {
   // The install and verify examples pin the current release tag (download URL,
   // cosign certificate identity, installer --version).
   for (const [doc, count] of DOC_TAG_PINS) subTag(doc, count)
-  for (const [example, packages] of EXAMPLE_PINS) {
-    for (const name of packages) {
-      const pin = `"@oidc-exchange/${name}": "^`
-      sub(`examples/nodejs/${example}/package.json`, `${pin}${oldVersion}"`, `${pin}${newVersion}"`)
-    }
-  }
+  bumpExamplePins()
   run('Cargo.lock', 'cargo', ['update', '--workspace'], repoRoot)
   run('bindings/python/uv.lock', 'uv', ['lock'], R('bindings/python'))
 } else {
