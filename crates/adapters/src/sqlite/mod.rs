@@ -2701,6 +2701,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopped_deletion_can_be_finished() {
+        let (repo, _dir) = create_racing_test_repo().await;
+        let sessions = SqliteRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
+        user_status_contract::assert_stopped_deletion_can_be_finished(repo, sessions).await;
+    }
+
+    #[tokio::test]
     async fn overtaken_refresh_is_refused() {
         let (repo, _dir) = create_racing_test_repo().await;
         let users = || SqliteRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);

@@ -2136,7 +2136,7 @@ mod session_revocation {
     }
 
     #[tokio::test]
-    async fn unknown_and_soft_deleted_users_are_not_found() {
+    async fn unknown_users_and_one_session_of_a_deleted_user_are_not_found() {
         let repo = MockRepository::new();
         let audit = MockAuditLog::new();
         let svc = make_service_with_audit(
@@ -2156,14 +2156,10 @@ mod session_revocation {
             Err(Error::NotFound { .. })
         ));
 
+        // A deleted user's sessions can only be revoked together.
         let user_id = seed_user(&repo).await;
         let session = seed(&repo, 'a', &user_id).await;
         repo.delete_user(&user_id).await.expect("soft delete");
-        assert!(matches!(
-            svc.admin_revoke_user_sessions(&operator(), &user_id, None)
-                .await,
-            Err(Error::NotFound { .. })
-        ));
         assert!(matches!(
             svc.admin_revoke_user_session(
                 &operator(),

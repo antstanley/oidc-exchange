@@ -5284,6 +5284,25 @@ mod tests {
 
     #[tokio::test]
     #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn stopped_deletion_can_be_finished() {
+        let table_name = "oidc-exchange-test-stopped-deletion";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let repo = || {
+            DynamoRepository::new(
+                client.clone(),
+                table_name.to_string(),
+                TEST_REUSE_RETENTION_SECS,
+            )
+        };
+        user_status_contract::assert_stopped_deletion_can_be_finished(repo(), repo()).await;
+
+        // Clean up
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn overtaken_refresh_is_refused() {
         let table_name = "oidc-exchange-test-overtaken-refresh";
         let client = create_test_client().await;

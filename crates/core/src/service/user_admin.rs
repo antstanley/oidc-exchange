@@ -237,10 +237,15 @@ impl AppService {
     /// other kind) when it is `Some`. Unless the filter is `FirstParty`, this
     /// includes sessions that were approved and whose authorization codes have
     /// not been redeemed yet; they count too, and once this returns `Ok` none
-    /// of those codes can open a session. The user stays active, and what they
-    /// approve afterwards is unaffected. Emits the operator-attributed
+    /// of those codes can open a session. The user's status does not change, and
+    /// what they approve afterwards is unaffected. Emits the operator-attributed
     /// `AllSessionsRevoked` event with `detail.sessions_revoked`, including
     /// when the count is zero, and `detail.session_kind` when filtered.
+    ///
+    /// An unknown user is `NotFound`. Unlike the other session operations, this
+    /// one accepts a deleted user, so that an operator can finish a deletion that
+    /// stopped after it had written the status
+    /// ([`Self::apply_validated_patch`]).
     ///
     /// The count is one too high if a code being redeemed has its session
     /// stored just between the two steps below, each of which then stops it.
@@ -250,7 +255,13 @@ impl AppService {
         user_id: &str,
         session_kind: Option<SessionKind>,
     ) -> Result<u64> {
-        let user = self.load_live_user(user_id).await?;
+        let user = self
+            .user_repo
+            .get_user_by_id(user_id)
+            .await?
+            .ok_or_else(|| Error::NotFound {
+                detail: format!("user not found: {}", user_id),
+            })?;
         // Every authorization code opens an `oauth_client` session.
         let cancelled = match session_kind {
             Some(SessionKind::FirstParty) => 0,
@@ -453,9 +464,9 @@ impl AppService {
     /// belong to a reactivation that this suspension has just undone.
     ///
     /// The status is written first, so an error from the cancellation or the
-    /// revocation leaves the user suspended or deleted. Repeating a suspension
-    /// then does nothing more; [`Self::admin_revoke_user_sessions`] does both
-    /// steps again.
+    /// revocation leaves the user suspended or deleted. Repeating the request
+    /// then does neither step again; [`Self::admin_revoke_user_sessions`] does
+    /// both, also for a deleted user.
     async fn apply_validated_patch(&self, user_id: &str, patch: &UserPatch) -> Result<User> {
         // Claims patches are write-path ingress like set/merge claims: reject a
         // reserved name before anything is fetched or persisted.
@@ -549,7 +560,8 @@ impl AppService {
     /// is rejected with `Error::InvalidRequest`, and an unknown id returns
     /// `Error::NotFound`.
     /// On success, emits a blocking `UserDeleted` audit event, then notifies
-    /// user sync (non-blocking).
+    /// user sync (non-blocking). If the cancellation or the revocation fails,
+    /// neither is sent, also not later.
     pub async fn admin_delete_user(
         &self,
         operator: &OperatorPrincipal,
