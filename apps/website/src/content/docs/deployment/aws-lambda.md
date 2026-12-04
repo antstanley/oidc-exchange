@@ -14,7 +14,7 @@ An AWS Cloud Development Kit (CDK) example is in `examples/aws-web/infra/`. The 
 | Resource | Purpose |
 |----------|---------|
 | DynamoDB table | User and session storage (single-table design, on-demand billing) |
-| KMS key (ECC_NIST_P256) | JWT signing (keys never leave KMS) |
+| KMS key (ECC_NIST_P384) | JWT signing (keys never leave KMS) |
 | Amazon Simple Queue Service (SQS) queue | Store audit events (optional) |
 | Lambda function (`provided.al2023`) | The oidc-exchange binary |
 | API Gateway HTTP API | Routes traffic to Lambda |
@@ -54,7 +54,7 @@ aws dynamodb create-table \
 
 ```bash
 aws kms create-key \
-  --key-spec ECC_NIST_P256 \
+  --key-spec ECC_NIST_P384 \
   --key-usage SIGN_VERIFY \
   --description "oidc-exchange JWT signing key"
 ```
@@ -74,8 +74,8 @@ adapter = "kms"
 
 [key_manager.kms]
 key_id = "${KMS_KEY_ARN}"
-algorithm = "ES256"
-kid = "prod-1"
+algorithm = "ES384"
+kid = "prod-2"
 
 [repository]
 adapter = "dynamodb"

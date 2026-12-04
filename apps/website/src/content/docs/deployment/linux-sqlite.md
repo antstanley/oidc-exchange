@@ -63,7 +63,7 @@ sudo chown oidc-exchange:oidc-exchange /var/lib/oidc-exchange/lmdb
 ### 2. Generate a signing key
 
 ```bash
-openssl genpkey -algorithm ed25519 -out /etc/oidc-exchange/signing-key.pem
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out /etc/oidc-exchange/signing-key.pem
 chmod 600 /etc/oidc-exchange/signing-key.pem
 ```
 
@@ -82,8 +82,8 @@ adapter = "local"
 
 [key_manager.local]
 private_key_path = "/etc/oidc-exchange/signing-key.pem"
-algorithm = "EdDSA"
-kid = "prod-1"
+algorithm = "ES384"
+kid = "prod-2"
 
 [repository]
 adapter = "sqlite"
@@ -128,8 +128,8 @@ adapter = "local"
 
 [key_manager.local]
 private_key_path = "/etc/oidc-exchange/signing-key.pem"
-algorithm = "EdDSA"
-kid = "prod-1"
+algorithm = "ES384"
+kid = "prod-2"
 
 # Users in SQLite
 [repository]

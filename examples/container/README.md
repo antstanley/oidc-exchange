@@ -28,7 +28,7 @@ Generic container deployment with Docker Compose (for local development) and Kub
 2. Generate a signing key:
 
    ```sh
-   mkdir -p examples/container/keys && openssl genpkey -algorithm ed25519 -out examples/container/keys/signing-key.pem
+   mkdir -p examples/container/keys && openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out examples/container/keys/signing-key.pem
    ```
 
 3. Start the services:

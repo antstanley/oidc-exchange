@@ -14,8 +14,8 @@ adapter = "local"
 
 [key_manager.local]
 private_key_path = "./keys/signing.pem"
-algorithm = "EdDSA"
-kid = "key-1"
+algorithm = "ES384"
+kid = "key-2"
 
 [registration]
 mode = "open"

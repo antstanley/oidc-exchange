@@ -1,6 +1,6 @@
 # Configuration
 
-**Status:** Implemented · **Date:** 2026-12-01 · **Owner:** Ant Stanley · **Scope:** crates/core/src/config.rs, crates/server/src/bootstrap.rs, config/
+**Status:** Implemented · **Date:** 2026-12-03 · **Owner:** Ant Stanley · **Scope:** crates/core/src/config.rs, crates/server/src/bootstrap.rs, config/
 
 One TOML file drives the whole service. `RawConfig` mirrors the merged TOML input; `AppConfig`
 is the resolved configuration held by the service. Every entry point that constructs a running
@@ -343,11 +343,28 @@ for authentication failures, preserving the normal IP allowance for legitimate r
 
 ### `[key_manager]`
 
-`adapter` (`local` | `kms`), with `[key_manager.local] { private_key_path, algorithm, kid }`
-or `[key_manager.kms] { key_id, algorithm, kid }`. `algorithm` is a JWS `alg` name (RFC 7518
-§3.1), validated at load against the algorithms the selected adapter can actually produce —
-`EdDSA` for `local`, and `RS`/`PS`/`ES` 256/384/512 for `kms`. AWS `SigningAlgorithmSpec` names
-such as `ECDSA_SHA_256` are not accepted. Skipped (noop) in the `admin` role.
+`adapter` (`local` | `kms`), paired with `[key_manager.local] { private_key_path, algorithm, kid }`
+or `[key_manager.kms] { key_id, algorithm, kid }`. `algorithm` must be a standard JWS `alg` name
+(RFC 7518 §3.1) supported by the chosen adapter: `EdDSA` or `ES384` for `local`, and
+`RS`/`PS`/`ES` 256/384/512 for `kms`. AWS `SigningAlgorithmSpec` names such as `ECDSA_SHA_256`
+are rejected. Ignored (replaced by the noop adapter) when `server.role = "admin"`.
+
+`[key_manager.verification_keys.<name>] { kid, algorithm, public_key_path }` publishes an extra
+public key that only verifies tokens and never signs new ones. `<name>` is a label of your
+choice. `public_key_path` points to a public-key PEM file (`-----BEGIN PUBLIC KEY-----`, SPKI
+format) of at most 16 KiB, and `algorithm` can be any algorithm supported by either adapter. The
+service reads this file at startup and fails fast if it contains a private key, does not match
+`algorithm`, or is an RSA key outside 2048–4096 bits. Both local and KMS deployments use the same
+public-key file format, so retired private keys never need to remain on the host.
+
+To rotate keys safely: publish the new public key under `verification_keys`; wait for verifier
+caches to expire; switch the new key to be the active signing key and move the old public key to
+`verification_keys`; wait for the longest token signed by the old key to expire; then remove the
+old key. Until the old key is removed, anyone holding it could still forge valid tokens, so a
+compromised key should be removed immediately without an overlap period.
+
+At startup, the service logs a structured warning for every published key (active or
+verification-only) that uses `EdDSA` or `ES256`.
 
 ### `[repository]` (users + sessions)
 
@@ -438,7 +455,8 @@ The closed domains:
 | `token.access_token_ttl`, `token.refresh_token_ttl`, `server.request_timeout` | `Duration` | `<integer><s\|m\|h\|d>`, no overflow |
 | `token.refresh_rotation_grace` | `Duration` | strictly positive, at most `60s` |
 | `token.refresh_reuse_retention`, `session_repository.cleanup_interval` | `Duration` | strictly positive |
-| `key_manager.local.algorithm` | `SigningAlgorithm` | `EdDSA` — the only algorithm the local adapter can produce |
+| `key_manager.local.algorithm` | `SigningAlgorithm` | `EdDSA` \| `ES384` |
+| `key_manager.verification_keys.<name>.algorithm` | `SigningAlgorithm` | `EdDSA` or any `key_manager.kms.algorithm` value |
 | `key_manager.kms.algorithm` | `SigningAlgorithm` | `RS256` \| `RS384` \| `RS512` \| `PS256` \| `PS384` \| `PS512` \| `ES256` \| `ES384` \| `ES512` (JWS names, RFC 7518 §3.1 — not AWS `SigningAlgorithmSpec` names) |
 | `audit.adapter` | `AuditAdapter` | `noop` \| `stdout` \| `stderr` \| `auto` \| `sqs` |
 | `audit.blocking_threshold`, `audit.emit_threshold` | `AuditSeverity` | syslog severity name |
@@ -465,7 +483,7 @@ The closed domains:
 | `oauth21.cimd.max_cache_entries` | `usize` | `1..=4096` |
 | `oauth21.cimd.allowed_hosts[]`, `blocked_hosts[]` | `CimdHostPattern` | ASCII DNS hostname, `*.domain` wildcard (at least two labels after `*.`, no port), or `host:port` (no scheme/path/query/fragment/userinfo/IP literal); at most 256 entries per list |
 
-Seven cross-field checks run in the same pass:
+These cross-field checks run in the same pass:
 
 - **Internal-API secret.** When the internal API will be served (`server.role` is `admin` or
   `all` and `internal_api.enabled = true`), `internal_api.shared_secret` must be present and
@@ -476,7 +494,11 @@ Seven cross-field checks run in the same pass:
 - **Algorithm truthfulness.** The key manager reports the algorithm derived from the key
   material it loaded; resolution compares the operator's declared `algorithm` against it and
   fails when they disagree. The configured value is an assertion to verify, never metadata to
-  republish.
+  republish. A KMS signing key is the exception in timing: the service does not contact KMS at
+  startup, so a mismatch fails the first signing or `/keys` request instead.
+- **Unique published key IDs.** You can configure up to 8 verification keys
+  (`MAX_VERIFICATION_KEYS`), and every key's `kid` must be distinct from the other verification
+  keys and from the active signing key.
 - **Resource audience uniqueness.** Every `[oauth21.resources.<name>].uri` must be distinct
   from every other resource's `uri`, distinct from `token.audience`, and — whenever
   `internal_api` serves `operator_token` — distinct from `internal_api.token_audience`.

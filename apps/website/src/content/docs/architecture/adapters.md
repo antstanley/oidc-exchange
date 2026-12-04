@@ -103,23 +103,23 @@ The `[key_manager]` section controls how access tokens are signed. Access tokens
 
 ### Local key signing
 
-The local adapter loads a private key from disk and signs tokens within the service. It supports only Ed25519 (EdDSA) keys. Other algorithms cause a startup error.
+The local adapter loads a private key file from disk and signs tokens inside the service. It accepts P-384 (`ES384`) and Ed25519 (`EdDSA`) keys in standard PKCS#8 PEM format. Choose P-384 for new deployments—Ed25519 still works for existing setups, though the service logs a warning at startup. Any other algorithm, or a key file that does not match the configured `algorithm`, causes startup to fail.
 
 ```toml
 [key_manager]
 adapter = "local"
 
 [key_manager.local]
-private_key_path = "./keys/ed25519.pem"
-algorithm = "EdDSA"        # Ed25519; the only algorithm the local key manager accepts
+private_key_path = "./keys/signing-key.pem"
+algorithm = "ES384"        # P-384; "EdDSA" (Ed25519) is also accepted
 kid = "key-1"
 ```
 
 Generate a key:
 
 ```bash
-# Ed25519
-openssl genpkey -algorithm ed25519 -out keys/ed25519.pem
+# P-384
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out keys/signing-key.pem
 ```
 
 Local key management is suitable for development and single-server deployments. AWS Key Management Service (KMS) provides managed key protection and access control.
@@ -134,11 +134,19 @@ adapter = "kms"
 
 [key_manager.kms]
 key_id = "arn:aws:kms:us-east-1:123456789:key/abcd-1234"
-algorithm = "ES256"
+algorithm = "ES384"
 kid = "prod-key-1"
 ```
 
-KMS handles key rotation transparently. The AWS software development kit (SDK) obtains credentials from sources such as environment variables, instance profiles, or ECS task roles.
+For new deployments, use a P-384 key (`ECC_NIST_P384` with `ES384`) or an RSA key of at least 3072 bits (`RSA_3072` with `PS256` or `RS256`). These match the minimum traditional key sizes recommended in the NSA's December 2026 post-quantum advisory. Avoid `ES256` (P-256) for new setups: it is not on that recommended list, and some cryptographers interpret the advisory as a warning about 256-bit curves.
+
+AWS KMS does not rotate asymmetric keys automatically. To replace a key, create a new KMS key and follow [Rotate signing keys](/guides/key-rotation/). Set `key_id` to the key's full ARN rather than an alias—the service fetches the public key once and caches it for the life of the process, so pointing an alias at a new key would leave running instances serving the old public key.
+
+The AWS software development kit (SDK) reads credentials from your environment, such as environment variables, EC2 instance profiles, or ECS task roles.
+
+### Verification keys
+
+You can publish extra public keys alongside your active signing key using `[key_manager.verification_keys.<name>]`. These keys are only used to verify tokens, never to sign new ones. Use them when rotating keys so tokens issued with the previous key keep working during the transition. See [Rotate signing keys](/guides/key-rotation/).
 
 ### Noop
 

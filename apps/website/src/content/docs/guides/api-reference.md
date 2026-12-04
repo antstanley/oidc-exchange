@@ -206,7 +206,7 @@ token=dGhpcyBpcyBhIHJlZnJlc2ggdG9rZW4...
 
 ### GET /keys
 
-The endpoint returns the JSON Web Key Set (JWKS) containing public keys for verifying access token signatures. Your API uses these keys to validate tokens.
+This endpoint returns the JSON Web Key Set (JWKS) containing the public keys your APIs use to verify access token signatures. The active signing key is always listed first. During a [key rotation](/guides/key-rotation/), the response contains more than one key, so your API should pick the right key using the token's key ID (`kid`).
 
 **Response (200 OK):**
 
@@ -214,12 +214,13 @@ The endpoint returns the JSON Web Key Set (JWKS) containing public keys for veri
 {
   "keys": [
     {
-      "kty": "OKP",
-      "crv": "Ed25519",
-      "alg": "EdDSA",
+      "kty": "EC",
+      "crv": "P-384",
+      "alg": "ES384",
       "use": "sig",
       "kid": "key-1",
-      "x": "..."
+      "x": "...",
+      "y": "..."
     }
   ]
 }
@@ -240,11 +241,11 @@ Returns the standard OpenID Connect discovery document.
   "grant_types_supported": ["authorization_code", "refresh_token"],
   "response_types_supported": ["code"],
   "subject_types_supported": ["public"],
-  "id_token_signing_alg_values_supported": ["EdDSA"]
+  "id_token_signing_alg_values_supported": ["ES384"]
 }
 ```
 
-The `id_token_signing_alg_values_supported` field contains the configured key manager's algorithm.
+The `id_token_signing_alg_values_supported` field lists the algorithm for every key published at `/keys`, with the active signing key's algorithm first.
 
 ### GET /health
 

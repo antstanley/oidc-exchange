@@ -84,18 +84,19 @@ curl https://auth.example.com/keys
 {
   "keys": [
     {
-      "kty": "OKP",
-      "crv": "Ed25519",
-      "alg": "EdDSA",
+      "kty": "EC",
+      "crv": "P-384",
+      "alg": "ES384",
       "use": "sig",
       "kid": "key-1",
-      "x": "..."
+      "x": "...",
+      "y": "..."
     }
   ]
 }
 ```
 
-Configure a JWT library with JWKS support to use `https://auth.example.com/keys`. Configure key caching and refresh according to the library's documentation.
+Configure a JWT library with JWKS support to fetch keys from `https://auth.example.com/keys`. Make sure your library matches keys using the token's key ID (`kid`) and refreshes `/keys` whenever it sees an unrecognized `kid`. During a [key rotation](/guides/key-rotation/), the service publishes more than one key at a time. Follow your library's documentation to configure key caching and refresh intervals.
 
 ### Verification flow
 
@@ -133,7 +134,7 @@ curl https://auth.example.com/.well-known/openid-configuration
   "grant_types_supported": ["authorization_code", "refresh_token"],
   "response_types_supported": ["code"],
   "subject_types_supported": ["public"],
-  "id_token_signing_alg_values_supported": ["EdDSA"]
+  "id_token_signing_alg_values_supported": ["ES384"]
 }
 ```
 

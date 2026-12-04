@@ -8,8 +8,8 @@ adapter = "local"
 
 [key_manager.local]
 private_key_path = "./keys/signing-key.pem"
-algorithm = "EdDSA"
-kid = "dev-1"
+algorithm = "ES384"
+kid = "dev-2"
 
 [repository]
 adapter = "postgres"

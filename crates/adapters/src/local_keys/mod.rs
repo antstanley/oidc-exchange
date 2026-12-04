@@ -2,41 +2,74 @@ use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ed25519_dalek::pkcs8::DecodePrivateKey;
-use ed25519_dalek::SigningKey;
 use oidc_exchange_core::error::{Error, Result};
 use oidc_exchange_core::ports::KeyManager;
 
+/// Byte length of a P-384 field element, the width of a JWK `x` or `y`.
+const P384_COORD_LEN: usize = 48;
+
+/// Raw `r || s` byte length of a JWS ES384 signature (RFC 7518 §3.4).
+const ES384_SIGNATURE_LEN: usize = 2 * P384_COORD_LEN;
+
+/// The private key a [`LocalKeyManager`] signs with. The variant, not the
+/// operator's configured string, determines the published algorithm.
+#[derive(Debug)]
+enum LocalSigningKey {
+    Ed25519(ed25519_dalek::SigningKey),
+    P384(p384::ecdsa::SigningKey),
+}
+
+impl LocalSigningKey {
+    fn algorithm(&self) -> &'static str {
+        match self {
+            Self::Ed25519(_) => "EdDSA",
+            Self::P384(_) => "ES384",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct LocalKeyManager {
-    signing_key: SigningKey,
-    algorithm: String,
+    signing_key: LocalSigningKey,
     kid: String,
 }
 
 impl LocalKeyManager {
-    /// Create a `LocalKeyManager` from PEM-encoded PKCS#8 Ed25519 private key bytes.
+    /// Create a `LocalKeyManager` from PEM-encoded PKCS#8 private key bytes: a
+    /// P-384 key for `ES384`, an Ed25519 key for `EdDSA`. Key material of the
+    /// other type is an error, never a silent change of algorithm.
     pub fn from_pem(pem_contents: &[u8], algorithm: &str, kid: &str) -> Result<Self> {
         let pem_str = std::str::from_utf8(pem_contents).map_err(|e| Error::KeyError {
             detail: format!("invalid UTF-8 in PEM data: {e}"),
         })?;
 
-        let signing_key = SigningKey::from_pkcs8_pem(pem_str).map_err(|e| Error::KeyError {
-            detail: format!("failed to parse Ed25519 PKCS#8 PEM: {e}"),
-        })?;
-
-        if algorithm != "EdDSA" {
-            return Err(Error::KeyError {
-                detail: format!(
-                    "local Ed25519 key material requires signing algorithm \"EdDSA\", got {algorithm:?}"
-                ),
-            });
-        }
+        let signing_key = match algorithm {
+            "EdDSA" => ed25519_dalek::SigningKey::from_pkcs8_pem(pem_str)
+                .map(LocalSigningKey::Ed25519)
+                .map_err(|e| Error::KeyError {
+                    detail: format!("failed to parse Ed25519 PKCS#8 PEM for EdDSA: {e}"),
+                })?,
+            "ES384" => p384::ecdsa::SigningKey::from_pkcs8_pem(pem_str)
+                .map(LocalSigningKey::P384)
+                .map_err(|e| Error::KeyError {
+                    detail: format!("failed to parse P-384 PKCS#8 PEM for ES384: {e}"),
+                })?,
+            other => {
+                return Err(Error::KeyError {
+                    detail: format!(
+                        "local keys require signing algorithm \"ES384\" or \"EdDSA\", got {other:?}"
+                    ),
+                });
+            }
+        };
+        assert_eq!(
+            signing_key.algorithm(),
+            algorithm,
+            "the parsed key type must match the declared algorithm"
+        );
 
         Ok(Self {
             signing_key,
-            // The Ed25519 parser above establishes this value; never publish
-            // an operator-supplied label as signing metadata.
-            algorithm: "EdDSA".to_owned(),
             kid: kid.to_owned(),
         })
     }
@@ -53,44 +86,83 @@ impl LocalKeyManager {
 #[async_trait]
 impl KeyManager for LocalKeyManager {
     async fn sign(&self, payload: &[u8]) -> Result<Vec<u8>> {
-        use ed25519_dalek::Signer;
-        let signature = self.signing_key.sign(payload);
-        Ok(signature.to_bytes().to_vec())
+        match &self.signing_key {
+            LocalSigningKey::Ed25519(key) => {
+                use ed25519_dalek::Signer;
+                Ok(key.sign(payload).to_bytes().to_vec())
+            }
+            LocalSigningKey::P384(key) => {
+                use p384::ecdsa::signature::Signer;
+                let signature: p384::ecdsa::Signature = key.sign(payload);
+                let raw = signature.to_bytes().to_vec();
+                assert_eq!(
+                    raw.len(),
+                    ES384_SIGNATURE_LEN,
+                    "an ES384 signature must be the fixed raw r||s width"
+                );
+                Ok(raw)
+            }
+        }
     }
 
     async fn verify(&self, payload: &[u8], signature: &[u8]) -> Result<bool> {
-        use ed25519_dalek::{Signature, Verifier};
-        let sig_bytes: [u8; 64] = signature.try_into().map_err(|_| Error::KeyError {
-            detail: format!(
-                "invalid Ed25519 signature length: expected 64, got {}",
-                signature.len()
-            ),
-        })?;
-        let sig = Signature::from_bytes(&sig_bytes);
-        Ok(self
-            .signing_key
-            .verifying_key()
-            .verify(payload, &sig)
-            .is_ok())
+        match &self.signing_key {
+            LocalSigningKey::Ed25519(key) => {
+                use ed25519_dalek::{Signature, Verifier};
+                let sig_bytes: [u8; 64] = signature.try_into().map_err(|_| Error::KeyError {
+                    detail: format!(
+                        "invalid Ed25519 signature length: expected 64, got {}",
+                        signature.len()
+                    ),
+                })?;
+                let sig = Signature::from_bytes(&sig_bytes);
+                Ok(key.verifying_key().verify(payload, &sig).is_ok())
+            }
+            LocalSigningKey::P384(key) => {
+                use p384::ecdsa::signature::Verifier;
+                let Ok(sig) = p384::ecdsa::Signature::from_slice(signature) else {
+                    return Ok(false);
+                };
+                Ok(key.verifying_key().verify(payload, &sig).is_ok())
+            }
+        }
     }
 
     async fn public_jwk(&self) -> Result<serde_json::Value> {
-        let verifying_key = self.signing_key.verifying_key();
-        let pub_bytes = verifying_key.to_bytes();
-        let x = URL_SAFE_NO_PAD.encode(pub_bytes);
-
-        Ok(serde_json::json!({
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "alg": self.algorithm,
-            "use": "sig",
-            "kid": self.kid,
-            "x": x,
-        }))
+        match &self.signing_key {
+            LocalSigningKey::Ed25519(key) => Ok(serde_json::json!({
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "alg": self.algorithm(),
+                "use": "sig",
+                "kid": self.kid,
+                "x": URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes()),
+            })),
+            LocalSigningKey::P384(key) => {
+                // Uncompressed SEC1 point: 0x04 || x || y.
+                let point = key.verifying_key().to_sec1_point(false);
+                let bytes = point.as_bytes();
+                assert_eq!(
+                    bytes.len(),
+                    1 + 2 * P384_COORD_LEN,
+                    "an uncompressed P-384 point must be 97 bytes"
+                );
+                let (x, y) = bytes[1..].split_at(P384_COORD_LEN);
+                Ok(serde_json::json!({
+                    "kty": "EC",
+                    "crv": "P-384",
+                    "alg": self.algorithm(),
+                    "use": "sig",
+                    "kid": self.kid,
+                    "x": URL_SAFE_NO_PAD.encode(x),
+                    "y": URL_SAFE_NO_PAD.encode(y),
+                }))
+            }
+        }
     }
 
     fn algorithm(&self) -> &str {
-        &self.algorithm
+        self.signing_key.algorithm()
     }
 
     fn key_id(&self) -> &str {
@@ -102,7 +174,8 @@ impl KeyManager for LocalKeyManager {
 mod tests {
     use super::*;
     use ed25519_dalek::pkcs8::EncodePrivateKey;
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
+    use p384::elliptic_curve::Generate as _;
     use std::io::Write;
 
     #[tokio::test]
@@ -229,6 +302,60 @@ mod tests {
                 );
             }
             other => panic!("expected KeyError, got: {other:?}"),
+        }
+    }
+
+    fn p384_pem() -> String {
+        p384::ecdsa::SigningKey::generate()
+            .to_pkcs8_pem(p384::pkcs8::LineEnding::LF)
+            .expect("P-384 key encodes as PKCS#8 PEM")
+            .to_string()
+    }
+
+    /// The published JWK alone, read by an independent JOSE implementation, must
+    /// verify a signature this manager produced.
+    #[tokio::test]
+    async fn es384_signature_verifies_against_the_published_jwk() {
+        let manager = LocalKeyManager::from_pem(p384_pem().as_bytes(), "ES384", "p384-1")
+            .expect("P-384 key loads");
+        assert_eq!(manager.algorithm(), "ES384");
+
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES384","typ":"at+jwt","kid":"p384-1"}"#);
+        let claims = URL_SAFE_NO_PAD.encode(br#"{"sub":"usr_1"}"#);
+        let signing_input = format!("{header}.{claims}");
+        let signature = manager.sign(signing_input.as_bytes()).await.unwrap();
+        assert_eq!(signature.len(), ES384_SIGNATURE_LEN);
+
+        let jwk: jsonwebtoken::jwk::Jwk =
+            serde_json::from_value(manager.public_jwk().await.unwrap()).expect("valid JWK");
+        let key = jsonwebtoken::DecodingKey::from_jwk(&jwk).expect("usable JWK");
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES384);
+        validation.required_spec_claims.clear();
+        validation.validate_exp = false;
+        let token = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(&signature));
+        jsonwebtoken::decode::<serde_json::Value>(&token, &key, &validation)
+            .expect("an independent verifier accepts the token");
+    }
+
+    #[tokio::test]
+    async fn es384_verify_rejects_tampering_and_malformed_signatures() {
+        let manager = LocalKeyManager::from_pem(p384_pem().as_bytes(), "ES384", "k").unwrap();
+        let signature = manager.sign(b"payload").await.unwrap();
+        assert!(manager.verify(b"payload", &signature).await.unwrap());
+        assert!(!manager.verify(b"tampered", &signature).await.unwrap());
+        assert!(!manager.verify(b"payload", &signature[1..]).await.unwrap());
+        assert!(!manager.verify(b"payload", &[]).await.unwrap());
+    }
+
+    #[test]
+    fn declared_algorithm_must_match_the_key_type() {
+        let ed25519_pem = SigningKey::generate(&mut rand::rng())
+            .to_pkcs8_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF)
+            .unwrap();
+        for (pem, algorithm) in [(p384_pem(), "EdDSA"), (ed25519_pem.to_string(), "ES384")] {
+            let err = LocalKeyManager::from_pem(pem.as_bytes(), algorithm, "k")
+                .expect_err("mismatched key type must be refused");
+            assert!(err.to_string().contains(algorithm), "{err}");
         }
     }
 }

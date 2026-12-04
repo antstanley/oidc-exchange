@@ -113,14 +113,21 @@ impl AppService {
         }
     }
 
-    /// Return the public key in JWK format for the JWKS endpoint.
-    pub async fn public_jwk(&self) -> Result<serde_json::Value> {
-        self.keys.public_jwk().await
+    /// Return every published key in JWK format for the JWKS endpoint, signing
+    /// key first.
+    pub async fn public_jwks(&self) -> Result<Vec<serde_json::Value>> {
+        let jwks = self.keys.public_jwks().await?;
+        assert!(
+            !jwks.is_empty(),
+            "a key manager must publish at least its signing key"
+        );
+        Ok(jwks)
     }
 
-    /// Return the signing algorithm identifier (e.g. "EdDSA", "ES256").
-    pub fn signing_algorithm(&self) -> &str {
-        self.keys.algorithm()
+    /// Return the distinct algorithms of the published keys (e.g. "ES384"),
+    /// signing algorithm first.
+    pub fn published_algorithms(&self) -> Vec<&str> {
+        self.keys.published_algorithms()
     }
 
     /// The shared [`RateLimiter`] port instance.
@@ -295,7 +302,7 @@ impl AppService {
         let header_bytes = URL_SAFE_NO_PAD
             .decode(header_seg)
             .map_err(|_| REASON_MALFORMED)?;
-        pin_access_token_header(&header_bytes, self.keys.algorithm(), self.keys.key_id())?;
+        let header = pin_access_token_header(&header_bytes, self.keys.as_ref())?;
 
         // Verify over the original serialized bytes: the JWS signature covers
         // the segments exactly as received, and re-encoding could normalize
@@ -306,7 +313,12 @@ impl AppService {
             .map_err(|_| REASON_MALFORMED)?;
         let verified = self
             .keys
-            .verify(signing_input.as_bytes(), &signature_bytes)
+            .verify_with(
+                &header.kid,
+                &header.alg,
+                signing_input.as_bytes(),
+                &signature_bytes,
+            )
             .await
             .map_err(|_| REASON_BAD_SIGNATURE)?;
         if !verified {
@@ -524,32 +536,34 @@ fn split_jws_segments(token: &str) -> std::result::Result<(&str, &str, &str), &'
     Err(REASON_MALFORMED)
 }
 
-/// Decode and pin the access-token header to exactly what this service
-/// mints: the key manager's algorithm and key id, and the RFC 9068
-/// access-token media type.
+/// Decode the access-token header and pin it to what this service mints: a
+/// published key with the algorithm it was published under, and the RFC 9068
+/// access-token media type. The returned header selects the verification key.
 fn pin_access_token_header(
     header_bytes: &[u8],
-    algorithm: &str,
-    key_id: &str,
-) -> std::result::Result<(), &'static str> {
+    keys: &dyn KeyManager,
+) -> std::result::Result<AccessTokenHeader, &'static str> {
     // Preconditions on the pin values themselves: an unconfigured key
     // manager would make every pin comparison vacuous.
     assert!(
-        !algorithm.is_empty(),
+        !keys.algorithm().is_empty(),
         "key manager must report an algorithm"
     );
-    assert!(!key_id.is_empty(), "key manager must report a key id");
+    assert!(
+        !keys.key_id().is_empty(),
+        "key manager must report a key id"
+    );
 
     let header: AccessTokenHeader =
         serde_json::from_slice(header_bytes).map_err(|_| REASON_WRONG_TYPE)?;
 
-    if header.alg != algorithm || header.kid != key_id {
+    if !keys.publishes(&header.kid, &header.alg) {
         return Err(REASON_WRONG_KEY);
     }
     if header.typ != ACCESS_TOKEN_TYP {
         return Err(REASON_WRONG_TYPE);
     }
-    Ok(())
+    Ok(header)
 }
 
 /// Validate the typed claims of a signature-verified payload: issuer,

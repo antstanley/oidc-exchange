@@ -93,8 +93,8 @@ role = "{{ user.metadata.role | default: 'user' }}"
 adapter = "local"
 
 [key_manager.local]
-private_key_path = "./keys/ed25519.pem"
-algorithm = "EdDSA"
+private_key_path = "./keys/signing-key.pem"
+algorithm = "ES384"
 kid = "key-1"
 
 [repository]
@@ -122,7 +122,7 @@ endpoint_origins = ["https://oauth2.googleapis.com", "https://www.googleapis.com
 
 ```bash
 mkdir -p keys data
-openssl genpkey -algorithm ed25519 -out keys/ed25519.pem
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out keys/signing-key.pem
 ```
 
 ## Run

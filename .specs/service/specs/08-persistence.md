@@ -1,6 +1,6 @@
 # Persistence
 
-**Status:** Implemented · **Date:** 2026-12-01 · **Owner:** Ant Stanley · **Scope:** crates/adapters storage, schemas/
+**Status:** Implemented · **Date:** 2026-12-03 · **Owner:** Ant Stanley · **Scope:** crates/adapters storage, schemas/
 
 How the domain entities ([01-domain-model.md](01-domain-model.md)) are stored by each
 repository adapter. The adapter-agnostic logical model is `schemas/datamodel.schema.json`; the
@@ -184,7 +184,7 @@ is instead denied by Postgres itself — the connected role lacks DDL rights and
 with SQLSTATE `42501` (`insufficient_privilege`) — `create_pool` degrades only after verifying
 the invariants the migration would have established. It logs a structured warning and probes
 for the `users` and `sessions` tables; the `idx_users_external_id_provider` index, which must
-exist, be **unique**, and be **partial** (`indisunique` and a non-null `indpred` in `pg_index`);
+exist on the service's own `users` table (not on a table with the same name in another schema), be **unique**, and be **partial** (`indisunique` and a non-null `indpred` in `pg_index`);
 and the `users.version` column. The pool is returned only when every probe passes. If any is
 missing or the probe itself fails, `create_pool` returns the **original** migration error and
 startup fails — an inconclusive probe must not mask denied DDL. Table presence alone is not

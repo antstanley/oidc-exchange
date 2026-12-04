@@ -1,5 +1,6 @@
 pub mod cimd;
 pub mod dynamo;
+pub mod key_ring;
 pub mod kms;
 pub mod lmdb;
 pub mod local_keys;

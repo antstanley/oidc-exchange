@@ -19,7 +19,7 @@ fn grant_types_supported(id_token_grant_enabled: bool) -> Vec<&'static str> {
 
 pub async fn openid_config_handler(State(state): State<AppState>) -> impl IntoResponse {
     let issuer = state.config.server.issuer.as_ref();
-    let alg = state.service.signing_algorithm();
+    let algorithms = state.service.published_algorithms();
     let grant_types = grant_types_supported(state.config.grants.id_token);
     assert!(
         grant_types.contains(&"authorization_code") && grant_types.contains(&"refresh_token"),
@@ -38,7 +38,7 @@ pub async fn openid_config_handler(State(state): State<AppState>) -> impl IntoRe
         "grant_types_supported": grant_types,
         "response_types_supported": ["code"],
         "subject_types_supported": ["public"],
-        "id_token_signing_alg_values_supported": [alg]
+        "id_token_signing_alg_values_supported": algorithms
     }))
 }
 

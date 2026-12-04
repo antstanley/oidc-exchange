@@ -70,7 +70,7 @@ Ports are asynchronous Rust traits defined in `crates/core/src/ports/`. They spe
 |---|---|---|---|
 | User storage | `UserRepository` | Create, read, update, and delete user records | DynamoDB, PostgreSQL, SQLite |
 | Session-only storage | `SessionRepository` | Optional override for session operations only | Valkey, LMDB |
-| Key management | `KeyManager` | Sign JSON Web Tokens (JWTs) and export public keys | Local (Ed25519), AWS KMS (RSA, ECDSA), Noop |
+| Key management | `KeyManager` | Sign JSON Web Tokens (JWTs) and export public keys | Local (P-384, Ed25519), AWS KMS (RSA, ECDSA), Noop |
 | Audit logging | `AuditLog` | Compliance and security event recording | Noop, Stdout/Stderr, SQS |
 | Identity provider | `IdentityProvider` | Code exchange, ID token validation, revocation | Standard OIDC, Apple, atproto (planned) |
 | User sync | `UserSync` | Notify external systems of user lifecycle events | Webhook, Noop |

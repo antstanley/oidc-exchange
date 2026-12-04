@@ -39,6 +39,32 @@ impl KmsKeyManager {
         }
     }
 
+    /// A manager whose public key is already cached, so `verify` and
+    /// `public_jwk` never call KMS. `sign` would still call it.
+    #[cfg(test)]
+    pub(crate) fn with_public_key_for_tests(
+        algorithm: SigningAlgorithm,
+        kid: &str,
+        spki_der: &[u8],
+    ) -> Self {
+        let config = aws_sdk_kms::Config::builder()
+            .behavior_version(aws_sdk_kms::config::BehaviorVersion::latest())
+            .region(aws_sdk_kms::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_kms::config::Credentials::new(
+                "fake", "fake", None, None, "test",
+            ))
+            .build();
+        let jwk = parse_spki_to_jwk(spki_der, algorithm.as_str(), kid)
+            .expect("test SPKI must match the algorithm");
+        Self {
+            client: aws_sdk_kms::Client::from_conf(config),
+            key_id: "arn:aws:kms:us-east-1:000000000000:key/test".to_owned(),
+            algorithm,
+            kid: kid.to_owned(),
+            public_key: tokio::sync::OnceCell::new_with(Some((spki_der.to_vec(), jwk))),
+        }
+    }
+
     /// Parse the algorithm string into the AWS SDK enum.
     fn signing_algorithm(&self) -> Result<SigningAlgorithmSpec> {
         match self.algorithm {
@@ -67,7 +93,7 @@ impl KmsKeyManager {
             .send()
             .await
             .map_err(|e| Error::KeyError {
-                detail: format!("KMS GetPublicKey failed: {e}"),
+                detail: format!("KMS GetPublicKey failed: {}", error_chain(&e)),
             })?;
 
         let public_key_der = resp
@@ -82,6 +108,21 @@ impl KmsKeyManager {
 
         Ok((public_key_der, jwk))
     }
+}
+
+/// `error` and every underlying cause, joined with `: `. An SDK error displays only its
+/// category ("service error"); the AWS code and message are in its sources. A cause that
+/// repeats the one before it is skipped: the SDK wraps each modelled error in an enum that
+/// displays identically.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut messages = vec![error.to_string()];
+    let mut source = error.source();
+    while let Some(cause) = source {
+        messages.push(cause.to_string());
+        source = cause.source();
+    }
+    messages.dedup();
+    messages.join(": ")
 }
 
 /// A single zero octet, preserved when encoding a zero-valued integer so the
@@ -193,7 +234,11 @@ fn base64url_uint(be_bytes: &[u8]) -> String {
 ///
 /// Supports RSA (RS256/384/512, PS256/384/512) and EC (ES256/ES384/ES512,
 /// i.e. P-256/P-384/P-521) keys.
-fn parse_spki_to_jwk(spki_der: &[u8], algorithm: &str, kid: &str) -> Result<serde_json::Value> {
+pub(crate) fn parse_spki_to_jwk(
+    spki_der: &[u8],
+    algorithm: &str,
+    kid: &str,
+) -> Result<serde_json::Value> {
     match algorithm {
         a if a.starts_with("RS") || a.starts_with("PS") => {
             let public_key =
@@ -360,7 +405,7 @@ fn verify_ecdsa_p521(spki_der: &[u8], payload: &[u8], signature: &[u8]) -> Resul
 /// consuming the raw `r || s` wire form directly. An unsupported algorithm is
 /// a key-material error, not a silent `false`, so the match stays exhaustive
 /// over every algorithm string this adapter is configured with.
-fn verify_locally(
+pub(crate) fn verify_locally(
     spki_der: &[u8],
     algorithm: &str,
     payload: &[u8],
@@ -397,7 +442,7 @@ impl KeyManager for KmsKeyManager {
             .send()
             .await
             .map_err(|e| Error::KeyError {
-                detail: format!("KMS Sign failed: {e}"),
+                detail: format!("KMS Sign failed: {}", error_chain(&e)),
             })?;
 
         let signature = resp
@@ -1130,6 +1175,74 @@ mod tests {
             second.0, first_spki,
             "verify and public_jwk must observe the exact same cached SPKI bytes"
         );
+    }
+
+    /// A manager whose KMS calls all reach `endpoint`, without retries.
+    fn manager_calling(endpoint: &str) -> KmsKeyManager {
+        let config = aws_sdk_kms::Config::builder()
+            .behavior_version(aws_sdk_kms::config::BehaviorVersion::latest())
+            .region(aws_sdk_kms::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_kms::config::Credentials::new(
+                "fake", "fake", None, None, "test",
+            ))
+            .retry_config(aws_sdk_kms::config::retry::RetryConfig::disabled())
+            .endpoint_url(endpoint)
+            .build();
+        KmsKeyManager::new(
+            aws_sdk_kms::Client::from_conf(config),
+            "test-key".to_string(),
+            SigningAlgorithm::ES384,
+            "test-kid".to_string(),
+        )
+    }
+
+    /// The operator's only clue to a wrong key or missing permission is this text in the
+    /// log, so it must carry AWS's code and message. `AccessDeniedException` is not in the
+    /// SDK's KMS model and takes a different path through its error types.
+    #[tokio::test]
+    async fn kms_errors_carry_the_aws_code_and_message() {
+        for (code, message) in [
+            ("NotFoundException", "Key 'test-key' does not exist"),
+            ("AccessDeniedException", "not authorized to perform this"),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(
+                    wiremock::ResponseTemplate::new(400)
+                        .set_body_json(serde_json::json!({ "__type": code, "message": message })),
+                )
+                .mount(&server)
+                .await;
+            let mgr = manager_calling(&server.uri());
+
+            let sign = mgr.sign(b"payload").await.expect_err("sign fails");
+            let get = mgr.public_jwk().await.expect_err("public_jwk fails");
+            for (operation, error) in [("Sign", sign), ("GetPublicKey", get)] {
+                let text = error.to_string();
+                for expected in [operation, code, message] {
+                    assert!(
+                        text.contains(expected),
+                        "{expected:?} missing from {text:?}"
+                    );
+                }
+                assert_eq!(text.matches(message).count(), 1, "repeated in {text:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_kms_reports_the_connection_failure() {
+        // Bind then drop, so nothing listens on the port.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("address"));
+        drop(listener);
+
+        let error = manager_calling(&endpoint)
+            .sign(b"payload")
+            .await
+            .expect_err("sign fails");
+        let text = error.to_string().to_lowercase();
+        assert!(text.contains("connect"), "no connection cause in {text:?}");
     }
 
     /// Endpoint of the AWS emulator the integration test runs against:

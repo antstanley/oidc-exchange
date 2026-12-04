@@ -40,7 +40,7 @@ This example shows how to run **oidc-exchange** on a Linux host with PostgreSQL 
 
    ```sh
    mkdir -p keys
-   openssl genpkey -algorithm ed25519 -out keys/signing-key.pem
+   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out keys/signing-key.pem
    ```
 
 4. **Set environment variables and run.** The shipped config uses
