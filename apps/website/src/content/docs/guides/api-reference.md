@@ -589,10 +589,16 @@ does not remove them. Call
 [`DELETE /internal/users/{id}/sessions`](#delete-internalusersidsessions) before you reactivate the
 user.
 
+You cannot change the status of a deleted user: the request fails with `400 invalid_request`. This also
+applies if the user is deleted while your request is running. If several requests change the same user
+at once, each one gets the answer it would get if they had arrived one after the other. A request that
+keeps losing to others gives up with `409 conflict` and has changed nothing.
+
 ### DELETE /internal/users/{id}
 
 Soft-deletes the user (sets status to `Deleted`), revokes all active sessions, and cancels
-authorization codes that a client has not redeemed yet. A deleted user cannot be reactivated.
+authorization codes that a client has not redeemed yet. A deleted user cannot be reactivated. Deleting
+them again fails with `400 invalid_request`.
 
 ### Claims endpoints
 

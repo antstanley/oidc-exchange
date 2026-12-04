@@ -915,7 +915,7 @@ impl UserRepository for PostgresRepository {
                 user.claims = claims.clone();
             }
             if let Some(ref status) = patch.status {
-                user.status = status.clone();
+                user.status = user.status.transition_to(status)?;
             }
             user.updated_at = Timestamp::now();
 
@@ -1900,6 +1900,7 @@ mod tests {
     use super::*;
     use oidc_exchange_core::domain::INITIAL_USER_VERSION;
     use oidc_exchange_core::time::{SignedDuration, Timestamp};
+    use oidc_exchange_test_utils::user_status_contract;
 
     /// Reuse-retention window used by every test repository: one hour — short
     /// enough that deadline arithmetic stays inside a test's lifetime, and
@@ -2394,6 +2395,22 @@ mod tests {
             Some(&Value::String("org_racing".to_string()))
         );
         assert_eq!(final_user.version, INITIAL_USER_VERSION + 2);
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn overlapped_deletion_is_final() {
+        let repo = create_isolated_schema_repo("oidc_adapter_test_overlapped_deletion").await;
+        let sessions = PostgresRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
+        user_status_contract::assert_overlapped_deletion_is_final(repo, sessions).await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn overlapped_suspension_revokes_sessions() {
+        let repo = create_isolated_schema_repo("oidc_adapter_test_overlapped_suspension").await;
+        let sessions = PostgresRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
+        user_status_contract::assert_overlapped_suspension_revokes_sessions(repo, sessions).await;
     }
 
     /// Negative-space: when every attempt's version-conditioned write loses the race (the

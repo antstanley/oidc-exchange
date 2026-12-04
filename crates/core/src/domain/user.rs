@@ -111,6 +111,17 @@ impl UserStatus {
             ) => true,
         }
     }
+
+    /// The status after a patch sets `target` on a user whose status is `self`,
+    /// or `InvalidRequest` when [`Self::can_transition_to`] does not allow it.
+    pub fn transition_to(&self, target: &UserStatus) -> Result<UserStatus> {
+        if !self.can_transition_to(target) {
+            return Err(Error::InvalidRequest {
+                reason: format!("invalid status transition: {self:?} -> {target:?}"),
+            });
+        }
+        Ok(target.clone())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

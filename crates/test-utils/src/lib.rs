@@ -33,6 +33,8 @@ pub mod session_list_contract;
 
 pub mod oauth21_contract;
 
+pub mod user_status_contract;
+
 // ---------------------------------------------------------------------------
 // MockRepository
 // ---------------------------------------------------------------------------
@@ -335,6 +337,10 @@ impl UserRepository for MockRepository {
                 detail: format!("user not found: {}", user_id),
             })?;
 
+        // First, so that a refused patch changes nothing.
+        if let Some(ref status) = patch.status {
+            user.status = user.status.transition_to(status)?;
+        }
         if let Some(ref email) = patch.email {
             user.email = Some(email.clone());
         }
@@ -347,9 +353,6 @@ impl UserRepository for MockRepository {
         if let Some(ref claims) = patch.claims {
             user.claims = claims.clone();
         }
-        if let Some(ref status) = patch.status {
-            user.status = status.clone();
-        }
         user.updated_at = Timestamp::now();
         // Mirror the durable backends' version-conditional `update_user`: every successful
         // update increments `version` by exactly one, so mock-backed tests exercise the
@@ -360,15 +363,17 @@ impl UserRepository for MockRepository {
     }
 
     async fn delete_user(&self, user_id: &str) -> Result<()> {
-        let mut state = self.locked().await;
-        let user = state
-            .users
-            .get_mut(user_id)
-            .ok_or_else(|| Error::StoreError {
-                detail: format!("user not found: {}", user_id),
-            })?;
-        user.status = UserStatus::Deleted;
-        user.updated_at = Timestamp::now();
+        self.update_user(
+            user_id,
+            &UserPatch {
+                email: None,
+                display_name: None,
+                metadata: None,
+                claims: None,
+                status: Some(UserStatus::Deleted),
+            },
+        )
+        .await?;
         Ok(())
     }
 
@@ -2099,7 +2104,7 @@ pub mod single_use_conformance {
 mod tests {
     use super::single_use_conformance as conformance;
     use super::{MockIdentityProvider, MockRepository, MOCK_CLIENT_ID};
-    use crate::session_contract;
+    use crate::{session_contract, user_status_contract};
     use oidc_exchange_core::domain::{
         NewUser, RetiredRefreshToken, UserPatch, INITIAL_USER_VERSION, MAX_ADMIN_PAGE_SIZE,
     };
@@ -2254,6 +2259,19 @@ mod tests {
             after_second.status,
             oidc_exchange_core::domain::UserStatus::Suspended
         );
+    }
+
+    #[tokio::test]
+    async fn overlapped_deletion_is_final() {
+        let repo = MockRepository::new();
+        user_status_contract::assert_overlapped_deletion_is_final(repo.clone(), repo).await;
+    }
+
+    #[tokio::test]
+    async fn overlapped_suspension_revokes_sessions() {
+        let repo = MockRepository::new();
+        user_status_contract::assert_overlapped_suspension_revokes_sessions(repo.clone(), repo)
+            .await;
     }
 
     const FAMILY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
