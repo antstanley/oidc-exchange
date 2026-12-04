@@ -10,8 +10,8 @@ Nobody could sign in or refresh with those sessions. But they stayed stored and 
 
 `DELETE /internal/users/{id}/sessions` now also works for a deleted user. If a deletion fails with a `5xx` error or a `408` timeout, or you get no answer:
 
-1. Send it again. `200` means that the user is deleted and nothing is left.
-2. If the answer is `400 invalid_request`, the user was already deleted. Call `DELETE /internal/users/{id}/sessions` and repeat it until it answers `200`. Then nothing is left.
+1. Send it again. `200` means that the user is deleted and nothing is left. If it fails as before, or with `409 conflict`, repeat this step.
+2. If the answer is `400 invalid_request`, the user was already deleted. Call `DELETE /internal/users/{id}/sessions` without `session_kind`, and repeat it until it answers `200`. Then nothing is left. With `session_kind` it also answers `200`, but it leaves the sessions of the other kind.
 
 **Not sent later:** after step 2, the `user_deleted` audit event and the `user.deleted` webhook of the deletion may be missing. The audit log has an `all_sessions_revoked` event for the call in step 2. If another system relies on the webhook, tell it about the deletion yourself.
 

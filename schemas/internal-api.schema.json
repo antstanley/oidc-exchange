@@ -330,7 +330,7 @@
       },
       "delete": {
         "operationId": "deleteUser",
-        "description": "Soft-delete the user, revoke their sessions and cancel their unredeemed authorization codes. This is final. 400 (invalid_request) for a user who is already deleted; 409 (conflict) when too many other requests change the user at the same time. Neither changes anything. After any other failure the user may be deleted with sessions or codes left; revokeUserSessions removes them.",
+        "description": "Soft-delete the user, revoke their sessions and cancel their unredeemed authorization codes. This is final. 400 (invalid_request) for a user who is already deleted; 409 (conflict) when too many other requests change the user at the same time. Neither changes anything. After any other failure the user may be deleted with sessions or codes left; revokeUserSessions without session_kind removes them.",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],

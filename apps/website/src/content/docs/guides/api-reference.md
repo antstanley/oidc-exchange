@@ -615,10 +615,14 @@ If the request fails with a `5xx` error or a `408` timeout, or you get no answer
 deleted while some sessions or codes are left. Nobody can sign in or refresh with them, but they stay
 stored, with IP address, location and user agent, until they expire. To finish the deletion:
 
-1. Send the same request again. `200` means that the user is deleted and nothing is left.
+1. Send the same request again. `200` means that the user is deleted and nothing is left. If it fails
+   as before, or with `409 conflict`, repeat this step.
 2. If the answer is `400 invalid_request`, the user was already deleted. Call
-   [`DELETE /internal/users/{id}/sessions`](#delete-internalusersidsessions) and repeat it until it
-   answers `200`. Then nothing is left.
+   [`DELETE /internal/users/{id}/sessions`](#delete-internalusersidsessions) without `session_kind`,
+   and repeat it until it answers `200`. Then nothing is left. With `session_kind` it also answers
+   `200`, but it leaves the sessions of the other kind.
+
+This also applies if you deleted the user with `PATCH /internal/users/{id}`.
 
 After step 2, the `user_deleted` audit event and the `user.deleted`
 [webhook](/architecture/adapters/#user-sync) of the deletion may be missing, and the service does not
