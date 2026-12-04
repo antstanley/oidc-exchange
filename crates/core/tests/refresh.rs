@@ -779,11 +779,15 @@ async fn a_replaced_token_works_until_its_own_grace_period_is_over() {
                     assert_eq!(after.expires_at, before.expires_at, "{case}");
                     assert_eq!(alarms(&audit).await, 0, "{case}");
                 } else {
+                    // Reuse answers like an unknown token, and removes the
+                    // session together with its retirement records.
                     assert!(
-                        matches!(answer, Err(Error::InvalidToken { .. })),
+                        matches!(&answer, Err(Error::InvalidToken { reason })
+                            if reason == "unknown refresh token"),
                         "{case}: {answer:?}"
                     );
                     assert!(repo.get_all_sessions().await.is_empty(), "{case}");
+                    assert!(repo.get_all_retired_tokens().await.is_empty(), "{case}");
                     assert_eq!(alarms(&audit).await, 1, "{case}");
                 }
             }

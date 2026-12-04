@@ -239,24 +239,29 @@ pub async fn assert_a_replaced_token_works_in_its_grace_period(
 
 /// Once its grace period is over, a replaced token is taken for a stolen one,
 /// whether it was replaced once or twice: the session ends, and the alarm is
-/// recorded.
+/// recorded. That is also so if the token was used again late in the period,
+/// because no use extends it.
 pub async fn assert_a_replaced_token_is_reuse_after_its_grace_period(
     users: impl UserRepository + 'static,
     sessions: impl SessionRepository + 'static,
 ) {
-    let tokens = ["replaced-once", "replaced-twice", "other"];
-    let f = Fixture::new(users, sessions, 1, &tokens).await;
+    let tokens = ["replaced-once", "replaced-twice", "sent-again", "other"];
+    let f = Fixture::new(users, sessions, 2, &tokens).await;
     let mut live = Vec::new();
-    for (token, refreshes) in tokens.iter().zip([1, 2, 1]) {
+    for (token, refreshes) in tokens.iter().zip([1, 2, 1, 1]) {
         let mut newest = token.to_string();
         for _ in 0..refreshes {
             newest = f.refresh(&newest, false, token).await;
         }
         live.push(newest);
     }
+    // More than half of the period has passed at the second use, and less than
+    // the whole period lies between that use and the next one.
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    live[2] = f.refresh(tokens[2], true, "sent again").await;
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
 
-    for (token, newest) in tokens.iter().zip(&live).take(2) {
+    for (token, newest) in tokens.iter().zip(&live).take(3) {
         let (answer, recorded) = f.send(token).await;
         assert!(
             matches!(answer, Err(Error::InvalidToken { .. })),
@@ -266,5 +271,5 @@ pub async fn assert_a_replaced_token_is_reuse_after_its_grace_period(
         let (answer, recorded) = f.send(newest).await;
         assert_refused(&answer, &recorded, token);
     }
-    f.refresh(&live[2], false, "another session").await;
+    f.refresh(&live[3], false, "another session").await;
 }

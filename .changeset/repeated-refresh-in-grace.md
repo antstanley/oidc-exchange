@@ -8,7 +8,7 @@ After a refresh, the replaced refresh token still works for `token.refresh_rotat
 
 Now a replaced token works until its grace period is over, however often it is sent and however often the session was refreshed in the meantime. The period runs from the token's own replacement, and using the token does not extend it. After the period, sending the token still ends the session and records `refresh_token_reuse`.
 
-A copy that arrives within the grace period after the user has signed out is now refused without a `refresh_token_reuse` event.
+A copy that arrives within the grace period after the user has signed out is now refused without a `refresh_token_reuse` event. The service cannot tell who signed out. If a thief refreshes with a stolen token and then signs out, your app's next refresh is refused without that event if it comes within the grace period after the thief's refresh, and with it if it comes later.
 
 **Detecting theft:** as before, a replaced token that is used in its grace period raises no alarm by itself. If it was stolen, the alarm comes when your app refreshes next, because your app's own token has then been replaced for too long. What you lose is the alarm that came at once when a token was sent whose successor had been replaced too. It could not tell a thief from a client that retries. Without it, a thief is usually found at your app's next refresh. If the thief refreshes only once and your app refreshes again within the grace period, there is no alarm, and the thief keeps an access token until it expires. The audit log shows refreshes with a replaced token as `token_refresh` with `grace: true`.
 

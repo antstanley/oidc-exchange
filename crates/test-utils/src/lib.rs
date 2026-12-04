@@ -505,7 +505,7 @@ impl SessionRepository for MockRepository {
 
     /// Classify against live generations first, then retained retirement
     /// records. A record whose successor is still live reports `Superseded`
-    /// (the grace-eligible shape); anything else it reports `Retired`. All
+    /// (it names the live generation); anything else it reports `Retired`. All
     /// under one lock acquisition, so the answer can never straddle a
     /// concurrent rotation (SR1).
     async fn resolve_refresh_token(&self, token_hash: &str) -> Result<RefreshResolution> {

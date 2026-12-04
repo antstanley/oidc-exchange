@@ -229,8 +229,10 @@ answers in a row keeps its session, and so does an app with several tabs that re
   much. A token that is exactly `token.refresh_rotation_grace` old is still within the period, and so
   is one whose `retired_at` is in the future.
 - A copy that arrives after the session has ended, for example because another tab signed out, is
-  refused without an alarm. There is nothing left to protect, and a token in its grace period is no
-  sign of theft. If the same token is presented again after the period, that is reuse as always.
+  refused without an alarm. The session is gone, and a token in its grace period is no sign of
+  theft. If the same token is presented again after the period, that is reuse as always. This also
+  holds if a thief ended the session: a thief that refreshes and then signs out leaves no alarm if
+  the client's next refresh comes within the grace period after the thief's.
 - A copy that loses the compare-and-swap in step 9 to another request is refused, and the session
   goes on. The client can send the token again.
 
