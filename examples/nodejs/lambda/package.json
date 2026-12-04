@@ -3,14 +3,8 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "scripts": {
-    "build": "tsc"
-  },
   "dependencies": {
-    "@oidc-exchange/lambda": "^0.1.0"
-  },
-  "devDependencies": {
-    "@types/aws-lambda": "^8",
-    "typescript": "^5"
+    "@oidc-exchange/lambda": "^0.7.0",
+    "@oidc-exchange/node": "^0.7.0"
   }
 }

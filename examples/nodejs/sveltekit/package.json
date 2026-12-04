@@ -12,11 +12,12 @@
     "lint": "tsc --noEmit --module esnext --moduleResolution bundler --target es2022 --lib es2022,dom --types node src/hooks.server.ts src/body-limit.ts --skipLibCheck --ignoreConfig"
   },
   "dependencies": {
-    "@oidc-exchange/node": "^0.1.0",
-    "@sveltejs/adapter-node": "^5",
-    "@sveltejs/kit": "^2",
-    "svelte": "^5",
-    "vite": "^6"
+    "@oidc-exchange/node": "^0.7.0",
+    "@sveltejs/adapter-node": "^6.0.6",
+    "@sveltejs/kit": "^3.4.1",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "svelte": "^5.60.2",
+    "vite": "^8.4.1"
   },
   "devDependencies": {
     "@types/node": "^24",

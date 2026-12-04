@@ -24,6 +24,14 @@ Demonstrates embedding oidc-exchange as a library inside a Hono application usin
    npm start
    ```
 
-The OIDC-Exchange endpoints are available under `/auth/*` (e.g. `http://localhost:8080/auth/.well-known/openid-configuration`).
+4. Check that it answers:
+
+   ```bash
+   curl http://localhost:8080/auth/.well-known/openid-configuration
+   ```
+
+The service handles every path under `/auth/`. The URLs in the discovery document come from `issuer` in `../config.toml`, so set that to your own address when you deploy.
+
+To sign users in, add an [identity provider](https://oidc-exchange.iamstan.dev/guides/providers/) to `../config.toml`.
 
 Requests are bounded by the binding's published `oidc.limits().maxBodyBytes` value before OIDC handling; oversized bodies receive HTTP 413.

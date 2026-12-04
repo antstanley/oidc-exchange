@@ -43,6 +43,10 @@ In 0.3, replace `path` with the raw, percent-encoded path bytes in `rawPath`, pa
 
 ## Framework integration
 
+Set `basePath` to the path you mount the service under, and pass requests on with their paths unchanged. Without it, every request under `/auth` gets a 404. Include the same path in `server.issuer`, for example `https://auth.example.com/auth`, so that the discovery document lists working URLs.
+
+These snippets are short versions of the [runnable examples](https://github.com/antstanley/oidc-exchange/tree/main/examples/nodejs), which also limit the size of request bodies.
+
 ### Express
 
 ```typescript
@@ -52,7 +56,10 @@ import express from "express";
 import { OidcExchange } from "@oidc-exchange/node";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const oidc = new OidcExchange({ config: resolve(__dirname, "..", "config.toml") });
+const oidc = new OidcExchange({
+  config: resolve(__dirname, "..", "config.toml"),
+  basePath: "/auth",
+});
 const app = express();
 
 app.all("/auth/*", (req, res) => {
@@ -91,7 +98,7 @@ import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 import { OidcExchange } from "@oidc-exchange/node";
 
-const oidc = new OidcExchange({ config: "./config.toml" });
+const oidc = new OidcExchange({ config: "./config.toml", basePath: "/auth" });
 const app = new Hono();
 
 app.all("/auth/*", async (c) => {
@@ -116,7 +123,7 @@ app.all("/auth/*", async (c) => {
     responseHeaders.append(name, value);
   }
 
-  return new Response(response.body, { status: response.status, headers: responseHeaders });
+  return new Response(new Uint8Array(response.body), { status: response.status, headers: responseHeaders });
 });
 
 serve({ fetch: app.fetch, port: 3000 });
@@ -131,7 +138,10 @@ import Fastify from "fastify";
 import { OidcExchange } from "@oidc-exchange/node";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const oidc = new OidcExchange({ config: resolve(__dirname, "..", "config.toml") });
+const oidc = new OidcExchange({
+  config: resolve(__dirname, "..", "config.toml"),
+  basePath: "/auth",
+});
 const app = Fastify();
 
 app.addContentTypeParser("*", { parseAs: "buffer" }, (_req, body, done) => {
@@ -170,7 +180,10 @@ app.listen({ port: 3000 });
 import path from "node:path";
 import { OidcExchange } from "@oidc-exchange/node";
 
-const oidc = new OidcExchange({ config: path.resolve(process.cwd(), "..", "config.toml") });
+const oidc = new OidcExchange({
+  config: path.resolve(process.cwd(), "..", "config.toml"),
+  basePath: "/auth",
+});
 
 async function handler(request: Request) {
   const targetStart = request.url.indexOf("/", request.url.indexOf("://") + 3);
@@ -189,27 +202,57 @@ async function handler(request: Request) {
   const responseHeaders = new Headers();
   for (const { name, value } of response.headers) responseHeaders.append(name, value);
 
-  return new Response(response.body, { status: response.status, headers: responseHeaders });
+  return new Response(new Uint8Array(response.body), { status: response.status, headers: responseHeaders });
 }
 
 export const GET = handler;
 export const POST = handler;
 ```
 
+Next.js cannot bundle the package's native addon, so load it at run time:
+
+```typescript
+// next.config.ts
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
+  serverExternalPackages: ["@oidc-exchange/node"],
+};
+
+export default nextConfig;
+```
+
 ### SvelteKit
+
+This uses SvelteKit 3.
 
 ```typescript
 // src/hooks.server.ts
 import path from "node:path";
-import type { Handle } from "@sveltejs/kit";
+import type { Handle } from "@sveltejs/kit/hooks";
 import { OidcExchange } from "@oidc-exchange/node";
 
-const oidc = new OidcExchange({ config: path.resolve(process.cwd(), "..", "config.toml") });
+const oidc = new OidcExchange({
+  config: path.resolve(process.cwd(), "..", "config.toml"),
+  basePath: "/auth",
+});
+
+const SAFE_METHODS = ["GET", "HEAD", "OPTIONS"];
 
 export const handle: Handle = async ({ event, resolve }) => {
-  if (!event.url.pathname.startsWith("/auth/")) return resolve(event);
-
   const request = event.request;
+
+  if (!event.url.pathname.startsWith("/auth/")) {
+    // vite.config.ts turns off SvelteKit's cross-site check for every path, so check here instead.
+    // This is stricter than SvelteKit: it refuses every request that can change data unless its
+    // Origin is this site, so JSON from a webhook or a mobile app is refused too. Let the paths
+    // that such clients call through before this check.
+    if (!SAFE_METHODS.includes(request.method) && request.headers.get("origin") !== event.url.origin) {
+      return new Response("Cross-site requests are forbidden", { status: 403 });
+    }
+    return resolve(event);
+  }
+
   const targetStart = request.url.indexOf("/", request.url.indexOf("://") + 3);
   const rawTarget = targetStart < 0 ? "/" : request.url.slice(targetStart);
   const queryIndex = rawTarget.indexOf("?");
@@ -226,8 +269,21 @@ export const handle: Handle = async ({ event, resolve }) => {
   const responseHeaders = new Headers();
   for (const { name, value } of response.headers) responseHeaders.append(name, value);
 
-  return new Response(response.body, { status: response.status, headers: responseHeaders });
+  return new Response(new Uint8Array(response.body), { status: response.status, headers: responseHeaders });
 };
+```
+
+In production, SvelteKit refuses form posts that have no `Origin` header, which is how backends and mobile apps call `/auth/token`. The check cannot be turned off for one path, so turn it off in `vite.config.ts` and let the hook above protect the rest of your app. The hook is stricter than SvelteKit's check, because it also refuses requests that are not form posts:
+
+```typescript
+// vite.config.ts
+import adapter from "@sveltejs/adapter-node";
+import { sveltekit } from "@sveltejs/kit/vite";
+import { defineConfig } from "vite";
+
+export default defineConfig({
+  plugins: [sveltekit({ adapter: adapter(), csrf: { trustedOrigins: ["*"] } })],
+});
 ```
 
 ### AWS Lambda

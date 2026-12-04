@@ -24,6 +24,16 @@ Demonstrates embedding oidc-exchange as a library inside a Next.js App Router ap
    npm run dev
    ```
 
-The OIDC-Exchange endpoints are available under `/auth/*` (e.g. `http://localhost:3000/auth/.well-known/openid-configuration`).
+4. Check that it answers:
+
+   ```bash
+   curl http://localhost:3000/auth/.well-known/openid-configuration
+   ```
+
+The service handles every path under `/auth/`. The URLs in the discovery document come from `issuer` in `../config.toml`, so set that to your own address when you deploy.
+
+To sign users in, add an [identity provider](https://oidc-exchange.iamstan.dev/guides/providers/) to `../config.toml`.
+
+`next.config.ts` lists `@oidc-exchange/node` under `serverExternalPackages`, because Next.js cannot bundle its native addon.
 
 Requests are bounded by the binding's published `oidc.limits().maxBodyBytes` value before OIDC handling; oversized bodies receive HTTP 413.

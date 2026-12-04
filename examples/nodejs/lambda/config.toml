@@ -1,0 +1,43 @@
+# template.yaml sets the environment variables used here.
+
+[server]
+issuer = "${ISSUER_URL}"
+
+[registration]
+mode = "open"
+
+[token]
+access_token_ttl = "15m"
+refresh_token_ttl = "30d"
+audience = "${AUDIENCE_URL}"
+
+# Accept ID tokens from Google's sign-in button. This also enables POST /nonce.
+[grants]
+id_token = true
+
+[providers.google]
+adapter = "oidc"
+issuer = "https://accounts.google.com"
+client_id = "${GOOGLE_CLIENT_ID}"
+scopes = ["openid", "email", "profile"]
+endpoint_origins = ["https://oauth2.googleapis.com", "https://www.googleapis.com"]
+
+[key_manager]
+adapter = "kms"
+
+[key_manager.kms]
+key_id = "${KMS_KEY_ID}"
+algorithm = "ES384"
+kid = "key-1"
+
+[repository]
+adapter = "dynamodb"
+
+[repository.dynamodb]
+table_name = "${TABLE_NAME}"
+
+[audit]
+adapter = "noop"
+
+[telemetry]
+enabled = false

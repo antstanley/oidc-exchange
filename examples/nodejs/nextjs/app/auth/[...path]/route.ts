@@ -2,9 +2,12 @@ import path from 'path'
 import { OidcExchange } from '@oidc-exchange/node'
 import { BodyTooLargeError, payloadTooLargeResponse, readBoundedRequestBody } from '../../../body-limit'
 
-const oidc = new OidcExchange(process.env.OIDC_EXCHANGE_CONFIG_STRING
-  ? { configString: process.env.OIDC_EXCHANGE_CONFIG_STRING }
-  : { config: path.resolve(process.cwd(), '..', 'config.toml') })
+const configString = process.env.OIDC_EXCHANGE_CONFIG_STRING
+const oidc = new OidcExchange({
+  ...(configString ? { configString } : { config: path.resolve(process.cwd(), '..', 'config.toml') }),
+  // Must match this file's folder.
+  basePath: '/auth',
+})
 
 async function handler(request: Request) {
   const targetStart = request.url.indexOf('/', request.url.indexOf('://') + 3)

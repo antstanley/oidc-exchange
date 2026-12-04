@@ -6,9 +6,12 @@ import { OidcExchange } from "@oidc-exchange/node";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-const oidc = new OidcExchange(process.env.OIDC_EXCHANGE_CONFIG_STRING
-  ? { configString: process.env.OIDC_EXCHANGE_CONFIG_STRING }
-  : { config: resolve(__dirname, "..", "config.toml") });
+const configString = process.env.OIDC_EXCHANGE_CONFIG_STRING;
+const oidc = new OidcExchange({
+  ...(configString ? { configString } : { config: resolve(__dirname, "..", "config.toml") }),
+  // Must match the route below.
+  basePath: "/auth",
+});
 
 const app = express();
 
