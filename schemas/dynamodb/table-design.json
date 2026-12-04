@@ -33,19 +33,17 @@
       "pk": "SESSION#<refresh_token_hash>",
       "sk": "SESSION"
     },
-    "list_user_sessions": {
-      "operation": "Query",
-      "index": "GSI1",
-      "GSI1pk": "USER#<user_id>",
-      "GSI1sk": "begins_with SESSION#"
+    "list_live_sessions": {
+      "operation": "GetItem (consistent) + BatchGetItem (consistent) + TransactGetItems (only if a session is missing)",
+      "description": "Read the user roster (pk USER#<user_id>, sk USER), then the live session of each family it names. Sessions that are missing have expired or have just been refreshed: read them again together with the roster, at most 99 in one transaction. A session that is missing there while the roster still names it has ended; if the roster names another one for its family, read that one in the same way. Bounded retries, then an error."
     },
     "revoke_all_user_sessions": {
-      "operation": "Query + BatchWrite (delete)",
-      "description": "Read the user roster, batch delete the live and retired items it names, then clear the roster. Returns the number of sessions removed: families with a live generation (plus any pre-rotation live hash no family claims), not the number of hashes deleted"
+      "operation": "GetItem (consistent) + BatchWrite (delete) + UpdateItem (conditioned)",
+      "description": "Read the user roster, batch delete the live and retired items it names, then clear the roster on condition that its sessions set is unchanged (a refresh or a sign-in in between fails the condition, and the revocation starts again, bounded). Returns the number of sessions removed: families with a live generation (plus any pre-rotation live hash no family claims), not the number of hashes deleted"
     },
     "revoke_user_sessions_by_kind": {
-      "operation": "GetItem (consistent) + BatchWrite (delete) + GetItem (consistent) + UpdateItem",
-      "description": "Read the user roster (pk USER#<user_id>, sk USER) under strong consistency and select the families whose roster session_kind equals the requested kind (entries without session_kind count as first_party), plus — for first_party only — every live hash in sessions that no family claims (pre-rotation rows). Batch delete only the selected SESSION# and RETIRED# items, re-read the roster to confirm the selection did not change mid-flight (retrying, bounded, when a matching family changed; ignoring other-kind mutations), then remove only the selected families.<family_id> keys and their non-empty live hashes from sessions via chunked UpdateItems. Families of the other kind and their retirement records are untouched. Returns the number of matching live sessions removed, deduplicated by family id (and legacy hash) across retries; live-less families are removed but not counted."
+      "operation": "GetItem (consistent) + BatchWrite (delete) + UpdateItem (conditioned)",
+      "description": "Read the user roster (pk USER#<user_id>, sk USER) under strong consistency and select the families whose roster session_kind equals the requested kind (entries without session_kind count as first_party), plus — for first_party only — every live hash in sessions that no family claims (pre-rotation rows). Batch delete only the selected SESSION# and RETIRED# items, then remove only the selected families.<family_id> keys and their non-empty live hashes from sessions via chunked UpdateItems, each conditioned on sessions still containing those hashes (a refresh of one of them fails the condition, and the revocation starts again, bounded; other changes are ignored). Families of the other kind and their retirement records are untouched. Returns the number of matching live sessions removed, deduplicated by family id (and legacy hash) across retries; live-less families are removed but not counted."
     },
     "update_session_scopes": {
       "operation": "UpdateItem (conditioned)",

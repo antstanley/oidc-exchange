@@ -241,6 +241,16 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
         .is_some_and(|code| code == PG_UNIQUE_VIOLATION_CODE)
 }
 
+/// Postgres SQLSTATE for a transaction that has to be repeated because another one changed
+/// the same rows first (`serialization_failure`), per
+/// <https://www.postgresql.org/docs/current/errcodes-appendix.html>.
+const PG_SERIALIZATION_FAILURE_CODE: &str = "40001";
+
+/// Maximum number of times a revocation runs its transaction. Every attempt but the first
+/// follows a refresh, or another delete, that reached one of the same rows first. After that
+/// the revocation fails, so that it never reports a live session as revoked.
+const REVOCATION_MAX_ATTEMPTS: u32 = 5;
+
 /// Postgres SQLSTATE for a permission-denied DDL statement (`insufficient_privilege`), per
 /// <https://www.postgresql.org/docs/current/errcodes-appendix.html>. A migration denied with
 /// this code degrades to a warn-and-probe path (see [`create_pool`]) instead of failing
@@ -1254,20 +1264,16 @@ impl SessionRepository for PostgresRepository {
             "revoke_family: malformed family id {family_id:?}"
         );
 
-        let mut tx = self.pool.begin().await.map_err(Self::store_err)?;
-        let live = sqlx::query("DELETE FROM sessions WHERE family_id = $1")
-            .bind(family_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(Self::store_err)?;
-        let retired = sqlx::query("DELETE FROM retired_refresh_tokens WHERE family_id = $1")
-            .bind(family_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(Self::store_err)?;
-        tx.commit().await.map_err(Self::store_err)?;
-
-        Ok(live.rows_affected() + retired.rows_affected())
+        let [live, retired] = self
+            .delete_sessions(
+                [
+                    "DELETE FROM sessions WHERE family_id = $1",
+                    "DELETE FROM retired_refresh_tokens WHERE family_id = $1",
+                ],
+                &[family_id],
+            )
+            .await?;
+        Ok(live + retired)
     }
 
     #[instrument(skip(self))]
@@ -1312,22 +1318,18 @@ impl SessionRepository for PostgresRepository {
 
         // The SR5 removal guarantee applied across all of the user's families:
         // live rows and retained retirement records leave in one transaction.
-        let mut tx = self.pool.begin().await.map_err(Self::store_err)?;
         // One live row per family (or one pre-rotation row), so rows removed
         // from `sessions` is the session count; retirement records are not counted.
-        let live = sqlx::query("DELETE FROM sessions WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(Self::store_err)?;
-        sqlx::query("DELETE FROM retired_refresh_tokens WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(Self::store_err)?;
-        tx.commit().await.map_err(Self::store_err)?;
-
-        Ok(live.rows_affected())
+        let [live, _] = self
+            .delete_sessions(
+                [
+                    "DELETE FROM sessions WHERE user_id = $1",
+                    "DELETE FROM retired_refresh_tokens WHERE user_id = $1",
+                ],
+                &[user_id],
+            )
+            .await?;
+        Ok(live)
     }
 
     /// [`revoke_all_user_sessions`](Self::revoke_all_user_sessions) scoped to
@@ -1346,24 +1348,18 @@ impl SessionRepository for PostgresRepository {
             "revoke_user_sessions_by_kind: user_id must not be empty"
         );
 
-        let mut tx = self.pool.begin().await.map_err(Self::store_err)?;
         // One live row per family (or one pre-rotation row), so rows removed
         // from `sessions` is the session count; retirement records are not counted.
-        let live = sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND session_kind = $2")
-            .bind(user_id)
-            .bind(session_kind.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(Self::store_err)?;
-        sqlx::query("DELETE FROM retired_refresh_tokens WHERE user_id = $1 AND session_kind = $2")
-            .bind(user_id)
-            .bind(session_kind.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(Self::store_err)?;
-        tx.commit().await.map_err(Self::store_err)?;
-
-        Ok(live.rows_affected())
+        let [live, _] = self
+            .delete_sessions(
+                [
+                    "DELETE FROM sessions WHERE user_id = $1 AND session_kind = $2",
+                    "DELETE FROM retired_refresh_tokens WHERE user_id = $1 AND session_kind = $2",
+                ],
+                &[user_id, session_kind.as_str()],
+            )
+            .await?;
+        Ok(live)
     }
 
     /// Single conditional `UPDATE`: the write lands only on the live row
@@ -1831,6 +1827,52 @@ impl SessionRepository for PostgresRepository {
 }
 
 impl PostgresRepository {
+    /// Run the two `DELETE`s of a revocation, on `sessions` and on
+    /// `retired_refresh_tokens`, in one transaction. `args` are the parameters
+    /// of both. Returns how many rows each of them deleted.
+    ///
+    /// A refresh deletes one row of `sessions` and inserts another. Under the
+    /// default READ COMMITTED isolation, a `DELETE` that had to wait for a
+    /// refresh finds the old row gone and does not see the new one, so it
+    /// would leave the session live. Under REPEATABLE READ, Postgres refuses
+    /// the `DELETE` instead, and the next attempt sees the new row.
+    async fn delete_sessions(
+        &self,
+        statements: [&'static str; 2],
+        args: &[&str],
+    ) -> Result<[u64; 2]> {
+        for _ in 0..REVOCATION_MAX_ATTEMPTS {
+            let attempt = async {
+                let mut tx = self
+                    .pool
+                    .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                    .await?;
+                let mut deleted = [0; 2];
+                for (statement, deleted) in statements.into_iter().zip(&mut deleted) {
+                    let mut query = sqlx::query(statement);
+                    for arg in args {
+                        query = query.bind(*arg);
+                    }
+                    *deleted = query.execute(&mut *tx).await?.rows_affected();
+                }
+                tx.commit().await?;
+                Ok::<_, sqlx::Error>(deleted)
+            };
+            match attempt.await {
+                Ok(deleted) => return Ok(deleted),
+                Err(err) => {
+                    let code = err.as_database_error().and_then(|e| e.code());
+                    if code.as_deref() != Some(PG_SERIALIZATION_FAILURE_CODE) {
+                        return Err(Self::store_err(err));
+                    }
+                }
+            }
+        }
+        Err(Error::StoreError {
+            detail: "the sessions being revoked kept changing; retry".to_string(),
+        })
+    }
+
     /// Fetch one retirement record by hash, if it is still retained. Inherent
     /// helper (not a port method): `resolve_refresh_token` needs the raw
     /// record to evaluate the successor pointer, while `/revoke`'s liveness

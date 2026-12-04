@@ -67,9 +67,9 @@ Access patterns:
 | `get_session_by_refresh_token` | `GetItem` on `SESSION#<hash>` |
 | `resolve_refresh_token` | strongly consistent `GetItem`s on both `SESSION#<hash>` and `RETIRED#<hash>` |
 | `rotate_refresh_token` | one `TransactWriteItems`: conditioned delete of the live session (`attribute_exists(pk)` and `scopes` matching `replacement.scopes`), put of the retirement item, conditioned put of the replacement, and roster update conditioned on the roster's `sessions` set still equalling the strongly consistent read the new set was computed from (a failure of that condition alone writes nothing and re-reads, bounded by `ROSTER_CAS_ATTEMPTS`, so a session of another family stored or revoked for the same user in between is never dropped from or resurrected in the roster); a `TransactionConflict` cancellation on any statement (another in-flight write on one of the items, e.g. a second family of the same user rotating at the same instant) likewise writes nothing and is retried with backoff inside the same bound instead of surfacing as a store error |
-| `revoke_family` / `revoke_all_user_sessions` / `revoke_user_sessions_by_kind` | strongly consistent `GetItem` of the user item's roster, `BatchWrite` deletes (unprocessed items retried), confirming `GetItem`, and roster `UpdateItem` (for `revoke_user_sessions_by_kind`, removing only matching families and their live hashes) |
+| `revoke_family` / `revoke_all_user_sessions` / `revoke_user_sessions_by_kind` | strongly consistent `GetItem` of the user item's roster, `BatchWrite` deletes (unprocessed items retried), and roster `UpdateItem` conditioned on the deleted sessions still being the live ones there (for `revoke_user_sessions_by_kind`, removing only matching families and their live hashes); a failed condition starts again, bounded by `REVOCATION_MAX_ATTEMPTS`. `revoke_family` first finds the family's owner with a strongly consistent `Scan`, repeated once if it finds nothing |
 | `update_session_scopes` | one `UpdateItem` on `SESSION#<hash>` / `SESSION` setting `scopes`, conditioned on `attribute_exists(pk) AND family_id = :family_id AND scopes = :expected` |
-| `list_live_sessions` | strongly consistent `GetItem` of the user item's `families` roster, then `BatchGetItem` of the live generations; GSI1 is never queried |
+| `list_live_sessions` | strongly consistent `GetItem` of the user item's `families` roster, then `BatchGetItem` of the live generations; if any are missing, `TransactGetItems` of the user item and the missing ones, at most 99 at a time; GSI1 is never queried |
 | `count_by_status` / `count_active_sessions` | table scans / counts |
 | `put_auth_transaction` | `PutItem` on `AUTH_TX#<tx_id>` / `AUTH_TX` conditioned on `attribute_not_exists(pk)`, numeric `expires_at` (decimal epoch seconds, nanosecond-exact) and `ttl` (whole epoch seconds, rounded up) |
 | `claim_auth_transaction_for_callback` | `UpdateItem` conditioned on `state = :pending AND upstream_state_hash = :hash AND expires_at > :now`, setting `state = :exchanging`, `ReturnValues=ALL_NEW` |
@@ -86,7 +86,21 @@ Access patterns:
 Session items carry an optional `location` map attribute (`city`, `region`, `country`; absent when
 none was recorded). `list_live_sessions` reads the roster with a strongly consistent read for the
 same reason the revocation paths do, drops families whose live generation is expired, and sorts by
-`created_at` descending up to `limit`. Session items also carry `session_kind` (`S`: `"first_party"` or `"oauth_client"`), `audience` (`S`), optional `client_id` (`S`), optional `client_name` (`S`), and `scopes` (`L` of `S`). Retirement items (`RETIRED#<hash>` / `RETIRED`) carry `session_kind` (`S`). Items written before these attributes existed omit them and read back as `session_kind = FirstParty`, `audience = ""` (resolved in core to `[token].audience`), `client_id = None`, `client_name = None`, and `scopes = []`; a present attribute with a wrong DynamoDB type or unknown `session_kind` surfaces as `Error::StoreError`.
+`created_at` descending up to `limit`.
+
+A session that the roster names and `BatchGetItem` does not return has usually expired: DynamoDB removes
+the item, and the roster goes on naming it. But a refresh may also have replaced it since the roster was
+read. `list_live_sessions` therefore reads the missing sessions again together with the roster, in one
+`TransactGetItems`, which returns them all as of one moment. A session that is missing there while the
+roster still names it has ended. If the roster now names another one for that family, the listing reads
+that one in the same way. Plain reads could not settle this, because while a refresh commits they can
+return the new state of one item and the old state of another. A `TransactionConflict` (the user's roster
+or one of the sessions is being written) is retried with backoff. After 5 attempts in all
+(`LISTING_MAX_ATTEMPTS`) the listing fails with `Error::StoreError`, because an incomplete list would
+report a live session as ended. A listing that finds every session makes no extra request, and expired
+entries cost one for every 99 of them. `TransactGetItems` needs only the `dynamodb:GetItem` permission.
+
+Session items also carry `session_kind` (`S`: `"first_party"` or `"oauth_client"`), `audience` (`S`), optional `client_id` (`S`), optional `client_name` (`S`), and `scopes` (`L` of `S`). Retirement items (`RETIRED#<hash>` / `RETIRED`) carry `session_kind` (`S`). Items written before these attributes existed omit them and read back as `session_kind = FirstParty`, `audience = ""` (resolved in core to `[token].audience`), `client_id = None`, `client_name = None`, and `scopes = []`; a present attribute with a wrong DynamoDB type or unknown `session_kind` surfaces as `Error::StoreError`.
 
 `resolve_refresh_token` issues strongly consistent `GetItem`s — `consistent_read(true)` on
 both the `SESSION#` and the `RETIRED#` lookup, matching what `get_user_by_external_id`
@@ -120,11 +134,23 @@ same `TransactWriteItems`** as the session item itself — creation on exchange,
 delete-plus-put of a rotation, retirement, and revocation — so the list and the items cannot
 disagree, and a strongly consistent `GetItem` on the user item is a complete roster.
 `revoke_family` and `revoke_all_user_sessions` read that roster with `consistent_read(true)`,
-delete exactly the hashes it names, and return the count: for `revoke_family` the count is records removed (live plus retired); for `revoke_all_user_sessions` the count is the number of families in the roster that had a live generation, not the number of hashes deleted. The cost is stated plainly: every
+delete exactly the hashes it names, and then drop them from the roster in an `UpdateItem` that fails if
+the roster names other live sessions by then: for `revoke_family` the family's `live` hash must be
+unchanged, and for `revoke_all_user_sessions` the whole `sessions` set. A refresh, or a sign-in in the
+second case, has come in between if it fails, and the revocation starts again from the new roster. The
+check is part of the write because a session stored between the two would disappear from the roster
+while it is live, and no listing or revocation would find it again.
+
+`revoke_family` gets only a family id, so it first scans the table for an item of that family to learn
+whose it is. The scan is not a snapshot. A refresh while it runs can delete the session that the scan has
+not reached yet, and put the new session and the retirement record of the old one where the scan has
+already been. A scan that finds nothing is therefore repeated once, which finds the retirement record.
+
+Both return the count: for `revoke_family` the count is records removed (live plus retired); for `revoke_all_user_sessions` the count is the number of families in the roster that had a live generation, not the number of hashes deleted. The cost is stated plainly: every
 session write becomes a transaction touching the user item, so a single user's concurrent
 logins now contend on one item, and that item grows with live session count. That is the
 price of a revocation that means what it says; SR5 in the conformance suite
-([02-ports-and-adapters.md](02-ports-and-adapters.md)) is what proves it. Each entry under `families.<family_id>` in the user item (`pk = USER#<user_id>`, `sk = USER`) also carries `session_kind` (`S`: `"first_party"` or `"oauth_client"`), written transactionally by `store_refresh_token` and preserved (or materialized for pre-migration families) by `rotate_refresh_token`; pre-migration roster entries omitting `session_kind` read back as `SessionKind::FirstParty`, and any pre-rotation hash in `sessions` unclaimed by `families` likewise counts as `SessionKind::FirstParty`. `revoke_user_sessions_by_kind` runs the same strongly consistent read-delete-confirm-update loop bounded by `REVOCATION_MAX_ATTEMPTS`: it filters `roster.families` (and unclaimed `sessions` hashes when `session_kind == FirstParty`) by `session_kind`, batch-deletes only matching `SESSION#` and `RETIRED#` items, confirms on re-read that the matching family set and matching live/member hashes did not change mid-flight (retrying if a concurrent mutation touched a matching family, while ignoring unrelated non-matching mutations), and removes only the confirmed matching `families.#f…` keys and (when non-empty, respecting DynamoDB's non-empty `SS` constraint) their live hashes from `sessions` via chunked `UpdateItem`s, leaving all non-matching families and retirement records intact. Live-family counts are deduplicated by family id (and legacy hash) across retries so a retry never double-counts an already-deleted family.
+([02-ports-and-adapters.md](02-ports-and-adapters.md)) is what proves it. Each entry under `families.<family_id>` in the user item (`pk = USER#<user_id>`, `sk = USER`) also carries `session_kind` (`S`: `"first_party"` or `"oauth_client"`), written transactionally by `store_refresh_token` and preserved (or materialized for pre-migration families) by `rotate_refresh_token`; pre-migration roster entries omitting `session_kind` read back as `SessionKind::FirstParty`, and any pre-rotation hash in `sessions` unclaimed by `families` likewise counts as `SessionKind::FirstParty`. `revoke_user_sessions_by_kind` runs the same strongly consistent read-delete-update loop bounded by `REVOCATION_MAX_ATTEMPTS`: it filters `roster.families` (and unclaimed `sessions` hashes when `session_kind == FirstParty`) by `session_kind`, batch-deletes only matching `SESSION#` and `RETIRED#` items, and removes only the matching `families.#f…` keys and (when non-empty, respecting DynamoDB's non-empty `SS` constraint) their live hashes from `sessions` via chunked `UpdateItem`s, each conditioned on `sessions` still containing those hashes (a refresh of one of them fails it and starts the next attempt, and other changes to the roster are ignored), leaving all non-matching families and retirement records intact. Live-family counts are deduplicated by family id (and legacy hash) across retries so a retry never double-counts an already-deleted family.
 
 `metadata` and `claims` are stored as DynamoDB maps; `created_at`/`updated_at`/`expires_at`
 are ISO-8601 strings. Sessions carry a numeric `ttl` (epoch seconds) so DynamoDB expires them
@@ -242,7 +268,15 @@ the user's unexpired rows, newest `created_at` first, bounded by `limit`.
 rows means the live generation moved, the transaction rolls back and the method returns
 `false`. `cleanup_expired_sessions` sweeps both tables and its count covers both.
 
-`sessions` also carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, `audience TEXT NOT NULL DEFAULT ''`, `client_id TEXT`, `client_name TEXT`, and `scopes JSONB NOT NULL DEFAULT '[]'::jsonb`, and `retired_refresh_tokens` carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, added by idempotent `ALTER TABLE … ADD COLUMN IF NOT EXISTS` statements in `MIGRATIONS`. The `42501` `migration_invariants_hold` probe, which today checks only the tables, the partial unique index, and `users.version`, is extended to require all six new columns, so a role without DDL rights starts only against a schema an operator has already migrated out of band. Existing rows read back with `session_kind = FirstParty`, `audience = ""` (resolved in core to `[token].audience`), `client_id = None`, `client_name = None`, and `scopes = []`. `rotate_refresh_token` conditions its `DELETE FROM sessions` on `refresh_token_hash = $1 AND scopes = $2` inside the same `BEGIN … COMMIT` and copies `live.session_kind` onto the inserted `retired_refresh_tokens` row. `revoke_user_sessions_by_kind` runs inside one `BEGIN … COMMIT`: `DELETE FROM sessions WHERE user_id = $1 AND session_kind = $2` and `DELETE FROM retired_refresh_tokens WHERE user_id = $1 AND session_kind = $2`, returning `sessions` rows affected (legacy rows and empty-`family_id` rows carry column default `'first_party'`, so they match `FirstParty` and are untouched by `OauthClient`). `update_session_scopes` runs `UPDATE sessions SET scopes = $1 WHERE refresh_token_hash = $2 AND family_id = $3 AND scopes = $4` (`$4` = `expected_scopes`) and reports `rows_affected == 1`.
+On PostgreSQL, `revoke_family`, `revoke_all_user_sessions` and `revoke_user_sessions_by_kind` run their
+two `DELETE`s in a `REPEATABLE READ` transaction. Under the default `READ COMMITTED`, a `DELETE` that had
+to wait for a refresh finds the old row gone and does not see the row that replaced it, so the session
+would stay live after a reported success. Under `REPEATABLE READ` PostgreSQL refuses that `DELETE` with
+SQLSTATE `40001`, and the transaction is run again, at most 5 times in all (`REVOCATION_MAX_ATTEMPTS`)
+before it fails with `Error::StoreError`. SQLite has one writer at a time, so its revocations wait for a
+refresh and then see what it wrote.
+
+`sessions` also carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, `audience TEXT NOT NULL DEFAULT ''`, `client_id TEXT`, `client_name TEXT`, and `scopes JSONB NOT NULL DEFAULT '[]'::jsonb`, and `retired_refresh_tokens` carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, added by idempotent `ALTER TABLE … ADD COLUMN IF NOT EXISTS` statements in `MIGRATIONS`. The `42501` `migration_invariants_hold` probe, which today checks only the tables, the partial unique index, and `users.version`, is extended to require all six new columns, so a role without DDL rights starts only against a schema an operator has already migrated out of band. Existing rows read back with `session_kind = FirstParty`, `audience = ""` (resolved in core to `[token].audience`), `client_id = None`, `client_name = None`, and `scopes = []`. `rotate_refresh_token` conditions its `DELETE FROM sessions` on `refresh_token_hash = $1 AND scopes = $2` inside the same `BEGIN … COMMIT` and copies `live.session_kind` onto the inserted `retired_refresh_tokens` row. `revoke_user_sessions_by_kind` runs inside one transaction: `DELETE FROM sessions WHERE user_id = $1 AND session_kind = $2` and `DELETE FROM retired_refresh_tokens WHERE user_id = $1 AND session_kind = $2`, returning `sessions` rows affected (legacy rows and empty-`family_id` rows carry column default `'first_party'`, so they match `FirstParty` and are untouched by `OauthClient`). `update_session_scopes` runs `UPDATE sessions SET scopes = $1 WHERE refresh_token_hash = $2 AND family_id = $3 AND scopes = $4` (`$4` = `expected_scopes`) and reports `rows_affected == 1`.
 
 OAuth 2.1 transactions and authorization codes live in two further tables in `MIGRATIONS`:
 
@@ -365,7 +399,9 @@ As in Postgres, `sessions` carries `session_kind TEXT NOT NULL DEFAULT 'first_pa
   the same rule binds `revoke_family` and the rotation script. `cleanup_expired_sessions`
   prunes `user_sessions` set members whose session key no longer exists, reconciles the
   counter by recomputing it from a SCAN of live `{prefix}session:*` keys, and returns the
-  number of members pruned; session bodies themselves need no sweep.
+  number of members pruned; session bodies themselves need no sweep. It leaves it to Valkey to
+  delete a `user_sessions` set with its last member. Deleting an empty set itself could drop the
+  session of a user who signs in at that moment, and no listing or bulk revocation would find it.
   `revoke_family`, `revoke_all_user_sessions`, and `revoke_user_sessions_by_kind` each run
   their live half as **one `EVAL`'d Lua script** (`REVOKE_FAMILY_SCRIPT`,
   `REVOKE_USER_SESSIONS_SCRIPT`), for the same reason rotation does: enumerating an index set
@@ -376,10 +412,15 @@ As in Postgres, `sessions` carries `session_kind TEXT NOT NULL DEFAULT 'first_pa
   is gone and its compare-and-swap fails) (SR5). The counter decrement and the
   `{prefix}retired:*` sweep stay outside the script: once it returns, no matching live session
   exists for a rotation to retire, so the records the sweep finds are final.
+  `list_live_sessions` is one script too (`LIST_USER_SESSIONS_SCRIPT`), which reads the
+  `user_sessions` set and every session it names. Reading them in separate round trips would miss a
+  session that is refreshed in between, because the old key is gone and the set that was read does not
+  name the new one.
 
 Both serialize `location` inside the stored session record (absent in older records). They list
 through the same per-user index `revoke_all_user_sessions` uses (`user_sessions`), skipping members
 whose session record is missing or expired, since those indexes can outlive the sessions they name.
+LMDB reads the index and the records in one read transaction.
 Both stores persist `session_kind`, `audience`, `client_id`, `client_name`, and `scopes` on every session record and `session_kind` on every retirement record: LMDB via JSON serialization of `Session` and `RetiredRefreshToken` (older records deserialize via `#[serde(default)]` as `FirstParty`, `""`, `None`, `None`, `[]`) and Valkey as hash fields on `{prefix}session:{hash}` (with `scopes` stored as a compact canonical JSON array string produced by `serde_json::to_string`; absent fields on older hashes read back with the same defaults) and `session_kind` on `{prefix}retired:{hash}` (written by `ROTATION_SCRIPT`; absent/empty reads as `"first_party"`, and any unrecognized non-empty `session_kind` on a live or retired hash surfaces as `Error::StoreError`). LMDB's `rotate_refresh_token` checks `live.scopes == replacement.scopes` inside its single write transaction before rotating, `revoke_user_sessions_by_kind` runs inside one exclusive write transaction scanning `user_sessions` (prefix `{user_id}:`) and `retired_tokens` and deleting only live and retired entries whose `session_kind` matches (plus their `user_sessions` and `family_index` filings) while returning the matching live count, and `update_session_scopes` mutates `session.scopes` inside one write transaction conditioned on `(token_hash, family_id)` and on `session.scopes == expected_scopes`. Valkey's `ROTATION_SCRIPT` checks that the live hash's `scopes` field (defaulting absent/empty to `"[]"`) equals `replacement.scopes` before swapping and stamps `session_kind` onto `{prefix}retired:{hash}`; `revoke_user_sessions_by_kind` (inside the single `REVOKE_USER_SESSIONS_SCRIPT` for its live half) reads `SMEMBERS {prefix}user_sessions:{user_id}`, inspects each existing `{prefix}session:{hash}` (skipping missing/expired keys so an expired key is never treated as a live `first_party` session, defaulting absent/empty `session_kind` to `FirstParty`, and failing with `Error::StoreError` on an unrecognized value), multi-key `DEL`s matching live keys, clamps `{prefix}active_sessions` by the actual deleted count, `SREM`s only matching hashes from `{prefix}user_sessions:{user_id}` (deleting the set only when `SCARD == 0`) and — when `family_id` is non-empty — from `{prefix}family:{family_id}` (dropping empty family sets), and sweeps `{prefix}retired:*` removing only records matching `(user_id, session_kind)` (defaulting absent/empty `session_kind` to `FirstParty`) plus their `{prefix}family:{family_id}` memberships (dropping empty family sets) while returning the deleted live-key count; `update_session_scopes` runs a single `EVAL`'d Lua script conditioned on `EXISTS KEYS[1]`, `HGET KEYS[1] 'family_id' == ARGV[1]`, and the `scopes` field (defaulting absent/empty to `"[]"`) equalling the canonical JSON text of `expected_scopes`; it preserves the key's TTL.
 
 OAuth 2.1 transactions and authorization codes in the session-only stores:

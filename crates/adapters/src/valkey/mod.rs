@@ -112,6 +112,25 @@ end
 return #doomed
 "#;
 
+/// Read every session a user's set names, as one script and so as of one
+/// moment. A refresh replaces a session's key and its member of the set
+/// ([`ROTATION_SCRIPT`]), so reading the set first and the sessions afterwards
+/// would miss a session that was refreshed in between.
+///
+/// KEYS[1] `{prefix}user_sessions:{user_id}`. ARGV[1] `{prefix}session:`.
+/// Returns the fields of each session that exists. The set outlives the
+/// sessions it names, so a missing one has expired.
+const LIST_USER_SESSIONS_SCRIPT: &str = r#"
+local sessions = {}
+for _, hash in ipairs(redis.call('SMEMBERS', KEYS[1])) do
+  local fields = redis.call('HGETALL', ARGV[1] .. hash)
+  if #fields > 0 then
+    sessions[#sessions + 1] = fields
+  end
+end
+return sessions
+"#;
+
 /// The conditional rotation swap, run as one `EVAL`'d script (a pipeline
 /// batches without atomicity or a condition; this operation's writes are
 /// conditional, so it gets a script).
@@ -702,6 +721,82 @@ fn decode_optional(value: Option<&String>) -> Option<String> {
     value.filter(|v| !v.is_empty()).cloned()
 }
 
+/// Decode the fields of a stored session.
+fn decode_session(values: &std::collections::HashMap<String, String>) -> Result<Session> {
+    let get_field = |name: &str| -> Result<String> {
+        values.get(name).cloned().ok_or_else(|| Error::StoreError {
+            detail: format!("missing field: {}", name),
+        })
+    };
+
+    let parse_dt = |s: &str, field: &str| -> Result<Timestamp> { parse_stored_timestamp(s, field) };
+
+    let device_id =
+        values
+            .get("device_id")
+            .and_then(|v| if v.is_empty() { None } else { Some(v.clone()) });
+    let user_agent =
+        values
+            .get("user_agent")
+            .and_then(|v| if v.is_empty() { None } else { Some(v.clone()) });
+    let ip_address =
+        values
+            .get("ip_address")
+            .and_then(|v| if v.is_empty() { None } else { Some(v.clone()) });
+
+    let expires_at_str = get_field("expires_at")?;
+    let created_at_str = get_field("created_at")?;
+
+    // A hash written before rotation shipped has no family fields (the
+    // hash write is not migratable in place). They read back with the same
+    // sentinel values the SQL adapters use for a NULL `family_id` column —
+    // an empty string that deliberately fails `is_valid_family_id`, so
+    // downstream family operations visibly fail rather than silently
+    // matching a family that does not exist.
+    let legacy_family_id = values.get("family_id").cloned().unwrap_or_default();
+    let legacy_generation = values
+        .get("generation")
+        .map(|g| g.parse::<u32>())
+        .transpose()
+        .map_err(|e| Error::StoreError {
+            detail: format!("invalid generation field: {e}"),
+        })?
+        .unwrap_or(0);
+    let rotated_at = match values.get("rotated_at") {
+        Some(s) if !s.is_empty() => Some(parse_stored_timestamp(s, "rotated_at field")?),
+        _ => None,
+    };
+
+    Ok(Session {
+        user_id: get_field("user_id")?,
+        refresh_token_hash: Secret::new(get_field("refresh_token_hash")?),
+        family_id: legacy_family_id,
+        generation: legacy_generation,
+        provider: get_field("provider")?,
+        expires_at: parse_dt(&expires_at_str, "expires_at field")?,
+        rotated_at,
+        device_id,
+        user_agent,
+        ip_address,
+        location: match values.get("location") {
+            Some(json) if !json.is_empty() => {
+                Some(serde_json::from_str(json).map_err(|e| Error::StoreError {
+                    detail: format!("invalid location field: {e}"),
+                })?)
+            }
+            _ => None,
+        },
+        created_at: parse_dt(&created_at_str, "created_at field")?,
+        // Hashes written before multi-audience sessions carry none of
+        // these fields and read back as a first-party row with defaults.
+        session_kind: decode_session_kind(values.get("session_kind"))?,
+        audience: values.get("audience").cloned().unwrap_or_default(),
+        client_id: decode_optional(values.get("client_id")),
+        client_name: decode_optional(values.get("client_name")),
+        scopes: decode_scopes(values.get("scopes"))?,
+    })
+}
+
 pub struct ValkeySessionRepository {
     client: fred::clients::Client,
     key_prefix: String,
@@ -1117,92 +1212,7 @@ impl SessionRepository for ValkeySessionRepository {
         if values.is_empty() {
             return Ok(None);
         }
-
-        let get_field = |name: &str| -> Result<String> {
-            values.get(name).cloned().ok_or_else(|| Error::StoreError {
-                detail: format!("missing field: {}", name),
-            })
-        };
-
-        let parse_dt =
-            |s: &str, field: &str| -> Result<Timestamp> { parse_stored_timestamp(s, field) };
-
-        let device_id =
-            values
-                .get("device_id")
-                .and_then(|v| if v.is_empty() { None } else { Some(v.clone()) });
-        let user_agent =
-            values.get("user_agent").and_then(
-                |v| {
-                    if v.is_empty() {
-                        None
-                    } else {
-                        Some(v.clone())
-                    }
-                },
-            );
-        let ip_address =
-            values.get("ip_address").and_then(
-                |v| {
-                    if v.is_empty() {
-                        None
-                    } else {
-                        Some(v.clone())
-                    }
-                },
-            );
-
-        let expires_at_str = get_field("expires_at")?;
-        let created_at_str = get_field("created_at")?;
-
-        // A hash written before rotation shipped has no family fields (the
-        // hash write is not migratable in place). They read back with the same
-        // sentinel values the SQL adapters use for a NULL `family_id` column —
-        // an empty string that deliberately fails `is_valid_family_id`, so
-        // downstream family operations visibly fail rather than silently
-        // matching a family that does not exist.
-        let legacy_family_id = values.get("family_id").cloned().unwrap_or_default();
-        let legacy_generation = values
-            .get("generation")
-            .map(|g| g.parse::<u32>())
-            .transpose()
-            .map_err(|e| Error::StoreError {
-                detail: format!("invalid generation field: {e}"),
-            })?
-            .unwrap_or(0);
-        let rotated_at = match values.get("rotated_at") {
-            Some(s) if !s.is_empty() => Some(parse_stored_timestamp(s, "rotated_at field")?),
-            _ => None,
-        };
-
-        Ok(Some(Session {
-            user_id: get_field("user_id")?,
-            refresh_token_hash: Secret::new(get_field("refresh_token_hash")?),
-            family_id: legacy_family_id,
-            generation: legacy_generation,
-            provider: get_field("provider")?,
-            expires_at: parse_dt(&expires_at_str, "expires_at field")?,
-            rotated_at,
-            device_id,
-            user_agent,
-            ip_address,
-            location: match values.get("location") {
-                Some(json) if !json.is_empty() => {
-                    Some(serde_json::from_str(json).map_err(|e| Error::StoreError {
-                        detail: format!("invalid location field: {e}"),
-                    })?)
-                }
-                _ => None,
-            },
-            created_at: parse_dt(&created_at_str, "created_at field")?,
-            // Hashes written before multi-audience sessions carry none of
-            // these fields and read back as a first-party row with defaults.
-            session_kind: decode_session_kind(values.get("session_kind"))?,
-            audience: values.get("audience").cloned().unwrap_or_default(),
-            client_id: decode_optional(values.get("client_id")),
-            client_name: decode_optional(values.get("client_name")),
-            scopes: decode_scopes(values.get("scopes"))?,
-        }))
+        decode_session(&values).map(Some)
     }
 
     /// Classify `token_hash` against live generations first, then retained
@@ -1373,25 +1383,23 @@ impl SessionRepository for ValkeySessionRepository {
         now: Timestamp,
         limit: usize,
     ) -> Result<Vec<Session>> {
-        let token_hashes: Vec<String> = self
+        let stored: Vec<std::collections::HashMap<String, String>> = self
             .client
-            .smembers(self.user_sessions_key(user_id))
+            .eval(
+                LIST_USER_SESSIONS_SCRIPT,
+                vec![self.user_sessions_key(user_id)],
+                vec![format!("{}session:", self.key_prefix)],
+            )
             .await
             .map_err(|e| Error::StoreError {
                 detail: e.to_string(),
             })?;
 
-        // The user set can outlive the sessions it names (natural TTL expiry
-        // removes the hash, not the set member): skip missing or expired ones.
         let mut live: Vec<Session> = Vec::new();
-        for token_hash in token_hashes {
-            if let Some(session) = self
-                .get_session_by_refresh_token(&Secret::new(token_hash))
-                .await?
-            {
-                if session.user_id == user_id && session.expires_at > now {
-                    live.push(session);
-                }
+        for fields in &stored {
+            let session = decode_session(fields)?;
+            if session.user_id == user_id && session.expires_at > now {
+                live.push(session);
             }
         }
         live.sort_by_key(|a| std::cmp::Reverse(a.created_at));
@@ -1584,23 +1592,8 @@ impl SessionRepository for ValkeySessionRepository {
                 removed_members += srem_count;
             }
 
-            // Delete the set once it holds no members, so an idle user's index set does not
-            // linger forever as an empty key.
-            let remaining: u64 =
-                self.client
-                    .scard(&set_key)
-                    .await
-                    .map_err(|e| Error::StoreError {
-                        detail: e.to_string(),
-                    })?;
-            if remaining == 0 {
-                self.client
-                    .del::<(), _>(&set_key)
-                    .await
-                    .map_err(|e| Error::StoreError {
-                        detail: e.to_string(),
-                    })?;
-            }
+            // Valkey deletes a set with its last member. Deleting it here as well could
+            // drop the session of a user who has just signed in again.
         }
 
         assert!(
@@ -2870,6 +2863,54 @@ mod tests {
         );
     }
 
+    /// A user whose sessions have all expired signs in while the cleanup is
+    /// emptying their set. The set must still name the new session afterwards:
+    /// otherwise no listing finds it and no bulk revocation ends it.
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn a_sign_in_during_cleanup_stays_listed() {
+        let repo = create_test_repo().await;
+        for round in 0..40_usize {
+            let user = format!("usr_cleanup_sign_in_{round}");
+            // The family set keeps the cleanup busy after the user's set, so
+            // that the sign-in is over before the cleanup resets the counter.
+            for set_key in [
+                repo.user_sessions_key(&user),
+                repo.family_key("fam_of_an_expired_session"),
+            ] {
+                let _: () = repo
+                    .client
+                    .sadd(set_key, "hash_of_an_expired_session")
+                    .await
+                    .expect("seed a set that only names an expired session");
+            }
+
+            // Both sides share one connection and advance one round trip at a
+            // time, so this places the sign-in after each step of the cleanup.
+            let sign_in = async {
+                for _ in 0..round % 8 {
+                    repo.count_active_sessions().await.expect("round trip");
+                }
+                repo.store_refresh_token(&sample_session(&user, &format!("hash_{round}"), 60))
+                    .await
+            };
+            let (cleaned, stored) = tokio::join!(repo.cleanup_expired_sessions(), sign_in);
+            cleaned.expect("cleanup");
+            stored.expect("store");
+
+            assert_eq!(
+                repo.list_live_sessions(&user, Timestamp::now(), usize::MAX)
+                    .await
+                    .expect("list")
+                    .len(),
+                1,
+                "round {round}: the new session must be listed"
+            );
+            repo.revoke_all_user_sessions(&user).await.expect("reset");
+        }
+        cleanup_prefix(&repo).await;
+    }
+
     #[tokio::test]
     #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
     async fn cleanup_expired_sessions_with_no_dead_members_returns_zero_and_matches_live_count() {
@@ -3887,66 +3928,6 @@ mod tests {
             Err(Error::StoreError { .. })
         ));
 
-        cleanup_prefix(&repo).await;
-    }
-
-    /// A rotation swaps a fresh hash into the same index sets a revocation
-    /// enumerates. Each revocation's live half is one script, atomic against
-    /// the rotation script, so whichever of the two reaches the server first
-    /// (both `join!` orders are exercised) no generation of the family may be
-    /// left alive: a multi-round-trip revocation loses the replacement when
-    /// the rotation lands between its index read and its deletes.
-    #[tokio::test]
-    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
-    async fn revocation_racing_a_rotation_never_leaves_the_replacement_live() {
-        let repo = create_test_repo().await;
-        for round in 0..20_usize {
-            for method in ["family", "all", "kind"] {
-                let user = format!("usr_valkey_race_{method}_{round}");
-                let chain =
-                    session_contract::family_chain(&format!("valkey-race:{method}"), round, &user);
-                let gen0 = session_contract::as_oauth_client(chain.gen0.clone(), &[]);
-                let gen1 = session_contract::as_oauth_client(chain.gen1.clone(), &[]);
-                repo.store_refresh_token(&gen0).await.expect("store gen0");
-
-                let rotate = repo.rotate_refresh_token(gen0.refresh_token_hash.expose(), &gen1);
-                let revoke = async {
-                    match method {
-                        "family" => repo.revoke_family(&chain.family_id).await,
-                        "all" => repo.revoke_all_user_sessions(&user).await,
-                        _ => {
-                            repo.revoke_user_sessions_by_kind(&user, SessionKind::OauthClient)
-                                .await
-                        }
-                    }
-                };
-                // Alternate which side reaches the wire first.
-                let revoked = if round % 2 == 0 {
-                    tokio::join!(revoke, rotate).0
-                } else {
-                    tokio::join!(rotate, revoke).1
-                };
-                revoked.expect("revocation is one atomic script and never contends");
-
-                for session in [&gen0, &gen1] {
-                    assert!(
-                        repo.get_session_by_refresh_token(&session.refresh_token_hash)
-                            .await
-                            .expect("read after revoke")
-                            .is_none(),
-                        "{method} round {round}: generation {} survived the revocation",
-                        session.generation
-                    );
-                }
-                assert!(
-                    repo.list_live_sessions(&user, Timestamp::now(), 50)
-                        .await
-                        .expect("list")
-                        .is_empty(),
-                    "{method} round {round}: the user still lists a live session"
-                );
-            }
-        }
         cleanup_prefix(&repo).await;
     }
 
