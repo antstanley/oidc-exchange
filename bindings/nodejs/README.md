@@ -58,7 +58,11 @@ console.log(res.body.toString("utf8")); // { "access_token": …, "refresh_token
 
 ```ts
 class OidcExchange {
-  constructor(options: { config?: string; configString?: string });
+  constructor(options: {
+    config?: string; // path to a TOML file
+    configString?: string; // or the TOML itself
+    basePath?: string; // path the service is mounted under, such as "/auth"
+  });
   handleRequest(request: HttpRequest): Promise<HttpResponse>;
   /** @deprecated Await handleRequest instead. */
   handleRequestSync(request: HttpRequest): HttpResponse;

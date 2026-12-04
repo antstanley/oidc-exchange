@@ -7,9 +7,12 @@ import { BodyTooLargeError, payloadTooLargeResponse, readBoundedRequestBody } fr
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
-const oidc = new OidcExchange(process.env.OIDC_EXCHANGE_CONFIG_STRING
-  ? { configString: process.env.OIDC_EXCHANGE_CONFIG_STRING }
-  : { config: path.resolve(__dirname, '..', 'config.toml') })
+const configString = process.env.OIDC_EXCHANGE_CONFIG_STRING
+const oidc = new OidcExchange({
+  ...(configString ? { configString } : { config: path.resolve(__dirname, '..', 'config.toml') }),
+  // Must match the route below.
+  basePath: '/auth',
+})
 
 const app = new Hono()
 

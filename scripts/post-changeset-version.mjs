@@ -12,6 +12,7 @@
 //   - bindings/python/pyproject.toml  [project] version   (+ uv.lock via uv lock)
 //   - config/signing-path-policy.json  the pinned oidc-exchange-adapters@<version> roots/paths
 //   - README.md + the installation/quick-start docs  the v<version> install/verify pins
+//   - examples/nodejs/*/package.json  the ^<version> ranges of the published packages
 //   - generated CHANGELOG.md files formatted with the packages' own oxfmt (CI format:check)
 //   - pnpm-lock.yaml (refreshed) mirrored into the two binding copies
 //   - apps/website/src/data/versions.json  (new { version, date } prepended)
@@ -61,6 +62,18 @@ const DOC_TAG_PINS = [
   ['apps/website/src/content/docs/getting-started/quick-start.md', 2],
 ]
 
+// Examples that install the published packages. They are outside the pnpm workspace, so
+// changesets does not update their ranges, and `^0.x` never accepts the next minor version.
+const EXAMPLE_PINS = [
+  ['express', ['node']],
+  ['fastify', ['node']],
+  ['hono', ['node']],
+  ['lambda', ['lambda', 'node']],
+  ['nextjs', ['node']],
+  ['serverless', ['lambda', 'node']],
+  ['sveltekit', ['node']],
+]
+
 // Replace the whole tag `v<oldVersion>` only: `v0.6.0` must not match inside
 // `v0.6.0-rc.1` or `v0.6.01`. Asserts the exact count like `sub`.
 function subTag(relPath, count) {
@@ -96,6 +109,12 @@ if (oldVersion !== newVersion) {
   // The install and verify examples pin the current release tag (download URL,
   // cosign certificate identity, installer --version).
   for (const [doc, count] of DOC_TAG_PINS) subTag(doc, count)
+  for (const [example, packages] of EXAMPLE_PINS) {
+    for (const name of packages) {
+      const pin = `"@oidc-exchange/${name}": "^`
+      sub(`examples/nodejs/${example}/package.json`, `${pin}${oldVersion}"`, `${pin}${newVersion}"`)
+    }
+  }
   run('Cargo.lock', 'cargo', ['update', '--workspace'], repoRoot)
   run('bindings/python/uv.lock', 'uv', ['lock'], R('bindings/python'))
 } else {

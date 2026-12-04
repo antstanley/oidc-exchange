@@ -417,6 +417,7 @@ version onto the rest of the polyglot repo, in lockstep:
 - the `v<version>` pins in the install and verify examples in `README.md` and the website's
   `getting-started/installation.md` and `getting-started/quick-start.md` (don't edit them by hand)
 - `pnpm-lock.yaml` (refreshed), mirrored into `bindings/nodejs/` and `bindings/lambda/`
+- the `@oidc-exchange/*` ranges in `examples/nodejs/*/package.json`
 - `apps/website/src/versions.json` (the docs Versions page)
 
 `Cargo.toml` stays the source of truth for the number; the release workflow's `validate` job
