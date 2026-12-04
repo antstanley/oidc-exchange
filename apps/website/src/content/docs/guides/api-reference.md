@@ -412,15 +412,15 @@ See [Session location](/guides/configuration/#session-location) for how location
 
 Revokes the one live session (refresh-token family) whose opaque `ses_…` id
 `GET /internal/users/{id}/sessions` returned, retired refresh-token records included, and
-answers `204`. The id is resolved among that user's own listed sessions, so an id belonging to
-another user, an unknown id, and an already-revoked id are all `404`. Repeating the call after
-success is `404`.
+answers `204`. The id is looked up among all of that user's live sessions, including any too old
+to appear in the list. An id belonging to another user, an unknown id, and an already-revoked id are
+all `404`. Repeating the call after success is `404`.
 
 ### DELETE /internal/users/{id}/sessions
 
 Revokes every live session of the user and answers `200 { "sessions_revoked": <n> }`. The user
-stays active. Repeating the call returns `{ "sessions_revoked": 0 }`. If the user has more than 50
-live sessions, this is the way to clear the ones beyond the list window.
+stays active. Repeating the call returns `{ "sessions_revoked": 0 }`. The list returns at most 50
+sessions, but this call revokes them all.
 
 Add `?session_kind=first_party` or `?session_kind=oauth_client` to revoke only sessions of that
 kind, leaving the other kind intact. Any other value (including an empty one) is `400

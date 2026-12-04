@@ -1330,7 +1330,7 @@ impl SessionRepository for SqliteRepository {
         )
         .bind(user_id)
         .bind(now.to_rfc3339())
-        .bind(limit as i64)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await
         .map_err(|e| Error::StoreError {

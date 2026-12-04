@@ -192,10 +192,10 @@ pub trait SessionRepository: Send + Sync {
 
     /// List the live generation of each of `user_id`'s families whose
     /// `expires_at` is after `now`, ordered by `created_at` descending, at most
-    /// `limit` entries. Retired generations are never returned, so a rotated
-    /// family appears once. Strongly consistent with the most recent write.
-    /// Adapters do not mint ids; core maps results to
-    /// [`crate::domain::SessionSummary`].
+    /// `limit` entries; `usize::MAX` returns them all. Retired generations are
+    /// never returned, so a rotated family appears once. Strongly consistent
+    /// with the most recent write. Adapters do not mint ids; core maps results
+    /// to [`crate::domain::SessionSummary`].
     async fn list_live_sessions(
         &self,
         user_id: &str,

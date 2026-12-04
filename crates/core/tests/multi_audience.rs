@@ -28,6 +28,7 @@ use oidc_exchange_core::secret::Secret;
 use oidc_exchange_core::service::exchange::{ExchangeCredential, ExchangeRequest};
 use oidc_exchange_core::service::refresh::RefreshRequest;
 use oidc_exchange_core::service::revoke::RevokeRequest;
+use oidc_exchange_core::service::user_admin::MAX_LISTED_SESSIONS;
 use oidc_exchange_core::service::AppService;
 use oidc_exchange_test_utils::{
     MockAuditLog, MockIdentityProvider, MockKeyManager, MockRateLimiter, MockRepository,
@@ -936,6 +937,114 @@ async fn admin_narrowing_rejections() {
         .await
         .expect("empty allowed");
     assert!(emptied.scopes.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Sessions the listing leaves out
+// ---------------------------------------------------------------------------
+
+/// Sign the user in often enough that none of their existing sessions are in
+/// the listing, then check that the listing really leaves out `session_id`.
+async fn push_out_of_listing(
+    svc: &AppService,
+    repo: &MockRepository,
+    user_id: &str,
+    session_id: &str,
+) {
+    for _ in 0..MAX_LISTED_SESSIONS {
+        let (signed_in, _) = first_party_sign_in(svc, repo).await;
+        assert_eq!(signed_in, user_id, "every sign-in is the same user");
+    }
+    let listed = svc
+        .admin_list_user_sessions(user_id)
+        .await
+        .expect("list")
+        .expect("user exists");
+    assert_eq!(
+        listed.len(),
+        MAX_LISTED_SESSIONS,
+        "the listing stays capped"
+    );
+    assert!(
+        listed.iter().all(|s| s.id != session_id),
+        "the oldest session is not listed"
+    );
+}
+
+#[tokio::test]
+async fn admin_revokes_a_session_the_listing_leaves_out() {
+    let repo = MockRepository::new();
+    let audit = MockAuditLog::new();
+    let svc = service(&repo, &audit, config(Some(ALL_SCOPES)));
+    let (user_id, first_token) = first_party_sign_in(&svc, &repo).await;
+    let session_id = session_id_for_family(&live(&repo, &first_token).await.unwrap().family_id);
+    push_out_of_listing(&svc, &repo, &user_id, &session_id).await;
+
+    svc.admin_revoke_user_session(&operator(), &user_id, &session_id)
+        .await
+        .expect("revoke");
+
+    assert!(live(&repo, &first_token).await.is_none(), "session revoked");
+    assert_eq!(
+        repo.get_all_sessions().await.len(),
+        MAX_LISTED_SESSIONS,
+        "the other sessions survive"
+    );
+    let event = last_event(&audit).await;
+    assert_eq!(event.event_type, AuditEventType::SessionRevoked);
+    assert_eq!(event.detail["session_id"], session_id.as_str());
+}
+
+#[tokio::test]
+async fn admin_narrows_a_session_the_listing_leaves_out() {
+    let repo = MockRepository::new();
+    let audit = MockAuditLog::new();
+    let svc = service(&repo, &audit, config(Some(ALL_SCOPES)));
+    let (user_id, _) = first_party_sign_in(&svc, &repo).await;
+    let (raw, family_id) = seed_oauth_session(&repo, &user_id, "unlisted", ALL_SCOPES).await;
+    let session_id = session_id_for_family(&family_id);
+    push_out_of_listing(&svc, &repo, &user_id, &session_id).await;
+
+    let summary = svc
+        .admin_narrow_user_session_scopes(
+            &operator(),
+            &user_id,
+            &session_id,
+            &NarrowSessionScopesRequest {
+                scopes: vec!["mcp:read".into()],
+            },
+        )
+        .await
+        .expect("narrow");
+
+    assert_eq!(summary.id, session_id);
+    assert_eq!(summary.scopes, vec!["mcp:read"]);
+    assert_eq!(live(&repo, &raw).await.unwrap().scopes, vec!["mcp:read"]);
+}
+
+#[tokio::test]
+async fn oauth_access_token_revokes_a_session_the_listing_leaves_out() {
+    let repo = MockRepository::new();
+    let audit = MockAuditLog::new();
+    let svc = service(&repo, &audit, config(Some(ALL_SCOPES)));
+    let (user_id, _) = first_party_sign_in(&svc, &repo).await;
+    let (raw, family_id) = seed_oauth_session(&repo, &user_id, "unlisted", ALL_SCOPES).await;
+    let response = svc.refresh(oauth_refresh(&raw)).await.expect("refresh");
+    let next_raw = response.refresh_token.unwrap().into_inner();
+    push_out_of_listing(&svc, &repo, &user_id, &session_id_for_family(&family_id)).await;
+
+    svc.revoke(RevokeRequest {
+        token: response.access_token,
+        token_type_hint: Some("access_token".into()),
+        ..RevokeRequest::default()
+    })
+    .await
+    .expect("revoke");
+
+    assert!(live(&repo, &next_raw).await.is_none(), "session revoked");
+    let event = last_event(&audit).await;
+    assert_eq!(event.event_type, AuditEventType::TokenRevocation);
+    assert_eq!(event.detail["family_id"], family_id.as_str());
 }
 
 /// A store whose scope CAS always loses, as if a concurrent rotation or

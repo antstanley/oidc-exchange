@@ -1,14 +1,11 @@
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-use crate::time::Timestamp;
-
 use crate::domain::{
-    is_valid_family_id, is_valid_session_id, session_id_for_family, AuditFailure, AuditOutcome,
-    ClientAddr, SecurityEvent, SessionKind,
+    is_valid_family_id, is_valid_session_id, AuditFailure, AuditOutcome, ClientAddr, SecurityEvent,
+    SessionKind,
 };
 use crate::error::Result;
-use crate::service::user_admin::MAX_LISTED_SESSIONS;
 use crate::service::AppService;
 
 /// Length in hex characters of a SHA-256 digest (32 bytes -> 64 hex chars).
@@ -70,10 +67,9 @@ impl AppService {
     /// Validate once through the access-token validator, then revoke exactly
     /// the one session family the token's `sid` names: a `fam_…` family id on
     /// a first-party token, or an opaque `ses_…` id on an OAuth client token,
-    /// resolved among the subject's 50 newest live families (the
-    /// `list_live_sessions` window shared with the admin API). The token's
-    /// `sub` only scopes that lookup and is never authority on its own: a
-    /// stateless access token is not a session credential for its whole
+    /// resolved by [`Self::find_live_session`] as on the admin API. The
+    /// token's `sub` only scopes that lookup and is never authority on its
+    /// own: a stateless access token is not a session credential for its whole
     /// subject, so the subject's other families — across all audiences — are
     /// untouched.
     async fn revoke_access_token(
@@ -121,16 +117,10 @@ impl AppService {
             if !is_valid_session_id(&claims.sid) {
                 return self.emit_revoke_rejection(client_addr, user_agent).await;
             }
-            let live = self
-                .session_repo
-                .list_live_sessions(&user_id, Timestamp::now(), MAX_LISTED_SESSIONS)
-                .await?;
-            let found = live.into_iter().find(|s| {
-                !s.family_id.is_empty()
-                    && s.session_kind == SessionKind::OauthClient
-                    && session_id_for_family(&s.family_id) == claims.sid
-                    && s.audience == claims.aud
-            });
+            let found = self
+                .find_live_session(&user_id, &claims.sid)
+                .await?
+                .filter(|s| s.session_kind == SessionKind::OauthClient && s.audience == claims.aud);
             match found {
                 Some(session) => session.family_id,
                 None => return self.emit_revoke_rejection(client_addr, user_agent).await,
