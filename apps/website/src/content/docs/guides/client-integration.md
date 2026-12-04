@@ -57,6 +57,16 @@ curl -X POST https://auth.example.com/token \
 
 By default (`refresh_rotation = true`) the refresh grant rotates the refresh token: the response carries a new `refresh_token` and the presented one is retired. Replace your stored refresh token with the new value on every refresh, and discard the one you sent. With `refresh_rotation = false` the response omits `refresh_token` and the presented token stays valid until it expires or is explicitly revoked.
 
+### Retries and several tabs
+
+Refresh once at a time, and keep the newest refresh token. If your app runs in several tabs or processes that share a session, let one of them refresh for all. In a browser you can use the [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) for this.
+
+If you get no answer to a refresh, send the same refresh token again. A token that was replaced still works for 10 seconds (`refresh_rotation_grace`), however often you send it.
+
+Each of these refreshes returns a different refresh token, and only the last one issued stays valid. The others stop working 10 seconds after they were replaced. If your app keeps one of them and uses it later, the service takes it for a stolen token and ends the session, and the user has to sign in again.
+
+If two requests send the same token at the same moment, one of them can get `401 invalid_token` while the session goes on. Before you ask the user to sign in, check whether another tab has stored a newer token.
+
 ## Token revocation
 
 To revoke a token (e.g., on user logout), send it to the revocation endpoint:

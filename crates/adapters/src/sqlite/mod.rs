@@ -1926,7 +1926,9 @@ impl SqliteRepository {
 mod tests {
     use super::*;
     use oidc_exchange_core::time::SignedDuration;
-    use oidc_exchange_test_utils::{revoke_contract, session_contract, user_status_contract};
+    use oidc_exchange_test_utils::{
+        grace_contract, revoke_contract, session_contract, user_status_contract,
+    };
 
     /// Reuse-retention window used by every test repository: one hour — short
     /// enough that deadline arithmetic stays inside a test's lifetime, and
@@ -2677,6 +2679,21 @@ mod tests {
         let (repo, _dir) = create_racing_test_repo().await;
         let sessions = SqliteRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
         revoke_contract::assert_sign_out_ends_a_session_that_is_being_refreshed(repo, sessions)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_replaced_token_works_in_its_grace_period() {
+        let (repo, _dir) = create_racing_test_repo().await;
+        let sessions = SqliteRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
+        grace_contract::assert_a_replaced_token_works_in_its_grace_period(repo, sessions).await;
+    }
+
+    #[tokio::test]
+    async fn a_replaced_token_is_reuse_after_its_grace_period() {
+        let (repo, _dir) = create_racing_test_repo().await;
+        let sessions = SqliteRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
+        grace_contract::assert_a_replaced_token_is_reuse_after_its_grace_period(repo, sessions)
             .await;
     }
 

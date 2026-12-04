@@ -486,10 +486,9 @@ impl RetiredRefreshToken {
 /// state — the value [`crate::ports::SessionRepository::resolve_refresh_token`]
 /// returns.
 ///
-/// This is a storage fact, not a policy decision: whether a [`RefreshResolution::Superseded`]
-/// hash may still rotate (the grace window) or must be treated as reuse is
-/// evaluated once in the core service against configuration, never in the
-/// adapters.
+/// This is a storage fact, not a policy decision: whether a retired hash may
+/// still rotate (the grace period) or must be treated as reuse is evaluated once
+/// in the core service against configuration, never in the adapters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefreshResolution {
     /// The hash is a family's currently-live generation.
@@ -501,8 +500,8 @@ pub enum RefreshResolution {
         live: Session,
         retired_at: Timestamp,
     },
-    /// The hash is retired and its successor is no longer live — presenting it
-    /// is reuse of an already-superseded credential.
+    /// The hash is retired and its successor is no longer live: the session was
+    /// refreshed again, or it has ended.
     Retired {
         family_id: String,
         user_id: String,

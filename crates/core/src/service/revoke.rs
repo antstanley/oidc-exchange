@@ -249,8 +249,8 @@ impl AppService {
             {
                 Some(live)
             }
-            // Replaced more than once. `/token` would take this for reuse and
-            // end the session too.
+            // Replaced more than once, so the lookup does not name the live
+            // generation.
             RefreshResolution::Retired {
                 family_id,
                 user_id,

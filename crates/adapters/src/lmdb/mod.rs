@@ -2038,7 +2038,7 @@ mod single_use_tests {
     use oidc_exchange_core::time::SignedDuration;
     use oidc_exchange_test_utils::session_contract::{self, family_chain, fixture_family_id};
     use oidc_exchange_test_utils::user_status_contract;
-    use oidc_exchange_test_utils::{revoke_contract, MockRepository};
+    use oidc_exchange_test_utils::{grace_contract, revoke_contract, MockRepository};
     use tempfile::TempDir;
 
     /// Reuse-retention window used by every test repository: one hour — short
@@ -2196,6 +2196,20 @@ mod single_use_tests {
         let TestRepo { repo, _dir } = create_test_repo().await;
         let users = MockRepository::new();
         revoke_contract::assert_sign_out_ends_a_session_that_is_being_refreshed(users, repo).await;
+    }
+
+    #[tokio::test]
+    async fn a_replaced_token_works_in_its_grace_period() {
+        let TestRepo { repo, _dir } = create_test_repo().await;
+        let users = MockRepository::new();
+        grace_contract::assert_a_replaced_token_works_in_its_grace_period(users, repo).await;
+    }
+
+    #[tokio::test]
+    async fn a_replaced_token_is_reuse_after_its_grace_period() {
+        let TestRepo { repo, _dir } = create_test_repo().await;
+        let users = MockRepository::new();
+        grace_contract::assert_a_replaced_token_is_reuse_after_its_grace_period(users, repo).await;
     }
 
     #[tokio::test]

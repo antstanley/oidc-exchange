@@ -1900,7 +1900,7 @@ mod tests {
     use super::*;
     use oidc_exchange_core::domain::INITIAL_USER_VERSION;
     use oidc_exchange_core::time::{SignedDuration, Timestamp};
-    use oidc_exchange_test_utils::{revoke_contract, user_status_contract};
+    use oidc_exchange_test_utils::{grace_contract, revoke_contract, user_status_contract};
 
     /// Reuse-retention window used by every test repository: one hour — short
     /// enough that deadline arithmetic stays inside a test's lifetime, and
@@ -3046,6 +3046,23 @@ mod tests {
         let repo = create_isolated_schema_repo("oidc_pg_sign_out").await;
         let sessions = PostgresRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
         revoke_contract::assert_sign_out_ends_a_session_that_is_being_refreshed(repo, sessions)
+            .await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn a_replaced_token_works_in_its_grace_period() {
+        let repo = create_isolated_schema_repo("oidc_pg_grace").await;
+        let sessions = PostgresRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
+        grace_contract::assert_a_replaced_token_works_in_its_grace_period(repo, sessions).await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn a_replaced_token_is_reuse_after_its_grace_period() {
+        let repo = create_isolated_schema_repo("oidc_pg_grace_over").await;
+        let sessions = PostgresRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
+        grace_contract::assert_a_replaced_token_is_reuse_after_its_grace_period(repo, sessions)
             .await;
     }
 

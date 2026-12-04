@@ -299,7 +299,7 @@
         "refresh_token_hash": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
         "family_id": { "$ref": "../../canonical-types.schema.json#/$defs/Id" },
         "user_id": { "$ref": "../../canonical-types.schema.json#/$defs/Id" },
-        "successor_hash": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString", "description": "The generation that replaced this one. Grace applies only while this is still the family's live generation." },
+        "successor_hash": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString", "description": "The generation that replaced this one." },
         "session_kind": {
           "$ref": "#/$defs/SessionKind",
           "default": "first_party",

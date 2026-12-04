@@ -11,12 +11,13 @@ use oidc_exchange_core::config::{
 };
 use oidc_exchange_core::domain::{
     is_valid_family_id, AccessTokenClaims, AuditEventType, AuditOutcome, AuditSeverity,
-    RefreshResolution, Session, UserPatch, UserStatus,
+    RefreshResolution, Session, TokenResponse, UserPatch, UserStatus,
 };
 use oidc_exchange_core::error::{Error, Result};
 use oidc_exchange_core::ports::{IdentityProvider, SessionRepository, UserRepository};
 use oidc_exchange_core::service::exchange::{ExchangeCredential, ExchangeRequest};
 use oidc_exchange_core::service::refresh::RefreshRequest;
+use oidc_exchange_core::service::revoke::RevokeRequest;
 use oidc_exchange_core::service::AppService;
 
 use oidc_exchange_test_utils::{
@@ -707,79 +708,211 @@ async fn rotation_replaces_generation_and_inherits_family_metadata() {
     }
 }
 
-/// Grace: presenting the immediately-preceding generation inside the window
-/// rotates forward once more and raises no alarm — but only once: the same
-/// presentation afterwards is reuse, because its successor is no longer live.
+/// Send `token` to `/token`, with nothing else in the request.
+async fn send(svc: &AppService, token: &str) -> Result<TokenResponse> {
+    svc.refresh(RefreshRequest {
+        refresh_token: token.to_string(),
+        ..Default::default()
+    })
+    .await
+}
+
+/// The token that a successful refresh returns.
+fn new_token(answer: Result<TokenResponse>) -> String {
+    let answer = answer.expect("the refresh succeeds");
+    answer
+        .refresh_token
+        .expect("a refresh rotates")
+        .into_inner()
+}
+
+/// How many reuse alarms the audit log has.
+async fn alarms(audit: &MockAuditLog) -> usize {
+    let events = audit.events().await;
+    events
+        .iter()
+        .filter(|e| e.event_type == AuditEventType::RefreshTokenReuse)
+        .count()
+}
+
+/// A replaced token works until its own grace period is over, whether the
+/// session was refreshed since with more copies of it or with newer tokens. The
+/// later refreshes do not touch the time at which it was replaced.
 #[tokio::test]
-async fn superseded_within_grace_rotates_forward_exactly_once() {
-    let repo = MockRepository::new();
-    let provider = MockIdentityProvider::new("mock");
-    let audit = MockAuditLog::new();
-    let audit_clone = audit.clone();
-    let svc = make_service_with_audit(repo.clone(), provider, make_config(), audit);
+async fn a_replaced_token_works_until_its_own_grace_period_is_over() {
+    let grace = make_config().token.refresh_rotation_grace.as_secs();
+    for copies in [false, true] {
+        for refreshes in 0..4 {
+            for (replaced_ago, works) in [(grace - 2, true), (grace + 1, false)] {
+                let case =
+                    format!("{refreshes} refreshes since, copies: {copies}, {replaced_ago}s");
+                let repo = MockRepository::new();
+                let audit = MockAuditLog::new();
+                let provider = MockIdentityProvider::new("mock");
+                let svc =
+                    make_service_with_audit(repo.clone(), provider, make_config(), audit.clone());
 
-    let gen0_token = exchange_and_get_refresh_token(&repo, &svc).await;
-    let gen1_response = svc
-        .refresh(RefreshRequest {
-            refresh_token: gen0_token.clone(),
-            ..Default::default()
-        })
-        .await
-        .expect("first rotation");
-    let gen1_token = gen1_response
-        .refresh_token
-        .expect("first rotation issues gen 1")
-        .into_inner();
+                let first = exchange_and_get_refresh_token(&repo, &svc).await;
+                let mut newest = new_token(send(&svc, &first).await);
+                let replaced = repo.get_all_retired_tokens().await;
+                for _ in 0..refreshes {
+                    let next = if copies { &first } else { &newest };
+                    newest = new_token(send(&svc, next).await);
+                }
+                assert!(
+                    repo.get_all_retired_tokens().await.contains(&replaced[0]),
+                    "{case}: the record of the first token has changed"
+                );
 
-    // Present gen 0 again immediately: inside the default 10s grace → rotates.
-    let grace_response = svc
-        .refresh(RefreshRequest {
-            refresh_token: gen0_token.clone(),
-            ..Default::default()
-        })
-        .await
-        .expect("grace re-rotation should succeed once");
-    let gen2_token = grace_response
-        .refresh_token
-        .expect("grace rotation issues gen 2")
-        .into_inner();
-    assert_ne!(gen2_token, gen1_token);
-
-    // No reuse alarm fired for either redemption of gen 0.
-    for event in audit_clone.events().await {
-        assert_ne!(
-            event.event_type,
-            AuditEventType::RefreshTokenReuse,
-            "grace rotations must never alarm"
-        );
-    }
-
-    // Presenting gen 0 yet again is now reuse: its successor (gen 1) lost
-    // liveness to the grace rotation. The whole family dies silently.
-    let err = svc
-        .refresh(RefreshRequest {
-            refresh_token: gen0_token,
-            ..Default::default()
-        })
-        .await
-        .expect_err("third presentation of gen 0 is reuse");
-    match err {
-        Error::InvalidToken { reason } => {
-            assert_eq!(
-                reason, "unknown refresh token",
-                "reuse hides behind the unknown-token reason"
-            )
+                let backdated = repo
+                    .backdate_retirement(&hash_of(&first), replaced_ago)
+                    .await;
+                assert!(backdated, "{case}");
+                let before = sole_live_session(&repo).await;
+                let answer = send(&svc, &first).await;
+                if works {
+                    newest = new_token(answer);
+                    let after = sole_live_session(&repo).await;
+                    assert_eq!(after.refresh_token_hash.expose(), &hash_of(&newest));
+                    assert_eq!(after.generation, before.generation + 1, "{case}");
+                    assert_eq!(after.family_id, before.family_id, "{case}");
+                    assert_eq!(after.expires_at, before.expires_at, "{case}");
+                    assert_eq!(alarms(&audit).await, 0, "{case}");
+                } else {
+                    assert!(
+                        matches!(answer, Err(Error::InvalidToken { .. })),
+                        "{case}: {answer:?}"
+                    );
+                    assert!(repo.get_all_sessions().await.is_empty(), "{case}");
+                    assert_eq!(alarms(&audit).await, 1, "{case}");
+                }
+            }
         }
-        other => panic!("expected InvalidToken, got {other:?}"),
     }
-    assert!(
-        repo.get_all_sessions().await.is_empty(),
-        "reuse must revoke the family's live generation"
-    );
-    assert!(
-        repo.get_all_retired_tokens().await.is_empty(),
-        "reuse must revoke every retained retirement record"
-    );
+}
+
+/// A token that arrives in its grace period works, even if the lookup takes until
+/// after it. What counts is when the client sent the token.
+#[tokio::test]
+async fn a_slow_lookup_does_not_turn_a_token_into_reuse() {
+    let repo = MockRepository::new();
+    let mut config = make_config();
+    config.token.refresh_rotation_grace = std::time::Duration::from_secs(1);
+    let audit = MockAuditLog::new();
+    let provider = MockIdentityProvider::new("mock");
+    let svc = make_service_with_audit(repo.clone(), provider, config, audit.clone());
+    let first = exchange_and_get_refresh_token(&repo, &svc).await;
+    new_token(send(&svc, &first).await);
+
+    // Stop the request at its first store call.
+    repo.set_step_mode(true);
+    let mut request = Box::pin(send(&svc, &first));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let polled = std::future::Future::poll(request.as_mut(), &mut cx);
+    assert!(polled.is_pending());
+    repo.set_step_mode(false);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    new_token(request.await);
+    assert_eq!(alarms(&audit).await, 0);
+}
+
+/// Two parties have the same token, because one of them stole it, and each goes
+/// on with the newest token it gets. The first refresh of one party replaces the
+/// token that the other one has, so the other one has to follow within the grace
+/// period. If it comes later, the session ends for both, with an alarm.
+///
+/// This tries every order of 7 steps, each of which is a refresh by one of the
+/// two or a pause. One pause is shorter than the grace period, two are longer.
+#[tokio::test]
+async fn two_parties_that_both_refresh_are_found_out() {
+    const STEPS: u32 = 7;
+    const PAUSE: u64 = 6;
+    let config = make_config();
+    let grace = config.token.refresh_rotation_grace.as_secs();
+    assert!(PAUSE < grace && grace < 2 * PAUSE);
+
+    let mut found_out = 0;
+    for order in 0..3_usize.pow(STEPS) {
+        let repo = MockRepository::new();
+        let audit = MockAuditLog::new();
+        let provider = MockIdentityProvider::new("mock");
+        let svc = make_service_with_audit(repo.clone(), provider, config.clone(), audit.clone());
+
+        let stolen = exchange_and_get_refresh_token(&repo, &svc).await;
+        let mut newest = [stolen.clone(), stolen];
+        // When the other party replaced each party's newest token.
+        let mut replaced_at: [Option<u64>; 2] = [None, None];
+        let mut now = 0;
+        let mut ended = false;
+        for step in 0..STEPS {
+            let party = order / 3_usize.pow(step) % 3;
+            if party == 2 {
+                now += PAUSE;
+                for record in repo.get_all_retired_tokens().await {
+                    let hash = &record.refresh_token_hash;
+                    assert!(repo.backdate_retirement(hash, PAUSE).await);
+                }
+                continue;
+            }
+            let answer = send(&svc, &newest[party]).await;
+            if replaced_at[party].is_some_and(|at| now - at > grace) {
+                assert!(
+                    matches!(answer, Err(Error::InvalidToken { .. })),
+                    "{order}, step {step}: {answer:?}"
+                );
+                ended = true;
+                break;
+            }
+            newest[party] = new_token(answer);
+            replaced_at[party] = None;
+            replaced_at[1 - party].get_or_insert(now);
+        }
+
+        assert_eq!(alarms(&audit).await, usize::from(ended), "{order}");
+        let sessions = repo.get_all_sessions().await.len();
+        assert_eq!(sessions, usize::from(!ended), "{order}");
+        if ended {
+            found_out += 1;
+            for token in &newest {
+                assert!(send(&svc, token).await.is_err(), "{order}");
+            }
+        }
+    }
+    assert!(found_out > 0);
+}
+
+/// A copy that arrives after a sign-out is no sign of theft in its grace period.
+/// After that it is one, as it is while the session is live.
+#[tokio::test]
+async fn a_token_sent_after_a_sign_out_is_reuse_once_its_grace_period_is_over() {
+    for refreshes in [1, 2] {
+        let repo = MockRepository::new();
+        let audit = MockAuditLog::new();
+        let provider = MockIdentityProvider::new("mock");
+        let svc = make_service_with_audit(repo.clone(), provider, make_config(), audit.clone());
+        let first = exchange_and_get_refresh_token(&repo, &svc).await;
+        let mut newest = first.clone();
+        for _ in 0..refreshes {
+            newest = new_token(send(&svc, &newest).await);
+        }
+        svc.revoke(RevokeRequest {
+            token: newest,
+            ..Default::default()
+        })
+        .await
+        .expect("sign out");
+
+        for (later, expected) in [(1, 0), (10, 1)] {
+            assert!(repo.backdate_retirement(&hash_of(&first), later).await);
+            let answer = send(&svc, &first).await;
+            assert!(
+                matches!(answer, Err(Error::InvalidToken { .. })),
+                "{refreshes} refreshes: {answer:?}"
+            );
+            assert_eq!(alarms(&audit).await, expected, "{refreshes} refreshes");
+        }
+    }
 }
 
 /// Outside the grace window a superseded presentation is reuse: family
@@ -888,31 +1021,14 @@ async fn reuse_revokes_only_the_offending_family() {
     let sibling_token = exchange_and_get_refresh_token(&repo, &svc).await;
 
     // Rotate the victim twice so its gen 0 resolves Retired (successor no
-    // longer live) regardless of elapsed time.
-    let gen1 = svc
-        .refresh(RefreshRequest {
-            refresh_token: victim_token.clone(),
-            ..Default::default()
-        })
-        .await
-        .expect("victim rotation 1")
-        .refresh_token
-        .expect("gen 1")
-        .into_inner();
-    svc.refresh(RefreshRequest {
-        refresh_token: gen1,
-        ..Default::default()
-    })
-    .await
-    .expect("victim rotation 2");
+    // longer live), and let its grace period pass.
+    let gen1 = new_token(send(&svc, &victim_token).await);
+    new_token(send(&svc, &gen1).await);
+    assert!(repo.backdate_retirement(&hash_of(&victim_token), 11).await);
 
-    let err = svc
-        .refresh(RefreshRequest {
-            refresh_token: victim_token,
-            ..Default::default()
-        })
+    let err = send(&svc, &victim_token)
         .await
-        .expect_err("retired presentation is reuse");
+        .expect_err("a retired token is reuse after its grace period");
     assert!(matches!(err, Error::InvalidToken { .. }));
 
     // The victim family is gone entirely…
@@ -1288,10 +1404,10 @@ async fn signing_failure_leaves_the_presented_token_live() {
 }
 
 /// The same rule on the grace path, where the presented token is already
-/// retired: a signing failure must not spend its one grace rotation. It does
-/// not extend the window either, so a retry after the window is still reuse.
+/// retired: a signing failure changes nothing. It does not extend the window
+/// either, so a retry after the window is still reuse.
 #[tokio::test]
-async fn signing_failure_does_not_spend_the_grace_rotation() {
+async fn signing_failure_in_the_grace_period_changes_nothing() {
     // Seconds since retirement at the retry, and whether it still redeems
     // under the default 10s grace.
     for (retired_secs_ago, expect_redeemed) in [(1, true), (11, false)] {
@@ -1345,7 +1461,7 @@ async fn signing_failure_does_not_spend_the_grace_rotation() {
             .filter(|e| e.event_type == AuditEventType::RefreshTokenReuse)
             .count();
         if expect_redeemed {
-            result.expect("the grace rotation is still available once signing recovers");
+            result.expect("the token still works once signing recovers");
             assert_eq!(sole_live_session(&repo).await.generation, 2);
             assert_eq!(reuse_alarms, 0);
         } else {

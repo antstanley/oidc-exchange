@@ -135,11 +135,10 @@ pub trait SessionRepository: Send + Sync {
     /// and the retained [`RetiredRefreshToken`] records. Strongly consistent
     /// with the most recent write (SR1).
     ///
-    /// The port classifies; it does not decide policy. [`RefreshResolution::Superseded`]
-    /// is a storage fact — the successor pointer still names the live
-    /// generation — and the grace window that turns it into either a rotation
-    /// or a reuse alarm is evaluated once in the core against configuration,
-    /// not once per adapter.
+    /// The port classifies; it does not decide policy. Whether a retired hash
+    /// leads to a rotation or to a reuse alarm depends on the grace period,
+    /// which is evaluated once in the core against configuration, not once per
+    /// adapter.
     async fn resolve_refresh_token(&self, token_hash: &str) -> Result<RefreshResolution>;
 
     /// Compare-and-swap one redemption: delete the live session named by

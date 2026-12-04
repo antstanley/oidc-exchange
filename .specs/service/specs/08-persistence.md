@@ -113,10 +113,10 @@ Every other answer comes from `TransactGetItems`, which returns all its items as
 refresh deletes the session and puts the retirement record and the successor in one
 `TransactWriteItems`, but AWS documents that separate reads made while it is in flight can return the
 new state of some of these items and the old state of the others. A lookup with separate reads could
-find the session gone and the record not there yet, and answer `Unknown`. Or it could find the record
-and not yet the successor, and answer `Retired`, for which core ends the session and raises a reuse
-alarm. An honest client gets there by sending the same token twice. So the items that an answer
-depends on are read together:
+find the session gone and the record not there yet, and answer `Unknown`, for which core refuses a
+token that works. Or it could find the record and not yet the successor, and answer `Retired` although
+the successor is live. An honest client gets there by sending the same token twice. So the items that
+an answer depends on are read together:
 
 | Session | Retirement record | Successor | Answer |
 |---|---|---|---|

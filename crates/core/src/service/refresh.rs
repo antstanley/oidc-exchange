@@ -8,9 +8,9 @@ use sha2::{Digest, Sha256};
 
 use crate::config::MAX_REFRESH_ROTATION_GRACE_SECS;
 use crate::domain::{
-    is_valid_family_id, new_family_id, parse_scope_list, scopes_subset, AuditEventType,
-    AuditFailure, AuditOutcome, AuditSeverity, AuthenticationKind, ClientAddr, RefreshResolution,
-    SecurityEvent, Session, SessionKind, TokenResponse, UserStatus,
+    is_valid_family_id, new_family_id, parse_scope_list, scopes_subset, session_id_for_family,
+    AuditEventType, AuditFailure, AuditOutcome, AuditSeverity, AuthenticationKind, ClientAddr,
+    RefreshResolution, SecurityEvent, Session, SessionKind, TokenResponse, UserStatus,
 };
 use crate::error::{Error, Result};
 use crate::service::{create_audit_event, AppService};
@@ -84,12 +84,20 @@ impl AppService {
     /// - **Live** → rotate: expiry/user gates run *before* any write, the
     ///   replacement mints through the port's atomic compare-and-swap, and a
     ///   losing CAS refuses generically without revoking anything.
-    /// - **Superseded inside the configured grace window** → rotate forward
-    ///   once from the current live generation.
-    /// - **Superseded outside grace, or Retired** → reuse: revoke only that
+    /// - **Superseded or Retired, within the configured grace period** → rotate
+    ///   from the family's current live generation, however often the token was
+    ///   used and the session was refreshed since. If the session has ended,
+    ///   refuse like an unknown token: a token in its grace period is no sign
+    ///   of theft.
+    /// - **Superseded or Retired, after that** → reuse: revoke only that
     ///   family, emit `RefreshTokenReuse` at Warning with
     ///   `{family_id, sessions_revoked}`, and return the same unknown-token
     ///   error the presenter would get for a hash that never existed.
+    ///
+    /// The grace period of a token runs from its own replacement, and no later
+    /// use extends it. So of two parties that hold tokens of one session, each
+    /// has to refresh within the grace period after the other one did, or its
+    /// next refresh is reuse.
     ///
     /// With `[token] refresh_rotation = false` nothing is minted or retired:
     /// leftover retirement classifications are treated as unknown (refused,
@@ -112,12 +120,16 @@ impl AppService {
             "refresh: SHA-256 hex digest must be {REFRESH_HASH_HEX_LEN} characters"
         );
 
+        // The grace period is compared with this, so a token that arrives in time
+        // is not taken for a stolen one because its lookup was slow.
+        let arrived = Timestamp::now();
         let resolution = self.session_repo.resolve_refresh_token(&token_hash).await?;
 
         if !self.config.token.refresh_rotation {
             return self.refresh_without_rotation(resolution, &request).await;
         }
 
+        let grace_secs = self.rotation_grace_secs()?;
         match resolution {
             RefreshResolution::Unknown => {
                 self.refuse_with_validation_failed(UNKNOWN_REFRESH_TOKEN_REASON, None, &request)
@@ -126,14 +138,34 @@ impl AppService {
             RefreshResolution::Live(session) => {
                 self.rotate_and_respond(session, false, &request).await
             }
-            RefreshResolution::Superseded { live, retired_at } => {
-                let grace_secs = self.rotation_grace_secs()?;
-                if Self::within_grace(retired_at, grace_secs, Timestamp::now()) {
-                    self.rotate_and_respond(live, true, &request).await
-                } else {
-                    self.revoke_family_for_reuse(&live.family_id, &live.user_id, &request)
+            RefreshResolution::Superseded { live, retired_at }
+                if Self::within_grace(retired_at, grace_secs, arrived) =>
+            {
+                self.rotate_and_respond(live, true, &request).await
+            }
+            // Replaced more than once, so the lookup does not name the live
+            // generation.
+            RefreshResolution::Retired {
+                family_id,
+                user_id,
+                retired_at,
+            } if Self::within_grace(retired_at, grace_secs, arrived) => {
+                let session_id = session_id_for_family(&family_id);
+                match self.find_live_session(&user_id, &session_id).await? {
+                    Some(live) => self.rotate_and_respond(live, true, &request).await,
+                    None => {
+                        self.refuse_with_validation_failed(
+                            UNKNOWN_REFRESH_TOKEN_REASON,
+                            Some(user_id),
+                            &request,
+                        )
                         .await
+                    }
                 }
+            }
+            RefreshResolution::Superseded { live, .. } => {
+                self.revoke_family_for_reuse(&live.family_id, &live.user_id, &request)
+                    .await
             }
             RefreshResolution::Retired {
                 family_id, user_id, ..
@@ -443,10 +475,10 @@ impl AppService {
     /// expiry gate → user gate → mint → sign → atomic swap → audit → respond,
     /// so a suspended user or expired family is turned away before any write,
     /// and a signing failure (a KMS outage, a missing permission) leaves the
-    /// presented token as it was: live, or superseded with its grace rotation
-    /// unspent. Swapping first would retire a token whose replacement the
-    /// client never receives, and its retries would then read as reuse and
-    /// revoke the family.
+    /// presented token as it was: live, or replaced and in the same grace
+    /// period. Swapping first would retire a token whose replacement the
+    /// client never receives, and a retry after the grace period would then
+    /// read as reuse and revoke the family.
     async fn rotate_and_respond(
         &self,
         live: Session,
@@ -705,4 +737,23 @@ impl AppService {
 fn response_scope(session: &Session, effective_scopes: &[String]) -> Option<String> {
     (session.session_kind == SessionKind::OauthClient && !effective_scopes.is_empty())
         .then(|| effective_scopes.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A token is in its grace period until it is exactly that old. One that an
+    /// instance with a faster clock has just replaced seems to come from the
+    /// future, and is in its grace period too.
+    #[test]
+    fn the_grace_period_includes_its_end() {
+        let replaced = Timestamp::now();
+        let after = |millis| {
+            let at = replaced + SignedDuration::from_millis(millis);
+            AppService::within_grace(replaced, 10, at)
+        };
+        assert!(after(0) && after(10_000) && after(-5_000));
+        assert!(!after(10_001));
+    }
 }
