@@ -1476,6 +1476,8 @@ impl DynamoRepository {
     /// the roster, or a pruning what has ended. Its condition is that the
     /// roster still names the same live sessions, and `false` means that it
     /// does not: a session was refreshed or stored since the roster was read.
+    /// DynamoDB also refuses the update while a transaction writes to the
+    /// roster, for example a refused sign-in that removes its own session.
     ///
     /// The check and the write have to be one step. A session that comes in
     /// between them would be dropped from the roster while it is live, and no
@@ -1488,7 +1490,10 @@ impl DynamoRepository {
         match update.send().await {
             Ok(_) => Ok(true),
             Err(err) => match err.as_service_error() {
-                Some(UpdateItemError::ConditionalCheckFailedException(_)) => Ok(false),
+                Some(
+                    UpdateItemError::ConditionalCheckFailedException(_)
+                    | UpdateItemError::TransactionConflictException(_),
+                ) => Ok(false),
                 _ => Err(Self::store_err(err)),
             },
         }
@@ -5081,6 +5086,72 @@ mod tests {
         }
     }
 
+    /// A suspension revokes the user's sessions while a refused sign-in removes
+    /// its own from the roster, which DynamoDB answers with a conflict.
+    #[tokio::test]
+    async fn revocation_that_collides_with_a_transaction_is_retried() {
+        use wiremock::matchers::header;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let calls = |operation: &str| {
+            let target = format!("DynamoDB_20120810.{operation}");
+            Mock::given(header("x-amz-target", target))
+        };
+        let answer = |body| ResponseTemplate::new(200).set_body_json(body);
+        let server = MockServer::start().await;
+        let roster = serde_json::json!({ "Item": {
+            "sessions": { "SS": ["hash"] },
+            "families": { "M": {} },
+        }});
+        calls("GetItem")
+            .respond_with(answer(roster))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        calls("GetItem")
+            .respond_with(answer(
+                serde_json::json!({ "Item": { "families": { "M": {} } } }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        calls("BatchWriteItem")
+            .respond_with(answer(serde_json::json!({ "UnprocessedItems": {} })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let conflict = serde_json::json!({
+            "__type": "com.amazonaws.dynamodb.v20120810#TransactionConflictException",
+            "message": "Transaction is ongoing for the item",
+        });
+        calls("UpdateItem")
+            .respond_with(ResponseTemplate::new(400).set_body_json(conflict))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = aws_sdk_dynamodb::config::Builder::new()
+            .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
+            .endpoint_url(server.uri())
+            .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
+                "fakeAccessKey",
+                "fakeSecretKey",
+                None,
+                None,
+                "test",
+            ))
+            .build();
+        let repo = DynamoRepository::new(
+            aws_sdk_dynamodb::Client::from_conf(config),
+            "users".to_string(),
+            TEST_REUSE_RETENTION_SECS,
+        );
+        let revoked = repo.revoke_all_user_sessions("usr_collision").await;
+        assert_eq!(revoked.expect("retried"), 1);
+    }
+
     #[tokio::test]
     #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn overlapped_deletion_is_final() {
@@ -5114,6 +5185,25 @@ mod tests {
             )
         };
         user_status_contract::assert_overlapped_suspension_revokes_sessions(repo(), repo()).await;
+
+        // Clean up
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn overlapped_sign_in_is_refused() {
+        let table_name = "oidc-exchange-test-overlapped-sign-in";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let repo = || {
+            DynamoRepository::new(
+                client.clone(),
+                table_name.to_string(),
+                TEST_REUSE_RETENTION_SECS,
+            )
+        };
+        user_status_contract::assert_overlapped_sign_in_is_refused(repo(), repo()).await;
 
         // Clean up
         let _ = client.delete_table().table_name(table_name).send().await;
@@ -7788,6 +7878,43 @@ mod tests {
                 .expect("read")
                 .is_none());
         }
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
+    /// A sign-in that is overtaken by a suspension removes its session, and the
+    /// suspension revokes the same one. `revoke_session` fails if that happens
+    /// between its read and its transaction. The sign-in is still refused as
+    /// usual, because the session is gone.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_refused_sign_in_may_lose_its_session_to_the_suspension() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-sign-in-removal";
+        const SUBJECT: &str = "removed-by-both";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+
+        let users =
+            DynamoRepository::new(client.clone(), TABLE.to_string(), TEST_REUSE_RETENTION_SECS);
+        let sessions = repo_with_hook(TABLE, |operation, earlier| {
+            // Two sign-ins store a session, then the second one removes its own.
+            if (operation, earlier) == ("TransactWriteItems", 2) {
+                run_on_table(TABLE, |repo| async move {
+                    let user = repo
+                        .get_user_by_external_id(SUBJECT, user_status_contract::PROVIDER)
+                        .await
+                        .expect("read")
+                        .expect("registered");
+                    let revoked = repo.revoke_all_user_sessions(&user.id).await;
+                    assert_eq!(revoked.expect("revoke all"), 2);
+                });
+            }
+        })
+        .await;
+        user_status_contract::assert_sign_in_is_refused_after_the_status_write(
+            users, sessions, SUBJECT,
+        )
+        .await;
 
         let _ = client.delete_table().table_name(TABLE).send().await;
     }
