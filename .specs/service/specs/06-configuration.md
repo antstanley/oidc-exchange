@@ -188,10 +188,14 @@ empty values are not representable in `AppConfig`.
 `host` (`0.0.0.0`), `port` (`8080`), `issuer` (**required** — the `iss` claim and discovery
 issuer; an absolute `https` URL, no default), `role` (`all` | `exchange` | `admin`, default
 `all`), `request_timeout` (humantime duration string like the token TTLs, default `"30s"`) —
-the per-request timeout the server's timeout layer enforces — and `base_path` (optional, default
-unset — a leading prefix such as `/prod` stripped from incoming request paths before routing;
-honored in both Lambda and server mode, though it exists chiefly for API Gateway stages and
-mount prefixes). `trusted_proxies` (CIDR list, default empty) and `trusted_proxy_hops`
+the per-request timeout the server's timeout layer enforces — `max_request_body_bytes` (the request
+body ceiling, default `2097152`, enforced by the server's body-limit layer and by every embedded
+runtime before routing) and `base_path` (optional, default unset — a leading prefix such as `/prod`
+stripped from incoming request paths at a segment boundary before routing; honored in server mode,
+Lambda, and every embedded runtime, though it exists chiefly for API Gateway stages and mount
+prefixes). `base_path` is normalised at config load: `""` and `"/"`
+mean unset, one trailing `/` is trimmed, and a value that does not start with `/` is a startup
+error. `trusted_proxies` (CIDR list, default empty) and `trusted_proxy_hops`
 (default `1`, at most `16`) govern client-address resolution: the hop is counted from the
 right of `X-Forwarded-For` only when the observed peer is in `trusted_proxies`; with the
 default empty list, forwarding headers are not trusted.
@@ -516,7 +520,7 @@ string through the FFI bindings (`bootstrap::parse_config`).
 
 | Setting | Default |
 |---|---|
-| `server.host` / `port` / `role` / `request_timeout` | `0.0.0.0` / `8080` / `all` / `"30s"` |
+| `server.host` / `port` / `role` / `request_timeout` / `max_request_body_bytes` | `0.0.0.0` / `8080` / `all` / `"30s"` / `2097152` |
 | `server.issuer`, `token.audience` | `https://auth.example.com` / `https://api.example.com` *(replace for deployment)* |
 | `server.trusted_proxies` / `trusted_proxy_hops` | `[]` / `1` |
 | `registration.mode` | `open` |
@@ -584,20 +588,3 @@ string through the FFI bindings (`bootstrap::parse_config`).
 ### Open questions
 
 - None.
-
-
-## Runtime parity update
-
-`host` (`0.0.0.0`), `port` (`8080`), `issuer` (the `iss` claim / discovery issuer, default
-empty), `role` (`all` | `exchange` | `admin`, default `all`), `request_timeout` (humantime
-duration string like the token TTLs, default `"30s"`) — the per-request timeout the server's
-timeout layer enforces; `base_path` (optional, default unset — a leading prefix such as
-`/prod` stripped from incoming request paths at a segment boundary before routing, honored in
-server, Lambda, and every embedded runtime); `max_request_body_bytes` (default `2097152`) —
-the request body ceiling the server's body-limit layer enforces and every binding enforces
-before it buffers.
-
-`base_path` is normalised and validated at config load: an empty string and `"/"` both
-resolve to unset, a value not starting with `/` is a startup error, and a trailing `/` is
-trimmed. Validating once at startup is what lets the per-request path be free of assertions.
-| `server.host` / `port` / `role` / `request_timeout` / `max_request_body_bytes` | `0.0.0.0` / `8080` / `all` / `"30s"` / `2097152` |

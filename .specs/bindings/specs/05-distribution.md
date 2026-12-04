@@ -1,6 +1,6 @@
 # Distribution
 
-**Status:** Implemented · **Date:** 2026-11-05 · **Owner:** Ant Stanley · **Scope:** install.sh, Dockerfile, .github/workflows
+**Status:** Implemented · **Date:** 2026-12-04 · **Owner:** Ant Stanley · **Scope:** install.sh, Dockerfile, .github/workflows
 
 How every artifact is built, authenticated, and shipped.
 
@@ -128,8 +128,20 @@ cannot block the GitHub release. The host itself is specified in
 
 ## Version parity
 
-One version must match across the workspace Cargo manifest, Node package, and Python project. The
-tag-triggered `validate` job checks parity before builds.
+One version string must match across `Cargo.toml` `workspace.package.version`,
+`bindings/nodejs/package.json`, and `bindings/python/pyproject.toml`. The tag-triggered `validate`
+job checks this before any build.
+
+Changesets decide the next version, and `pnpm changeset:version` applies it. It bumps the six npm
+packages, which always share one version, and then runs `scripts/post-changeset-version.mjs` to set
+the same number in the Cargo and Python manifests, the lockfiles, the signing-path policy, the
+install examples, and the website's version list. On every push to `main` with pending changesets,
+the `Version Packages` workflow opens or updates a pull request with the result. Tagging the merged
+commit `v<version>` stays a manual step.
+
+Git tags, GitHub releases, and the download host use the `v`-prefixed version; npm, PyPI, and the
+image tags use the bare `X.Y.Z`. Because every artifact shares one version, a breaking change to the
+FFI surface bumps all of them together.
 
 ## Assumptions and decisions
 
@@ -143,14 +155,4 @@ tag-triggered `validate` job checks parity before builds.
 
 ### Open questions
 
-- Version bumps remain manually coordinated across manifests.
 - Whether Docker Hub should gain an independent registry-signing mechanism is future work.
-
-
-## Runtime parity update
-
-One version string must match across `Cargo.toml` `workspace.package.version`,
-`bindings/nodejs/package.json`, and `bindings/python/pyproject.toml`. The `validate` job
-checks this before building. Bumps are manual: edit the three files, commit, tag, push. npm
-and PyPI use the bare `X.Y.Z`; GitHub and Docker use the `v`-prefixed tag. Because the three
-artifacts share one version, a breaking change to the FFI surface bumps all of them together
