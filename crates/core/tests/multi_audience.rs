@@ -1069,7 +1069,7 @@ impl SessionRepository for AlwaysLosingScopeCas {
     async fn rotate_refresh_token(&self, live_hash: &str, replacement: &Session) -> Result<bool> {
         self.0.rotate_refresh_token(live_hash, replacement).await
     }
-    async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<()> {
+    async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<bool> {
         self.0.revoke_session(token_hash).await
     }
     async fn revoke_family(&self, family_id: &str) -> Result<u64> {

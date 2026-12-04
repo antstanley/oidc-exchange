@@ -1242,15 +1242,15 @@ impl SessionRepository for PostgresRepository {
     }
 
     #[instrument(skip(self, token_hash), fields(token_hash))]
-    async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<()> {
+    async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<bool> {
         let token_hash = token_hash.expose().as_str();
-        sqlx::query("DELETE FROM sessions WHERE refresh_token_hash = $1")
+        let deleted = sqlx::query("DELETE FROM sessions WHERE refresh_token_hash = $1")
             .bind(token_hash)
             .execute(&self.pool)
             .await
             .map_err(Self::store_err)?;
 
-        Ok(())
+        Ok(deleted.rows_affected() > 0)
     }
 
     /// Remove the family's live generation and every retained retirement
@@ -1900,7 +1900,7 @@ mod tests {
     use super::*;
     use oidc_exchange_core::domain::INITIAL_USER_VERSION;
     use oidc_exchange_core::time::{SignedDuration, Timestamp};
-    use oidc_exchange_test_utils::user_status_contract;
+    use oidc_exchange_test_utils::{revoke_contract, user_status_contract};
 
     /// Reuse-retention window used by every test repository: one hour — short
     /// enough that deadline arithmetic stays inside a test's lifetime, and
@@ -3046,6 +3046,27 @@ mod tests {
         let derived: Vec<&str> = derived.iter().map(String::as_str).collect();
         seed_fixture_users(&repo, &derived).await;
         session_contract::assert_full_conformance(&repo, tag).await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn sign_out_ends_a_session_that_is_being_refreshed() {
+        let repo = create_isolated_schema_repo("oidc_pg_sign_out").await;
+        let sessions = PostgresRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
+        revoke_contract::assert_sign_out_ends_a_session_that_is_being_refreshed(repo, sessions)
+            .await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn sign_out_ends_a_session_from_before_rotation() {
+        let repo = create_isolated_schema_repo("oidc_pg_sign_out_legacy").await;
+        let user = revoke_contract::create_user(&repo).await;
+        for token in revoke_contract::PRE_ROTATION_TOKENS {
+            seed_legacy_session(&repo, &session_contract::fixture_hash(token), &user).await;
+        }
+        let sessions = PostgresRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
+        revoke_contract::assert_sign_out_ends_a_session_from_before_rotation(repo, sessions).await;
     }
 
     /// The full OA1–OA8 shared OAuth 2.1 suite against the Postgres store,

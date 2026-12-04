@@ -1253,9 +1253,9 @@ impl SessionRepository for SqliteRepository {
     }
 
     #[instrument(skip(self, token_hash), fields(token_hash))]
-    async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<()> {
+    async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<bool> {
         let token_hash = token_hash.expose().as_str();
-        sqlx::query("DELETE FROM sessions WHERE refresh_token_hash = ?1")
+        let deleted = sqlx::query("DELETE FROM sessions WHERE refresh_token_hash = ?1")
             .bind(token_hash)
             .execute(&self.pool)
             .await
@@ -1263,7 +1263,7 @@ impl SessionRepository for SqliteRepository {
                 detail: e.to_string(),
             })?;
 
-        Ok(())
+        Ok(deleted.rows_affected() > 0)
     }
 
     /// Remove the family's live generation and every retained retirement
@@ -1926,7 +1926,7 @@ impl SqliteRepository {
 mod tests {
     use super::*;
     use oidc_exchange_core::time::SignedDuration;
-    use oidc_exchange_test_utils::user_status_contract;
+    use oidc_exchange_test_utils::{revoke_contract, session_contract, user_status_contract};
 
     /// Reuse-retention window used by every test repository: one hour — short
     /// enough that deadline arithmetic stays inside a test's lifetime, and
@@ -2670,6 +2670,25 @@ mod tests {
         let (repo, _dir) = create_racing_test_repo().await;
         let sessions = SqliteRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
         user_status_contract::assert_overlapped_suspension_revokes_sessions(repo, sessions).await;
+    }
+
+    #[tokio::test]
+    async fn sign_out_ends_a_session_that_is_being_refreshed() {
+        let (repo, _dir) = create_racing_test_repo().await;
+        let sessions = SqliteRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
+        revoke_contract::assert_sign_out_ends_a_session_that_is_being_refreshed(repo, sessions)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn sign_out_ends_a_session_from_before_rotation() {
+        let (repo, _dir) = create_racing_test_repo().await;
+        let user = revoke_contract::create_user(&repo).await;
+        for token in revoke_contract::PRE_ROTATION_TOKENS {
+            seed_legacy_session(&repo, &session_contract::fixture_hash(token), &user).await;
+        }
+        let sessions = SqliteRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
+        revoke_contract::assert_sign_out_ends_a_session_from_before_rotation(repo, sessions).await;
     }
 
     #[tokio::test]

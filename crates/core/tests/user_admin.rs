@@ -1839,7 +1839,7 @@ mod session_revocation {
         async fn rotate_refresh_token(&self, live: &str, repl: &Session) -> Result<bool> {
             self.inner.rotate_refresh_token(live, repl).await
         }
-        async fn revoke_session(&self, hash: &Secret<String>) -> Result<()> {
+        async fn revoke_session(&self, hash: &Secret<String>) -> Result<bool> {
             self.inner.revoke_session(hash).await
         }
         async fn revoke_family(&self, family_id: &str) -> Result<u64> {

@@ -68,7 +68,7 @@ curl -X POST https://auth.example.com/revoke \
   -d "token_type_hint=refresh_token"
 ```
 
-The endpoint returns `200 OK` per RFC 7009 for any token state, even if the token is unknown or already revoked, and returns `503` only if the storage backend is unavailable. Revocation is scoped to a single session: revoking a refresh token invalidates its session, and revoking an access token invalidates only the one session it was minted for (identified by its `sid` claim), not every session for the user.
+The endpoint returns `200 OK` per RFC 7009 for any token state, even if the token is unknown or already revoked. It returns `503` if it could not revoke the token, for example because the storage backend is unavailable. The token may still work then, so send the request again. Revocation is scoped to a single session: revoking a refresh token invalidates its session, and revoking an access token invalidates only the one session it was minted for (identified by its `sid` claim), not every session for the user.
 
 ## JWKS verification
 

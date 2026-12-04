@@ -1012,7 +1012,7 @@ async fn concurrent_loser_refuses_without_revocation_or_alarm() {
         async fn revoke_session(
             &self,
             hash: &oidc_exchange_core::secret::Secret<String>,
-        ) -> Result<()> {
+        ) -> Result<bool> {
             self.inner.revoke_session(hash).await
         }
         async fn revoke_family(&self, family_id: &str) -> Result<u64> {
@@ -1670,7 +1670,7 @@ async fn missing_user_is_refused_before_any_write() {
         async fn revoke_session(
             &self,
             hash: &oidc_exchange_core::secret::Secret<String>,
-        ) -> Result<()> {
+        ) -> Result<bool> {
             self.inner.revoke_session(hash).await
         }
         async fn revoke_family(&self, family_id: &str) -> Result<u64> {

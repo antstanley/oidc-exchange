@@ -569,6 +569,169 @@ async fn revoke_valid_refresh_token_emits_token_revocation() {
     assert_eq!(revoke_event.user_agent, Some("test-agent/2.0".to_string()));
 }
 
+/// Present `token` to `/revoke` and return the one event that it records.
+async fn revoke_and_take_event(
+    svc: &AppService,
+    audit: &MockAuditLog,
+    token: &str,
+) -> (AuditEventType, AuditOutcome) {
+    let baseline = audit.events().await.len();
+    svc.revoke(RevokeRequest {
+        token: token.to_string(),
+        ..Default::default()
+    })
+    .await
+    .expect("revoke");
+    let mut events = audit.events().await.split_off(baseline);
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = events.remove(0);
+    (event.event_type, event.outcome)
+}
+
+fn rejection() -> (AuditEventType, AuditOutcome) {
+    (
+        AuditEventType::ValidationFailed,
+        AuditOutcome::Failure(AuditFailure::AuthenticationFailed),
+    )
+}
+
+async fn do_refresh(svc: &AppService, token: &str) -> String {
+    let response = svc
+        .refresh(RefreshRequest {
+            refresh_token: token.to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("refresh");
+    response.refresh_token.expect("rotates").into_inner()
+}
+
+fn hash_of(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+/// A token that was replaced ends its session for as long as `/token` accepts
+/// it. After that it ends nothing, whether it was replaced once or twice.
+#[tokio::test]
+async fn revoke_with_a_replaced_token_reaches_the_session_only_during_the_grace_period() {
+    let grace = make_config().token.refresh_rotation_grace.as_secs();
+    for refreshes in [1, 2] {
+        for (replaced_ago, ends) in [(grace - 2, true), (grace + 1, false)] {
+            let case = format!("{refreshes} refreshes, the first {replaced_ago}s ago");
+            let repo = MockRepository::new();
+            let audit = MockAuditLog::new();
+            let provider = MockIdentityProvider::new("mock");
+            let svc = make_service_with_audit(repo.clone(), provider, audit.clone());
+            let presented = do_exchange(&svc).await.refresh_token.expect("token");
+            let mut newest = presented.expose().clone();
+            for _ in 0..refreshes {
+                newest = do_refresh(&svc, &newest).await;
+            }
+            let backdated = repo
+                .backdate_retirement(&hash_of(presented.expose()), replaced_ago)
+                .await;
+            assert!(backdated, "{case}");
+
+            let recorded = revoke_and_take_event(&svc, &audit, presented.expose()).await;
+            if ends {
+                let success = (AuditEventType::TokenRevocation, AuditOutcome::Success);
+                assert_eq!(recorded, success, "{case}");
+                assert!(repo.get_all_sessions().await.is_empty(), "{case}");
+                // The session has ended, so a repeated request finds nothing.
+                let repeated = revoke_and_take_event(&svc, &audit, presented.expose()).await;
+                assert_eq!(repeated, rejection(), "{case}");
+            } else {
+                assert_eq!(recorded, rejection(), "{case}");
+                do_refresh(&svc, &newest).await;
+            }
+        }
+    }
+}
+
+/// With `refresh_rotation = false`, `/token` accepts no replaced token, so one
+/// left from before the switch ends nothing. But a token that could be used
+/// when the request arrived does, even if an instance that still rotates
+/// replaces it before the lookup.
+#[tokio::test]
+async fn revoke_with_a_replaced_token_when_rotation_is_off() {
+    let repo = MockRepository::new();
+    let rotating = make_service(repo.clone(), MockIdentityProvider::new("mock"));
+    let mut raw = base_raw_config();
+    raw.token.refresh_rotation = false;
+    let audit = MockAuditLog::new();
+    let svc = make_service_with_audit_and_config(
+        repo.clone(),
+        MockIdentityProvider::new("mock"),
+        audit.clone(),
+        Config::resolve(raw).expect("resolves"),
+    );
+
+    let replaced = do_exchange(&rotating).await.refresh_token.expect("token");
+    let live = do_refresh(&rotating, replaced.expose()).await;
+    assert!(
+        repo.backdate_retirement(&hash_of(replaced.expose()), 1)
+            .await
+    );
+    assert_eq!(
+        revoke_and_take_event(&svc, &audit, replaced.expose()).await,
+        rejection()
+    );
+    assert_eq!(repo.get_all_sessions().await.len(), 1);
+
+    // Stop the request at its first store call, and refresh before it.
+    repo.set_step_mode(true);
+    let mut request = Box::pin(svc.revoke(RevokeRequest {
+        token: live.clone(),
+        ..Default::default()
+    }));
+    assert!(futures_poll_once(&mut request).is_pending());
+    repo.set_step_mode(false);
+    do_refresh(&rotating, &live).await;
+    request.await.expect("revoke");
+    assert!(repo.get_all_sessions().await.is_empty());
+}
+
+fn futures_poll_once<F: std::future::Future + Unpin>(future: &mut F) -> std::task::Poll<F::Output> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    std::pin::Pin::new(future).poll(&mut cx)
+}
+
+/// Two sign-outs with one token at the same moment: both are answered alike,
+/// and only the one that removed the session is recorded as a success.
+#[tokio::test]
+async fn overlapping_revocations_record_one_success() {
+    let repo = MockRepository::new();
+    let audit = MockAuditLog::new();
+    let svc = make_service_with_audit(
+        repo.clone(),
+        MockIdentityProvider::new("mock"),
+        audit.clone(),
+    );
+    let token = do_exchange(&svc).await.refresh_token.expect("token");
+    let baseline = audit.events().await.len();
+    let request = || RevokeRequest {
+        token: token.expose().clone(),
+        ..Default::default()
+    };
+
+    // Both look the session up before either deletes it.
+    repo.set_step_mode(true);
+    let (first, second) = tokio::join!(svc.revoke(request()), svc.revoke(request()));
+    repo.set_step_mode(false);
+    first.expect("first");
+    second.expect("second");
+
+    let recorded: Vec<_> = audit
+        .events()
+        .await
+        .split_off(baseline)
+        .into_iter()
+        .map(|e| (e.event_type, e.outcome))
+        .collect();
+    let success = (AuditEventType::TokenRevocation, AuditOutcome::Success);
+    assert_eq!(recorded, [success, rejection()]);
+}
+
 /// Sign arbitrary header/payload JSON with the same deterministic key the
 /// service verifies against, so each mutant below isolates exactly one
 /// validator check.
