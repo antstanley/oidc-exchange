@@ -94,6 +94,18 @@ fn make_service_with_audit(
     config: Config,
     audit: MockAuditLog,
 ) -> AppService {
+    make_service_with_keys(repo, provider, config, audit, MockKeyManager::new())
+}
+
+/// Builds a service whose `KeyManager` is also caller-supplied, so the test
+/// can make signing fail and recover while the service is in use.
+fn make_service_with_keys(
+    repo: MockRepository,
+    provider: MockIdentityProvider,
+    config: Config,
+    audit: MockAuditLog,
+    keys: MockKeyManager,
+) -> AppService {
     let provider_id = provider.provider_id().to_string();
     let mut providers: HashMap<String, Box<dyn IdentityProvider>> = HashMap::new();
     providers.insert(provider_id, Box::new(provider));
@@ -101,7 +113,7 @@ fn make_service_with_audit(
     AppService::new(
         Box::new(repo.clone()),
         Box::new(repo),
-        Box::new(MockKeyManager::new()),
+        Box::new(keys),
         Box::new(audit),
         Box::new(MockUserSync::new()),
         Box::new(MockRateLimiter::new()),
@@ -1171,6 +1183,151 @@ async fn concurrent_loser_refuses_without_revocation_or_alarm() {
     // Byte-identical store: no revocation, no partial rotation, no records.
     assert_eq!(repo.get_all_sessions().await, before_sessions);
     assert_eq!(repo.get_all_retired_tokens().await, before_retired);
+}
+
+/// A signing failure must not cost the client its session. The client never
+/// received a replacement, so the presented token has to stay live: retrying
+/// it during the outage must never read as reuse, and it must redeem normally
+/// once signing works again.
+#[tokio::test]
+async fn signing_failure_leaves_the_presented_token_live() {
+    let repo = MockRepository::new();
+    let keys = MockKeyManager::new();
+    let audit = MockAuditLog::new();
+    let svc = make_service_with_keys(
+        repo.clone(),
+        MockIdentityProvider::new("mock"),
+        make_config(),
+        audit.clone(),
+        keys.clone(),
+    );
+    let gen0_token = exchange_and_get_refresh_token(&repo, &svc).await;
+    let before_sessions = repo.get_all_sessions().await;
+    let refresh = |token: String| {
+        svc.refresh(RefreshRequest {
+            refresh_token: token,
+            ..Default::default()
+        })
+    };
+
+    // Three attempts: were the token retired by the first, the second would
+    // spend the grace window and the third would revoke the family.
+    keys.set_sign_fail_mode(true).await;
+    for attempt in 1..=3 {
+        let err = refresh(gen0_token.clone())
+            .await
+            .expect_err("a signing failure fails the refresh");
+        assert!(
+            matches!(err, Error::KeyError { .. }),
+            "attempt {attempt} must report the signing failure, got {err:?}"
+        );
+        assert_eq!(
+            repo.get_all_sessions().await,
+            before_sessions,
+            "attempt {attempt} must leave the live generation untouched"
+        );
+        assert!(
+            repo.get_all_retired_tokens().await.is_empty(),
+            "attempt {attempt} must retire nothing"
+        );
+    }
+
+    keys.set_sign_fail_mode(false).await;
+    let response = refresh(gen0_token)
+        .await
+        .expect("the same token redeems once signing recovers");
+    assert!(response.refresh_token.is_some());
+    assert_eq!(
+        sole_live_session(&repo).await.generation,
+        before_sessions[0].generation + 1,
+        "the failed attempts must not have consumed a generation"
+    );
+
+    let events = audit.events().await;
+    assert!(
+        events
+            .iter()
+            .all(|e| e.event_type != AuditEventType::RefreshTokenReuse),
+        "an outage must never raise the reuse alarm"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == AuditEventType::TokenRefresh)
+            .count(),
+        1,
+        "only the refresh that returned tokens is audited as a success"
+    );
+}
+
+/// The same rule on the grace path, where the presented token is already
+/// retired: a signing failure must not spend its one grace rotation. It does
+/// not extend the window either, so a retry after the window is still reuse.
+#[tokio::test]
+async fn signing_failure_does_not_spend_the_grace_rotation() {
+    // Seconds since retirement at the retry, and whether it still redeems
+    // under the default 10s grace.
+    for (retired_secs_ago, expect_redeemed) in [(1, true), (11, false)] {
+        let repo = MockRepository::new();
+        let keys = MockKeyManager::new();
+        let audit = MockAuditLog::new();
+        let svc = make_service_with_keys(
+            repo.clone(),
+            MockIdentityProvider::new("mock"),
+            make_config(),
+            audit.clone(),
+            keys.clone(),
+        );
+        let gen0_token = exchange_and_get_refresh_token(&repo, &svc).await;
+        let refresh_gen0 = || {
+            svc.refresh(RefreshRequest {
+                refresh_token: gen0_token.clone(),
+                ..Default::default()
+            })
+        };
+
+        // The client never sees this response, so it still holds gen 0.
+        refresh_gen0().await.expect("first rotation");
+        let before_sessions = repo.get_all_sessions().await;
+        let before_retired = repo.get_all_retired_tokens().await;
+
+        keys.set_sign_fail_mode(true).await;
+        for attempt in 1..=2 {
+            let err = refresh_gen0()
+                .await
+                .expect_err("a signing failure fails the grace rotation");
+            assert!(
+                matches!(err, Error::KeyError { .. }),
+                "attempt {attempt} must report the signing failure, got {err:?}"
+            );
+            assert_eq!(repo.get_all_sessions().await, before_sessions);
+            assert_eq!(repo.get_all_retired_tokens().await, before_retired);
+        }
+        keys.set_sign_fail_mode(false).await;
+
+        assert!(
+            repo.backdate_retirement(&hash_of(&gen0_token), retired_secs_ago)
+                .await,
+            "the retirement record must exist to be backdated"
+        );
+        let result = refresh_gen0().await;
+        let reuse_alarms = audit
+            .events()
+            .await
+            .iter()
+            .filter(|e| e.event_type == AuditEventType::RefreshTokenReuse)
+            .count();
+        if expect_redeemed {
+            result.expect("the grace rotation is still available once signing recovers");
+            assert_eq!(sole_live_session(&repo).await.generation, 2);
+            assert_eq!(reuse_alarms, 0);
+        } else {
+            let err = result.expect_err("the outage must not extend the grace window");
+            assert!(matches!(err, Error::InvalidToken { .. }), "got {err:?}");
+            assert!(repo.get_all_sessions().await.is_empty());
+            assert_eq!(reuse_alarms, 1);
+        }
+    }
 }
 
 /// `refresh_rotation = false`: the presented token stays live, nothing is

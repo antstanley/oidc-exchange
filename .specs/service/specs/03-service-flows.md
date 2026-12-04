@@ -174,18 +174,21 @@ sign-in shares a `family_id`, and a family has exactly one live generation at an
    `session_kind`, `audience` (written as `family_audience`), `client_id`, `client_name`, and
    `scopes` (`live.scopes` unchanged) from the live generation, and sets
    `generation = live.generation + 1` and `rotated_at = now`.
-8. `rotate_refresh_token(live_hash, replacement)` — one atomic compare-and-swap conditioned
+8. `build_access_token(&user, &replacement, &effective_scopes)` — signs the access token with
+   the family's issuer (`oauth21.effective_issuer` for `oauth_client` families, `server.issuer`
+   for `first_party`), bound audience, TTL, `sid`, optional `client_id`, and optional `scope`
+   (see *Build access token*). This runs before any write, so a signing failure returns its
+   error and leaves the presented token as it was: a live one stays live, and a superseded one
+   keeps its grace rotation, still limited to `token.refresh_rotation_grace` of `retired_at`.
+9. `rotate_refresh_token(live_hash, replacement)` — one atomic compare-and-swap conditioned
    on `live_hash` still being the family's live generation and its stored `scopes` still
    equalling `replacement.scopes`. It deletes the live session, writes a `RetiredRefreshToken`
    for `live_hash` naming the replacement as its successor, and installs the replacement, or
    it writes nothing. A `false` return means a concurrent redemption or scope narrowing won
    the race; the caller returns `InvalidToken` without revoking the family (on a concurrent
    redemption, the loser's retry lands on the grace path; on a concurrent scope narrowing, the
-   retry reads the narrowed scopes).
-9. `build_access_token(&user, &replacement, &effective_scopes)` — signs the access token with
-   the family's issuer (`oauth21.effective_issuer` for `oauth_client` families, `server.issuer`
-   for `first_party`), bound audience, TTL, `sid`, optional `client_id`, and optional `scope`
-   (see *Build access token*).
+   retry reads the narrowed scopes). The access token signed in step 8 is returned only when
+   the swap wins; otherwise it is dropped.
 10. Audit `TokenRefresh` at `Info` with `detail { family_id, generation, grace, session_kind,
     audience }` (where `audience` is the resolved non-empty `family_audience`, plus
     `client_id` when present). No token hash appears in an audit event.
@@ -204,7 +207,7 @@ successor it names is still live, and a grace rotation retires that successor. E
 presentation of the same generation is reuse.
 
 **Rotation disabled.** With `token.refresh_rotation = false` the flow runs steps 1–2, 4, 5,
-6, 9 (passing `&session` instead of `&replacement`), and 10 and responds with
+6, 8 (passing `&session` instead of `&replacement`), and 10 and responds with
 `refresh_token: None`. The switch is a **first-party-only** compatibility setting: every
 OAuth 2.1 client is a public client, whose refresh tokens must rotate (OAuth 2.1 §4.3.1), so
 config validation rejects `token.refresh_rotation = false` together with
@@ -572,6 +575,17 @@ until they expire, as with `POST /revoke`.
   never consumed makes possession indistinguishable from entitlement for its whole TTL;
   rotation bounds a stolen token to one use and, more importantly, makes a second holder
   visible. `token.refresh_rotation = false` restores reusable tokens.
+- *Sign before the swap.* **The access token is signed before `rotate_refresh_token` retires the
+  presented generation.** Swapping first retired a token whose replacement the client never
+  received when signing failed, so a retry after the grace window, or a second retry inside it,
+  read as reuse and revoked the family: a key outage signed users out. One signing-outage case
+  remains: a client that lost the response to an earlier rotation holds a superseded token, and
+  an outage that outlasts its grace window still ends in reuse, because extending the window
+  would extend it for a thief too. The cost is a discarded signature when the swap loses, and a
+  resolve-to-swap window that is longer by one signing call, so concurrent redemptions of one
+  token lose the swap somewhat more often. An audit write that fails the request still happens
+  after the swap, because a success event must not be recorded for a rotation that did not
+  happen.
 - *Rotation does not slide the expiry.* **The replacement inherits the family's original
   `expires_at` and `created_at`.** Recomputing the expiry on every rotation would convert a
   bounded 30-day session into an unbounded one that never dies while it is used, removing

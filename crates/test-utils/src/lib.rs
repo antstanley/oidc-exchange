@@ -955,15 +955,28 @@ fn decide_auth_transaction(
 // MockKeyManager
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct MockKeyManager {
     signing_key: ed25519_dalek::SigningKey,
+    /// When set, `sign` returns `Err(KeyError)`: models a KMS outage or a
+    /// missing signing permission. Shared by every clone, so a test can end
+    /// the outage while the service owns the other handle.
+    sign_fail_mode: Arc<Mutex<bool>>,
 }
 
 impl MockKeyManager {
     pub fn new() -> Self {
         let seed: [u8; 32] = [1u8; 32];
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
-        Self { signing_key }
+        Self {
+            signing_key,
+            sign_fail_mode: Arc::new(Mutex::new(false)),
+        }
+    }
+
+    /// Make every later `sign` call fail (`true`) or succeed again (`false`).
+    pub async fn set_sign_fail_mode(&self, fail: bool) {
+        *self.sign_fail_mode.lock().await = fail;
     }
 
     /// Test infrastructure: sign an arbitrary JSON payload into a compact
@@ -998,6 +1011,11 @@ impl Default for MockKeyManager {
 impl KeyManager for MockKeyManager {
     async fn sign(&self, payload: &[u8]) -> Result<Vec<u8>> {
         use ed25519_dalek::Signer;
+        if *self.sign_fail_mode.lock().await {
+            return Err(Error::KeyError {
+                detail: "mock signing failure".to_string(),
+            });
+        }
         let signature = self.signing_key.sign(payload);
         Ok(signature.to_bytes().to_vec())
     }
