@@ -16,7 +16,10 @@ export const handle: Handle = async ({ event, resolve }) => {
   const request = event.request
 
   if (!event.url.pathname.startsWith('/auth/')) {
-    // Protect your own forms, because vite.config.ts turns off SvelteKit's check for every path.
+    // vite.config.ts turns off SvelteKit's cross-site check for every path, so check here instead.
+    // This is stricter than SvelteKit: it refuses every request that can change data unless its
+    // Origin is this site, so JSON from a webhook or a mobile app is refused too. Let the paths
+    // that such clients call through before this check.
     if (!SAFE_METHODS.includes(request.method) && request.headers.get('origin') !== event.url.origin) {
       return new Response('Cross-site requests are forbidden', { status: 403 })
     }

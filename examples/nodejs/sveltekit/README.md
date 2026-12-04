@@ -36,4 +36,6 @@ To sign users in, add an [identity provider](https://oidc-exchange.iamstan.dev/g
 
 In production, SvelteKit refuses form posts that have no `Origin` header, which is how backends and mobile apps call `/auth/token`. `vite.config.ts` turns that check off, and `src/hooks.server.ts` protects the rest of the app instead. Keep that part of the hook if you add your own forms.
 
+The hook is stricter than SvelteKit's check. Outside `/auth/`, it refuses every request that is not a `GET`, `HEAD` or `OPTIONS` unless its `Origin` header is the site's own address. That includes JSON sent by a webhook or a mobile app, which SvelteKit itself lets through. If you add an endpoint for such clients, let its path through in the hook.
+
 Requests are bounded by the binding's published `oidc.limits().maxBodyBytes` value before OIDC handling; oversized bodies receive HTTP 413.

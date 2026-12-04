@@ -123,7 +123,7 @@ app.all("/auth/*", async (c) => {
     responseHeaders.append(name, value);
   }
 
-  return new Response(response.body, { status: response.status, headers: responseHeaders });
+  return new Response(new Uint8Array(response.body), { status: response.status, headers: responseHeaders });
 });
 
 serve({ fetch: app.fetch, port: 3000 });
@@ -202,7 +202,7 @@ async function handler(request: Request) {
   const responseHeaders = new Headers();
   for (const { name, value } of response.headers) responseHeaders.append(name, value);
 
-  return new Response(response.body, { status: response.status, headers: responseHeaders });
+  return new Response(new Uint8Array(response.body), { status: response.status, headers: responseHeaders });
 }
 
 export const GET = handler;
@@ -243,7 +243,10 @@ export const handle: Handle = async ({ event, resolve }) => {
   const request = event.request;
 
   if (!event.url.pathname.startsWith("/auth/")) {
-    // Protect your own forms, because vite.config.ts turns off SvelteKit's check for every path.
+    // vite.config.ts turns off SvelteKit's cross-site check for every path, so check here instead.
+    // This is stricter than SvelteKit: it refuses every request that can change data unless its
+    // Origin is this site, so JSON from a webhook or a mobile app is refused too. Let the paths
+    // that such clients call through before this check.
     if (!SAFE_METHODS.includes(request.method) && request.headers.get("origin") !== event.url.origin) {
       return new Response("Cross-site requests are forbidden", { status: 403 });
     }
@@ -266,11 +269,11 @@ export const handle: Handle = async ({ event, resolve }) => {
   const responseHeaders = new Headers();
   for (const { name, value } of response.headers) responseHeaders.append(name, value);
 
-  return new Response(response.body, { status: response.status, headers: responseHeaders });
+  return new Response(new Uint8Array(response.body), { status: response.status, headers: responseHeaders });
 };
 ```
 
-In production, SvelteKit refuses form posts that have no `Origin` header, which is how backends and mobile apps call `/auth/token`. The check cannot be turned off for one path, so turn it off in `vite.config.ts` and let the hook above protect the rest of your app:
+In production, SvelteKit refuses form posts that have no `Origin` header, which is how backends and mobile apps call `/auth/token`. The check cannot be turned off for one path, so turn it off in `vite.config.ts` and let the hook above protect the rest of your app. The hook is stricter than SvelteKit's check, because it also refuses requests that are not form posts:
 
 ```typescript
 // vite.config.ts
