@@ -302,9 +302,9 @@ and `rotated_at` (added by the same idempotent `ALTER TABLE` upgrade step; nulla
 `family_id`, legacy rows migrated on first redemption), a `retired_refresh_tokens` table
 holds the retirement records — same DDL, with `retired_at`/`expires_at` as `TEXT` matching
 its `sessions` table — rotation is one `BEGIN IMMEDIATE … COMMIT` whose compare-and-swap
-condition is the delete's affected-row count, and `cleanup_expired_sessions` sweeps both tables
-with its count covering both. Implements both repository traits — the zero-dependency single-host
-option.
+condition is that the live row is found and the delete then removes it, and
+`cleanup_expired_sessions` sweeps both tables with its count covering both. Implements both
+repository traits — the zero-dependency single-host option.
 
 As in Postgres, `sessions` carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, `audience TEXT NOT NULL DEFAULT ''`, `client_id TEXT`, `client_name TEXT`, and `scopes TEXT NOT NULL DEFAULT '[]'` (compact canonical JSON array text produced by `serde_json::to_string`, `"[]"` when empty), and `retired_refresh_tokens` carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, added by the same `pragma_table_info`-guarded idempotent `ALTER TABLE` upgrade step (`SESSION_FAMILY_COLUMNS` and a matching `retired_refresh_tokens` column guard). `rotate_refresh_token` conditions its `DELETE FROM sessions` on `refresh_token_hash = ?1 AND scopes = ?2` inside `BEGIN IMMEDIATE … COMMIT` and copies `live.session_kind` onto the inserted `retired_refresh_tokens` row. `revoke_user_sessions_by_kind` runs `DELETE FROM sessions WHERE user_id = ?1 AND session_kind = ?2` and `DELETE FROM retired_refresh_tokens WHERE user_id = ?1 AND session_kind = ?2` inside one `BEGIN … COMMIT` and returns `sessions` rows affected. `update_session_scopes` runs `UPDATE sessions SET scopes = ?1 WHERE refresh_token_hash = ?2 AND family_id = ?3 AND scopes = ?4` (`?4` = the canonical JSON text of `expected_scopes`) and reports `rows_affected == 1`.
 
@@ -433,7 +433,9 @@ mirror it.
   apply the busy timeout when a read transaction upgrades to a write: if another connection is
   writing, or has committed since the read, the upgrade fails at once with `database is locked`.
   Rotation is the only transaction that reads first, and under a plain `BEGIN` unrelated users
-  refreshing at the same moment failed each other's requests.
+  refreshing at the same moment failed each other's requests. The wait is sqlx's default busy
+  timeout of 5 seconds; a transaction that cannot get the lock in that time still fails with
+  `database is locked`.
 - *Embedded/in-memory session stores.* **LMDB and Valkey cover session-only topologies.** A
   single-host SQLite+LMDB or a fleet with SQL+Valkey can each be expressed in config.
 

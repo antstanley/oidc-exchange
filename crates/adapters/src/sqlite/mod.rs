@@ -1104,11 +1104,11 @@ impl SessionRepository for SqliteRepository {
     /// One `BEGIN IMMEDIATE … COMMIT` performing all rotation effects — delete the live
     /// row, write the retirement record, install the replacement — conditioned
     /// on the live row still existing with its stored `scopes` equal to
-    /// `replacement.scopes` (SR2/SR3/SR4). The condition is the delete's
-    /// affected-row count: zero rows means a concurrent redemption moved the
-    /// live generation first, or a concurrent `update_session_scopes` narrowed
-    /// it after the caller read it, so the transaction rolls back having
-    /// written nothing and this returns `false`.
+    /// `replacement.scopes` (SR2/SR3/SR4). If the row is gone, a concurrent
+    /// redemption or revocation got there first. If the delete then matches no
+    /// row, a concurrent `update_session_scopes` narrowed it after the caller
+    /// read it. Either way the transaction rolls back having written nothing
+    /// and this returns `false`.
     ///
     /// A live row carrying the empty-family sentinel is a pre-rotation legacy
     /// row: its first redemption deletes it and installs the replacement
@@ -1131,7 +1131,7 @@ impl SessionRepository for SqliteRepository {
         // lock up front: a plain `BEGIN` would hold a read snapshot, and SQLite
         // fails the later upgrade at once with `database is locked` when any
         // other connection is writing or has committed since. `IMMEDIATE` waits
-        // its turn under the busy timeout instead.
+        // its turn under the busy timeout (sqlx's default, 5 seconds) instead.
         let mut tx =
             self.pool
                 .begin_with("BEGIN IMMEDIATE")
@@ -1140,8 +1140,9 @@ impl SessionRepository for SqliteRepository {
                     detail: e.to_string(),
                 })?;
 
-        // Read the live row inside the transaction: its existence is the CAS
-        // condition and its family/user identity decides between the normal
+        // Read the live row inside the transaction: its existence is half the
+        // CAS condition (the delete below checks its scopes), and its
+        // family/user identity decides between the normal
         // three-effect rotation and the legacy first-redemption swap.
         let live_row = sqlx::query("SELECT * FROM sessions WHERE refresh_token_hash = ?1")
             .bind(live_hash)
@@ -1186,10 +1187,10 @@ impl SessionRepository for SqliteRepository {
                     detail: e.to_string(),
                 })?;
         if deleted.rows_affected() == 0 {
-            // The row the SELECT observed was concurrently removed, or its
-            // stored scopes no longer match the replacement's (a narrowing
-            // landed after the caller read it); the transaction must still
-            // roll back.
+            // The write lock has been held since before the SELECT, so the row
+            // is still there: its stored scopes no longer match the
+            // replacement's (a narrowing landed after the caller read it). The
+            // transaction must still roll back.
             tx.rollback().await.map_err(|e| Error::StoreError {
                 detail: e.to_string(),
             })?;
@@ -2619,6 +2620,33 @@ mod tests {
         oidc_exchange_test_utils::session_contract::assert_full_conformance(
             &repo,
             "sqlite-session-conformance",
+        )
+        .await;
+    }
+
+    /// The same suite on the production [`create_pool`], where two redemptions
+    /// of one token run on separate connections. The loser must get `false`,
+    /// which the service answers as a refused token, and never a store error,
+    /// which it answers as a 500.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sqlite_session_contract_holds_on_multi_connection_file_pool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sessions.sqlite3");
+        let pool = create_pool(path.to_str().expect("utf8 path"))
+            .await
+            .expect("create_pool");
+        let repo = SqliteRepository::new(pool, TEST_REUSE_RETENTION_SECS);
+        // One race can pass by luck of timing, so run it several times.
+        for round in 0..20 {
+            oidc_exchange_test_utils::session_contract::assert_concurrent_rotation_yields_exactly_one_winner(
+                &repo,
+                &format!("sqlite-session-file-pool:round-{round}"),
+            )
+            .await;
+        }
+        oidc_exchange_test_utils::session_contract::assert_full_conformance(
+            &repo,
+            "sqlite-session-file-pool",
         )
         .await;
     }
