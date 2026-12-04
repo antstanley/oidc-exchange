@@ -144,4 +144,15 @@ describe("per-address rate limits", () => {
     expect(await send(limited, event)).toBe(400);
     expect(await send(limited, event)).toBe(400);
   });
+
+  it("do not apply to an event whose source address is not a string, which is still served", async () => {
+    const limited = newHandler("[rate_limit]\nper_ip = 1");
+    const event = {
+      ...v2("POST", "/auth/token"),
+      requestContext: { http: { method: "POST", path: "/auth/token", sourceIp: 3232235777 } },
+    };
+
+    expect(await send(limited, event)).toBe(400);
+    expect(await send(limited, event)).toBe(400);
+  });
 });

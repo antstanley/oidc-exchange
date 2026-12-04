@@ -55,7 +55,8 @@ impl AuditContext {
 }
 
 /// Builds a context from an optional observed peer. Lambda can provide its platform
-/// request-context address and FFI deliberately passes `None`.
+/// request-context address. An embedder has no socket, so it passes `None` here and supplies its
+/// peer, if it has one, as a [`SuppliedPeer`] extension.
 pub fn audit_context_from_request<B>(
     request: &Request<B>,
     peer: Option<SocketAddr>,

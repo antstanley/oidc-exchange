@@ -51,9 +51,10 @@ that an ALB requires.
   multi-value entries, and v2 `cookies` become `cookie` headers. The adapter strips no path and
   deduplicates no headers; the shared normaliser does that.
 - **Caller address** — `peerAddress` is the source address the platform reports:
-  `requestContext.http.sourceIp` for v2 and `requestContext.identity.sourceIp` for v1. An ALB event
-  carries no such field, only the `X-Forwarded-For` header, so `fromAlbEvent` sets none and the
-  per-address rate limits do not apply. The native binary on Lambda does the same.
+  `requestContext.http.sourceIp` for v2 and `requestContext.identity.sourceIp` for v1. A value that
+  is empty or not a string is left out. An ALB event carries no such field, only the
+  `X-Forwarded-For` header, so `fromAlbEvent` sets none and the per-address rate limits do not
+  apply. The native binary on Lambda does the same.
 - **Helpers** — `decodeBody(body, isBase64Encoded, limit)` decodes base64 or UTF-8 and throws
   `BodyTooLargeError` when the body is above the limit.
 

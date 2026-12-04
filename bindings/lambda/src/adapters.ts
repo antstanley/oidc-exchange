@@ -36,7 +36,7 @@ export function fromApiGatewayV1(
     headers: flattenHeaders(event.headers, event.multiValueHeaders),
     body: decodeBody(event.body, event.isBase64Encoded, maxBodyBytes),
     pathIsRaw: false,
-    peerAddress: event.requestContext?.identity?.sourceIp ?? undefined,
+    peerAddress: sourceAddress(event.requestContext?.identity?.sourceIp),
   };
 }
 
@@ -51,7 +51,7 @@ export function fromApiGatewayV2(
     headers: flattenV2Headers(event.headers, event.cookies),
     body: decodeBody(event.body, event.isBase64Encoded, maxBodyBytes),
     pathIsRaw: Boolean(event.rawPath),
-    peerAddress: event.requestContext?.http?.sourceIp ?? undefined,
+    peerAddress: sourceAddress(event.requestContext?.http?.sourceIp),
   };
 }
 
@@ -73,6 +73,12 @@ export function fromAlbEvent(
     pathIsRaw: false,
     // No peerAddress: the event names the client only in a header, which the client can write to.
   };
+}
+
+// An event sent by hand can hold anything here. A value that is not a string would make the native
+// call throw, and an empty one would log a warning on every request.
+function sourceAddress(value: unknown): string | undefined {
+  return typeof value === "string" && value !== "" ? value : undefined;
 }
 
 function flattenHeaders(

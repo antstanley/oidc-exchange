@@ -323,4 +323,28 @@ describe("peerAddress", () => {
     ).toBeUndefined();
     expect(fromAlbEvent(alb).peerAddress).toBeUndefined();
   });
+
+  it("is left out when the event holds no usable source address", () => {
+    for (const sourceIp of [undefined, null, "", 3232235777, { address: "198.51.100.1" }]) {
+      const v2 = {
+        version: "2.0",
+        rawPath: "/token",
+        headers,
+        requestContext: { http: { method: "POST", sourceIp } },
+      } as unknown as APIGatewayProxyEventV2;
+      const v1 = {
+        httpMethod: "POST",
+        path: "/token",
+        headers,
+        requestContext: { identity: { sourceIp } },
+      } as unknown as APIGatewayProxyEvent;
+
+      expect(fromApiGatewayV2(v2).peerAddress).toBeUndefined();
+      expect(fromApiGatewayV1(v1).peerAddress).toBeUndefined();
+    }
+    const withoutContext = { version: "2.0", rawPath: "/token", headers, requestContext: null };
+    expect(
+      fromApiGatewayV2(withoutContext as unknown as APIGatewayProxyEventV2).peerAddress,
+    ).toBeUndefined();
+  });
 });
