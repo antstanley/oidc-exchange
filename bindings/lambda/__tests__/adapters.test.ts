@@ -122,6 +122,26 @@ describe("fromApiGatewayV1", () => {
     expect(Buffer.from(req.query!).toString()).toBe("debug=true");
   });
 
+  it.each([
+    ["multi-value", { multiValueQueryStringParameters: { uri: ["https://a.test/cb?x=1&y=a b"] } }],
+    ["single-value", { queryStringParameters: { uri: "https://a.test/cb?x=1&y=a b" } }],
+  ])("encodes decoded %s query parameters", (_name, parameters) => {
+    const event = {
+      httpMethod: "GET",
+      resource: "/authorize",
+      path: "/authorize",
+      headers: {},
+      requestContext: {},
+      ...parameters,
+      body: null,
+      isBase64Encoded: false,
+    } as unknown as APIGatewayProxyEvent;
+
+    expect(Buffer.from(fromApiGatewayV1(event).query!).toString()).toBe(
+      "uri=https%3A%2F%2Fa.test%2Fcb%3Fx%3D1%26y%3Da%20b",
+    );
+  });
+
   it("decodes base64 body", () => {
     const bodyText = "grant_type=refresh_token&refresh_token=xyz";
     const event = {

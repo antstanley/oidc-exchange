@@ -39,7 +39,9 @@ that an ALB requires.
 ## Event adapters (`src/adapters.ts`)
 
 - **Detection** — `isApiGatewayV1` (`httpMethod` + `resource`, no `version`), `isApiGatewayV2`
-  (`version === "2.0"`), `isAlbEvent` (`requestContext.elb`).
+  (`version === "2.0"`), `isAlbEvent` (`requestContext.elb`). `createHandler` tries v2, then ALB,
+  and treats every other event as v1. That includes an HTTP API event in payload format 1.0, which
+  has the v1 fields plus `version: "1.0"`.
 - **Translation** — `fromApiGatewayV1`, `fromApiGatewayV2`, `fromAlbEvent` each read the rawest
   path the event carries: `rawPath` for v2, and `path` with `pathIsRaw: false` for v1 and ALB,
   which pre-decode it. The query string passes through unmodified for v2 (`rawQueryString`). For
