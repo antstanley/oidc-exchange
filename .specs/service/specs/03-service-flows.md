@@ -1,6 +1,6 @@
 # Service Flows
 
-**Status:** Implemented · **Date:** 2026-12-03 · **Owner:** Ant Stanley · **Scope:** crates/core/src/service
+**Status:** Implemented · **Date:** 2026-12-04 · **Owner:** Ant Stanley · **Scope:** crates/core/src/service
 
 `AppService` orchestrates the ports. It holds `user_repo`, `session_repo`, `keys`, `audit`,
 `user_sync`, the configured retained `rate_limiter`, `client_resolver`, a `providers` map, and `config`. The
@@ -304,7 +304,7 @@ Invoked by `GET /callback`.
 
 Invoked by `/internal/oauth/transactions/{txId}*` behind operator auth. No silent approval path exists: an `AuthorizationCode` is minted only by an authenticated `POST .../approve` call carrying the browser's `tx_nonce`.
 
-- **`oauth_get_transaction(tx_id)`** — calls `get_auth_transaction(tx_id, now)`. Absent, expired, or not in `AwaitingConsent` → `NotFound`. Returns the `OAuthTransactionDetailsResponse` view (`tx_id`, `user_id`, `email`, `display_name`, `client_id`, `client_name`, `client_uri`, `logo_uri`, `resource`, `requested_scopes`, `nonce_hash`, `expires_at`). Read-only; not audited.
+- **`oauth_get_transaction(tx_id)`** — calls `get_auth_transaction(tx_id, now)`. Absent, expired, or not in `AwaitingConsent` → `NotFound`. Returns the `OAuthTransactionDetailsResponse` view (`tx_id`, `user_id`, `email`, `display_name`, `client_id`, `client_name`, `client_uri`, `logo_uri`, `redirect_uri`, `resource`, `requested_scopes`, `nonce_hash`, `expires_at`). `redirect_uri` is the address verified at `/authorize`, which `redirect_to` extends with query parameters; the host application should show it, because the client's name, URI, and logo are not verified. Read-only; not audited.
 - **`oauth_approve_transaction(operator, tx_id, request: OAuthApproveRequest)`** — loads `tx` via `get_auth_transaction(tx_id, now)` (`NotFound` if absent, expired, or not in `AwaitingConsent`), looks up the configured `[oauth21.resources.*]` profile for `tx.resource` (a profile removed from configuration since `/authorize` fails closed with `InvalidTarget`, leaving the transaction to expire), and validates `request.approved_scopes` against `resource.scopes` (`approved_scopes ⊆ resource.scopes`; at most 64 entries; deduplicated and sorted lexicographically to match the canonical `Session.scopes` order; unknown scope → `InvalidRequest`; an empty array is accepted and yields a zero-scope grant). `approved_scopes` is bounded by the resource profile, not by `tx.requested_scopes`: the host application is the policy authority and may narrow the request or grant resource scopes the client did not name (for example when `scope` was omitted at `/authorize`), and the client learns the granted set from `TokenResponse.scope` (RFC 6749 §3.3). Computes `nonce_hash = SHA-256(request.nonce)` (verified in constant time inside the transaction check). Pre-allocates `family_id = new_family_id()` and derives `session_id = session_id_for_family(&family_id)`. Mints a 32-byte base64url-no-pad raw authorization `code` (`Secret<String>`) and constructs `AuthorizationCode` with `code_hash = SHA-256(code)`, `expires_at = now + oauth21.auth_code_ttl`, `retain_until = expires_at`, `consumed_at = None`. Calls `approve_auth_transaction(tx_id, &nonce_hash, &auth_code, now)`:
   - `NotFoundOrExpired` → `NotFound`;
   - `NonceMismatch` → `AccessDenied` (transaction preserved);

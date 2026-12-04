@@ -399,6 +399,8 @@ pub struct OAuthTransactionDetailsResponse {
     pub client_uri: Option<String>,
     #[serde(default)]
     pub logo_uri: Option<String>,
+    /// The exact verified client `redirect_uri` the decision is sent to.
+    pub redirect_uri: String,
     pub resource: String,
     pub requested_scopes: Vec<String>,
     /// SHA-256 hex of the consent cookie value, so the host application can
@@ -424,6 +426,7 @@ impl OAuthTransactionDetailsResponse {
             client_name: tx.client_name.clone(),
             client_uri: tx.client_uri.clone(),
             logo_uri: tx.logo_uri.clone(),
+            redirect_uri: tx.redirect_uri.clone(),
             resource: tx.resource.clone(),
             requested_scopes: tx.requested_scopes.clone(),
             nonce_hash: tx.nonce_hash.clone()?,
@@ -443,6 +446,7 @@ impl std::fmt::Debug for OAuthTransactionDetailsResponse {
             .field("client_name", &self.client_name)
             .field("client_uri", &self.client_uri)
             .field("logo_uri", &self.logo_uri)
+            .field("redirect_uri", &self.redirect_uri)
             .field("resource", &self.resource)
             .field("requested_scopes", &self.requested_scopes)
             .field("nonce_hash", &"<redacted>")

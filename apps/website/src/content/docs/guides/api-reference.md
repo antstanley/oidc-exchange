@@ -455,9 +455,11 @@ In OAuth 2.1 mode oidc-exchange authenticates the user upstream but renders no c
 
 1. The client opens `GET /authorize`; the user signs in at the upstream provider.
 2. `GET /callback` sets the consent cookie and redirects the browser to `consent_url?tx=<txId>`.
-3. Your consent page's backend calls `GET /internal/oauth/transactions/{txId}` and shows the user who is asking (`client_name`, `client_uri`, `logo_uri`), for which `resource`, and with which `requested_scopes`. Optionally check that the SHA-256 hex of the cookie value equals `nonce_hash`.
+3. Your consent page's backend calls `GET /internal/oauth/transactions/{txId}` and shows the user who is asking (`client_name`, `client_uri`, `logo_uri`), where the answer will be sent (`redirect_uri`), for which `resource`, and with which `requested_scopes`. Optionally check that the SHA-256 hex of the cookie value equals `nonce_hash`.
 4. The user decides. Submit the decision with a `POST` from your consent page; your backend calls `/approve` or `/deny`, passing the cookie value as `nonce`. Record the returned `session_id` if you want to track or revoke the grant later.
-5. Expire the consent cookie (`Max-Age=0` with the same `Path`) and redirect the browser to the returned `redirect_to`. The client then redeems the code at [`POST /token`](#post-token-oauth-21-authorization-code).
+5. Expire the consent cookie (`Max-Age=0` with the same `Path`) and redirect the browser to the returned `redirect_to`. This is the same `redirect_uri` with query parameters added, so you can first check it against the address you showed. The client then redeems the code at [`POST /token`](#post-token-oauth-21-authorization-code).
+
+Always show `redirect_uri` on the consent page. It is the address that receives the authorization code, and oidc-exchange has checked that it is registered for this `client_id`. `client_name`, `client_uri`, and `logo_uri` are not proof of who is asking: any program can start a sign-in with a well-known client's `client_id`, and your page will show that client's name and logo. This matters most when `redirect_uri` is a loopback address (`http://127.0.0.1:…`) or uses a private-use scheme (`com.example.app:/…`). The code then goes to a program on the user's own device, and oidc-exchange cannot tell which one.
 
 The cookie value is what ties a decision to the browser that completed the sign-in, so read it only from the request your consent page receives. Because the cookie is `SameSite=Lax`, it is not sent on cross-site `POST`s; triggering a decision from a `GET` gives up that CSRF protection. oidc-exchange never reads or clears the cookie itself. One authorization per browser can be pending at a time: a second `/callback` overwrites the cookie, and the first transaction then answers `403` until it expires.
 
@@ -475,6 +477,7 @@ Returns `404` unless the transaction exists, has not expired, and is awaiting co
   "client_name": "Claude Desktop",
   "client_uri": "https://claude.ai",
   "logo_uri": "https://claude.ai/icon.png",
+  "redirect_uri": "http://127.0.0.1:8765/callback",
   "resource": "https://mcp.example.com",
   "requested_scopes": ["mcp:read", "mcp:write"],
   "nonce_hash": "3b4c…",

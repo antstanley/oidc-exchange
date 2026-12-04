@@ -962,6 +962,7 @@
         "user_id",
         "client_id",
         "client_name",
+        "redirect_uri",
         "resource",
         "requested_scopes",
         "nonce_hash",
@@ -976,6 +977,7 @@
         "client_name": { "$ref": "../../canonical-types.schema.json#/$defs/NonEmptyString" },
         "client_uri": { "type": ["string", "null"], "format": "uri" },
         "logo_uri": { "type": ["string", "null"], "format": "uri" },
+        "redirect_uri": { "$ref": "../../canonical-types.schema.json#/$defs/Url" },
         "resource": { "$ref": "../../canonical-types.schema.json#/$defs/Url" },
         "requested_scopes": {
           "type": "array",

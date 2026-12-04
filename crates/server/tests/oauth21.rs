@@ -625,6 +625,7 @@ async fn full_flow_issuer_equality_session_id_single_use_and_no_store() {
     assert_eq!(response.status(), StatusCode::OK);
     let details = body_json(response).await;
     assert_eq!(details["client_id"], CLIENT_ID);
+    assert_eq!(details["redirect_uri"], REDIRECT_URI);
     assert_eq!(details["resource"], MCP);
     let user_id = details["user_id"].as_str().unwrap().to_string();
 
@@ -667,6 +668,10 @@ async fn full_flow_issuer_equality_session_id_single_use_and_no_store() {
     let session_id = approved["session_id"].as_str().unwrap().to_string();
     assert!(session_id.starts_with("ses_"));
     let redirect_to = approved["redirect_to"].as_str().unwrap().to_string();
+    assert!(
+        redirect_to.starts_with(&format!("{REDIRECT_URI}?")),
+        "approval goes to the redirect_uri the consent page was given"
+    );
     let redirect = query_of(&redirect_to);
     let code = redirect["code"].clone();
     let redirect_iss = redirect["iss"].clone();

@@ -92,6 +92,8 @@ export interface OAuthTransactionDetailsResponse {
   client_name: string;
   client_uri?: string | null;
   logo_uri?: string | null;
+  /** The verified address the browser is sent to with the decision. Show it on the consent screen. */
+  redirect_uri: string;
   /** The RFC 8707 resource URI the client asked for. */
   resource: string;
   /** Scopes the client named at /authorize; [] when it sent no scope. */

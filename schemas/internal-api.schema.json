@@ -188,7 +188,7 @@
     "OAuthTransactionDetailsResponse": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["tx_id", "user_id", "client_id", "client_name", "resource", "requested_scopes", "nonce_hash", "expires_at"],
+      "required": ["tx_id", "user_id", "client_id", "client_name", "redirect_uri", "resource", "requested_scopes", "nonce_hash", "expires_at"],
       "description": "An OAuth 2.1 authorization transaction awaiting the host application's consent decision. Client metadata is the snapshot taken at /authorize.",
       "properties": {
         "tx_id": { "type": "string", "pattern": "^tx_[0-9a-z]{26}$" },
@@ -199,6 +199,7 @@
         "client_name": { "type": "string", "minLength": 1 },
         "client_uri": { "type": ["string", "null"] },
         "logo_uri": { "type": ["string", "null"] },
+        "redirect_uri": { "type": "string", "description": "The verified address the browser is sent to with the decision. Show it on the consent screen." },
         "resource": { "type": "string", "description": "The RFC 8707 resource URI the client asked for." },
         "requested_scopes": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Scopes the client named at /authorize; [] when it sent no scope." },
         "nonce_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 hex of the consent cookie value bound to this transaction." },
