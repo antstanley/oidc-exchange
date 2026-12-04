@@ -321,16 +321,16 @@ cargo nextest run -p oidc-exchange-adapters -- --ignored
 
 ## Deployment Guides
 
-See [docs/integration/](docs/integration/README.md) for detailed deployment guides:
+See the [deployment overview](https://oidc-exchange.iamstan.dev/deployment/overview/) for help choosing, or go straight to a guide:
 
 | Guide | Best for |
 |-------|----------|
-| [AWS Lambda](docs/integration/aws-lambda.md) | Serverless, pay-per-request |
-| [ECS Fargate](docs/integration/ecs-fargate.md) | Auto-scaling containers with ALB |
-| [Linux + PostgreSQL](docs/integration/linux-postgres.md) | Relational storage, optional Valkey |
-| [Linux + SQLite](docs/integration/linux-sqlite.md) | Single-server, zero dependencies |
-| [Generic Container](docs/integration/container.md) | K8s, Cloud Run, any orchestrator |
-| [Generic Linux](docs/integration/linux-server.md) | On-prem, simple single-server |
+| [AWS Lambda](https://oidc-exchange.iamstan.dev/deployment/aws-lambda/) | Serverless, pay-per-request |
+| [ECS Fargate](https://oidc-exchange.iamstan.dev/deployment/ecs-fargate/) | Auto-scaling containers with ALB |
+| [Linux + PostgreSQL](https://oidc-exchange.iamstan.dev/deployment/linux-postgres/) | Relational storage, optional Valkey |
+| [Linux + SQLite](https://oidc-exchange.iamstan.dev/deployment/linux-sqlite/) | Single-server, zero dependencies |
+| [Generic Container](https://oidc-exchange.iamstan.dev/deployment/container/) | K8s, Cloud Run, any orchestrator |
+| [Generic Linux](https://oidc-exchange.iamstan.dev/deployment/linux-server/) | On-prem, simple single-server |
 
 ## Project Structure
 
@@ -348,12 +348,9 @@ oidc-exchange/
 │   ├── providers/                # Non-standard OIDC providers
 │   ├── server/                   # HTTP layer + bootstrap
 │   └── test-utils/               # Mock implementations
-└── docs/
-    ├── integration/              # Deployment guides
-    ├── contributing.md           # Contributing guide
-    └── superpowers/
-        ├── specs/                # Design specification
-        └── plans/                # Implementation plan
+├── apps/website/                 # Documentation website, including the deployment guides
+├── .specs/                       # Design specifications and plans
+└── CONTRIBUTING.md               # Contributing guide
 ```
 
 ## License
