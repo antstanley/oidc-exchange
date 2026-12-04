@@ -2430,8 +2430,8 @@ impl SessionRepository for DynamoRepository {
     /// deletes the session, and puts the retirement record and the successor.
     /// While it commits, separate reads can return some of these writes and not
     /// the others. A token that was refreshed a moment ago would then seem
-    /// unknown, or, worse, retired long ago, and its session would be ended for
-    /// reuse. The items that the answer depends on are therefore read together,
+    /// unknown, or it would seem that its successor has been replaced too. The
+    /// items that the answer depends on are therefore read together,
     /// and DynamoDB refuses that while a refresh is writing any of them:
     ///
     /// - `Unknown`: neither the session nor its record is there.
@@ -4253,7 +4253,9 @@ mod tests {
         ProjectionType, ProvisionedThroughput, PutRequest, ScalarAttributeType,
     };
     use oidc_exchange_core::time::SignedDuration;
-    use oidc_exchange_test_utils::{refresh_contract, revoke_contract, user_status_contract};
+    use oidc_exchange_test_utils::{
+        grace_contract, refresh_contract, revoke_contract, user_status_contract,
+    };
 
     /// Reuse-retention window used by every test repository: one hour — short
     /// enough that deadline arithmetic stays inside a test's lifetime, and
@@ -6314,6 +6316,45 @@ mod tests {
             )
         };
         revoke_contract::assert_sign_out_ends_a_session_that_is_being_refreshed(repo(), repo())
+            .await;
+
+        // Clean up
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_replaced_token_works_in_its_grace_period() {
+        let table_name = "oidc-exchange-test-dynamo-grace";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let repo = || {
+            DynamoRepository::new(
+                client.clone(),
+                table_name.to_string(),
+                TEST_REUSE_RETENTION_SECS,
+            )
+        };
+        grace_contract::assert_a_replaced_token_works_in_its_grace_period(repo(), repo()).await;
+
+        // Clean up
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_replaced_token_is_reuse_after_its_grace_period() {
+        let table_name = "oidc-exchange-test-dynamo-grace-over";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let repo = || {
+            DynamoRepository::new(
+                client.clone(),
+                table_name.to_string(),
+                TEST_REUSE_RETENTION_SECS,
+            )
+        };
+        grace_contract::assert_a_replaced_token_is_reuse_after_its_grace_period(repo(), repo())
             .await;
 
         // Clean up

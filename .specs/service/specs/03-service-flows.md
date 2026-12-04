@@ -154,15 +154,19 @@ sign-in shares a `family_id`, and a family has exactly one live generation at an
 
 1. SHA-256 hex the presented token.
 2. `resolve_refresh_token(hash)` classifies the hash against the family's live generation
-   and its retained retirement records:
+   and its retained retirement records. "Within the grace period" means that the request arrived at
+   most `token.refresh_rotation_grace` after the `retired_at` of the presented token:
    - **`Unknown`** — no live generation and no retained record → `InvalidToken` (audited
      `ValidationFailed`, `Debug`), as before.
    - **`Live(session)`** — the hash is the live generation → rotate (step 4).
    - **`Superseded { live, retired_at }`** — the hash is retired and its successor is still
-     the family's live generation. Inside `token.refresh_rotation_grace` of `retired_at` →
-     rotate from `live` (step 4). Outside it → reuse (step 3).
-   - **`Retired { family_id, user_id, .. }`** — the hash is retired and its successor is no
-     longer live → reuse (step 3).
+     the family's live generation. Within the grace period → rotate from `live` (step 4).
+     After it → reuse (step 3).
+   - **`Retired { family_id, user_id, retired_at }`** — the hash is retired and its successor is
+     no longer live. Within the grace period → `find_live_session` returns the family's live
+     generation, and the flow rotates from that one (step 4). If there is none, the session has
+     ended → `InvalidToken` with the reason of the unknown-token branch (audited
+     `ValidationFailed`, `Debug`, with the user as actor). After the grace period → reuse (step 3).
 3. **Reuse.** `revoke_family(family_id)`, then emit `RefreshTokenReuse` at
    `AuditSeverity::Warning` with `detail { family_id, sessions_revoked }`, then return
    `InvalidToken` carrying the same reason string as the unknown-token branch — the response
@@ -191,8 +195,8 @@ sign-in shares a `family_id`, and a family has exactly one live generation at an
    the family's issuer (`oauth21.effective_issuer` for `oauth_client` families, `server.issuer`
    for `first_party`), bound audience, TTL, `sid`, optional `client_id`, and optional `scope`
    (see *Build access token*). This runs before any write, so a signing failure returns its
-   error and leaves the presented token as it was: a live one stays live, and a superseded one
-   keeps its grace rotation, still limited to `token.refresh_rotation_grace` of `retired_at`.
+   error and leaves the presented token as it was: a live one stays live, and a replaced one
+   works until its grace period is over, as before.
 9. `rotate_refresh_token(live_hash, replacement)` — one atomic compare-and-swap conditioned
    on `live_hash` still being the family's live generation and its stored `scopes` still
    equalling `replacement.scopes`. It deletes the live session, writes a `RetiredRefreshToken`
@@ -211,13 +215,51 @@ sign-in shares a `family_id`, and a family has exactly one live generation at an
 
 **Grace.** A client that loses the response to a rotation still holds the generation the
 server just retired. Returning the current token again is impossible here — the store keeps
-only digests, so the service cannot reproduce a plaintext it has already discarded — so the
-grace window instead lets that client rotate forward once more: presenting the
-immediately-preceding generation inside `token.refresh_rotation_grace` rotates from the
-current live generation and issues a fresh one. "Immediately preceding" and "once" are the
-same condition, and it needs no extra state: a retirement record grants grace only while the
-successor it names is still live, and a grace rotation retires that successor. Every later
-presentation of the same generation is reuse.
+only digests, so the service cannot reproduce a plaintext it has already discarded. So a retired
+token can still be used for a refresh until its grace period is over. It does not matter how often
+it is used in that time, or how often the session has been refreshed since. A client that loses two
+answers in a row keeps its session, and so does an app with several tabs that refresh at once.
+
+- Each use rotates from the generation that is live at that moment, through the same checks and the
+  same compare-and-swap as any refresh, and issues a fresh token. Only the newest of these is live.
+- Each token has its own period. A use writes a retirement record for the live generation that it
+  replaces and does not touch the record of the presented token, so it extends no token's period.
+- `retired_at` is the clock of the instance that replaced the token, and the instance that gets the
+  next copy compares it with its own. If the two differ, the period is longer or shorter by that
+  much. A token that is exactly `token.refresh_rotation_grace` old is still within the period, and so
+  is one whose `retired_at` is in the future.
+- A copy that arrives after the session has ended, for example because another tab signed out, is
+  refused without an alarm. The session is gone, and a token in its grace period is no sign of
+  theft. If the same token is presented again after the period, that is reuse as always. This also
+  holds if a thief ended the session: a thief that refreshes and then signs out leaves no alarm if
+  the client's next refresh comes within the grace period after the thief's.
+- A copy that loses the compare-and-swap in step 9 to another request is refused, and the session
+  goes on. The client can send the token again.
+
+**What detects theft.** A token works while it is live and for one grace period after it was
+replaced, and every refresh replaces the live token. So if two parties hold tokens of one session, a
+refresh by one of them starts the grace period of the newest token that the other has. The other has
+to refresh before it is over. If it refreshes later, that is reuse, and the session ends for both.
+Both can stay unnoticed only as long as they take turns with no more than a grace period between
+them. A client that refreshes when its access token expires (15 minutes by default) does not do that,
+so the alarm normally comes with the client's first refresh after the thief's. Three limits remain:
+
+- The thief's refresh is no alarm by itself if the token is live or in its grace period. The
+  audit log shows it as `TokenRefresh`, in the second case with `grace: true`.
+- If the client refreshes again within the grace period after the thief did, and the thief then
+  stops, there is no alarm. The thief keeps the access tokens it got until they expire.
+- Reuse is remembered for `token.refresh_reuse_retention`. If the client comes back later than that, its
+  token is `Unknown`, and the session goes on for the thief.
+
+**Cost on DynamoDB.** Only a token that was replaced more than once pays for finding the live
+generation. Read units are for items of up to 4 KB, and a pruning of the roster (about 1 refresh in 8)
+comes on top:
+
+| Presented token | Requests, with the one for the user | Read units |
+|---|---|---|
+| live | 4 `GetItem`, 1 `TransactWriteItems` | 4 |
+| replaced once, within the grace period | 4 `GetItem`, 2 `TransactGetItems`, 1 `TransactWriteItems` | 14 |
+| replaced more than once, within the grace period | 5 `GetItem`, 2 `TransactGetItems`, 1 `BatchGetItem`, 1 `TransactWriteItems` | 15, and one for each of the user's sessions |
 
 **Rotation disabled.** With `token.refresh_rotation = false` the flow runs steps 1–2, 4, 5,
 6, 8 (passing `&session` instead of `&replacement`), and 10 and responds with
@@ -327,8 +369,8 @@ more, whatever refreshes were running.
 4. After 5 deletions that came too late (`REVOKE_MAX_ATTEMPTS`), fail with `Error::StoreError`. The server
    answers 503, no audit event is recorded, and the client can send the request again.
 
-None of these calls scans a table. Retirement records stay, so `/token` still reports the reuse of a
-token of that family that was replaced before.
+None of these calls scans a table. Retirement records stay, so `/token` still reports a token of that
+family as reuse once its grace period is over.
 
 A `TokenRevocation` success means that this request removed a session. The reverse does not always hold.
 If the store deletes the session and its answer is lost, `revoke_session` fails or returns `false`, and
@@ -712,9 +754,9 @@ moment: when the redemption stores its session between the two steps that each s
   have any, and this flow never signs a token for one.
 - *Sign before the swap.* **The access token is signed before `rotate_refresh_token` retires the
   presented generation.** Swapping first retired a token whose replacement the client never
-  received when signing failed, so a retry after the grace window, or a second retry inside it,
-  read as reuse and revoked the family: a key outage signed users out. One signing-outage case
-  remains: a client that lost the response to an earlier rotation holds a superseded token, and
+  received when signing failed, so a retry after the grace window read as reuse and revoked the
+  family: a key outage signed users out. One signing-outage case
+  remains: a client that lost the response to an earlier rotation holds a replaced token, and
   an outage that outlasts its grace window still ends in reuse, because extending the window
   would extend it for a thief too. The cost is a discarded signature when the swap loses, and a
   resolve-to-swap window that is longer by one signing call, so concurrent redemptions of one
@@ -725,6 +767,21 @@ moment: when the redemption stores its session between the two steps that each s
   `expires_at` and `created_at`.** Recomputing the expiry on every rotation would convert a
   bounded 30-day session into an unbounded one that never dies while it is used, removing
   the only bound that currently ends a stolen token's life.
+- *A replaced token works for its whole grace period, not once.* **Only the time since its own
+  replacement decides.** With a limit on the number of uses, a client that needs one more loses its
+  session to a false alarm, and the service cannot know how many answers were lost or how many tabs are
+  open. The limit did little against theft: a thief that came within the period got a new token on the
+  first try, and could refresh with that as often as they liked. What the limit added was an alarm on the
+  spot when the session had already been refreshed twice as the thief came, or when the client sent its
+  token again after the thief. Now the alarm comes with the client's next refresh after the grace
+  period. In the second case there is none if the thief stops after that one refresh, as there was none
+  before if the client sent the newer token. RFC 9700 §4.14.2 and OAuth 2.1 §4.3.1 describe rotation
+  without a grace period. OAuth 2.1 §4.3.3 (draft 17) names the lost answer as a weakness of rotation and
+  points to sender-constrained refresh tokens, which this service does not support.
+- *The live generation is found through the user's sessions.* **A token that was replaced more than
+  once uses `find_live_session`, as `/revoke` does.** Following `successor_hash` from record to record
+  would also get there, but it needs one read for every refresh since, and a new port method. Listing
+  the user's live sessions is a keyed read on every store.
 - *Reuse revokes the family, not the user.* **A retired generation presented outside its
   grace window revokes every generation of that one login chain.** The evidence is that one
   credential chain leaked; logging the user out of every other device is disproportionate to
@@ -784,8 +841,8 @@ moment: when the redemption stores its session between the two steps that each s
   token for as long as `/token` does, and after that it revokes nothing.** An app that signs out while
   another of its requests refreshes has only the old token. RFC 7009 §2.2 allows a 200 for an invalid
   token because the token no longer works, which is not yet true for this one. It gives the holder no new
-  power: presenting the same token at `/token` twice would end the session too, as reuse. A token that was
-  replaced twice within the period counts as well, because it may have worked when the request arrived.
+  power: `/token` would give them the session's live token, and they could revoke that. All of this holds
+  however often the session was refreshed within the period.
   Once the grace period is over, the token no longer works anywhere, so there is nothing left to revoke. Taking it for a
   sign of theft stays the job of `/token`, which raises the alarm for it.
 - *Signing out deletes by key.* **`/revoke` with a refresh token repeats `revoke_session` instead of

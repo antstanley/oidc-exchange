@@ -2959,7 +2959,7 @@ mod tests {
     use oidc_exchange_test_utils::refresh_contract;
     use oidc_exchange_test_utils::session_contract::{self, family_chain, fixture_family_id};
     use oidc_exchange_test_utils::user_status_contract;
-    use oidc_exchange_test_utils::{revoke_contract, MockRepository};
+    use oidc_exchange_test_utils::{grace_contract, revoke_contract, MockRepository};
 
     /// Users in SQLite, sessions in Valkey.
     #[tokio::test]
@@ -3047,6 +3047,32 @@ mod tests {
         let repo = create_test_repo().await;
         let users = MockRepository::new();
         revoke_contract::assert_sign_out_ends_a_session_that_is_being_refreshed(
+            users,
+            same_prefix(&repo).await,
+        )
+        .await;
+        cleanup_prefix(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn a_replaced_token_works_in_its_grace_period() {
+        let repo = create_test_repo().await;
+        let users = MockRepository::new();
+        grace_contract::assert_a_replaced_token_works_in_its_grace_period(
+            users,
+            same_prefix(&repo).await,
+        )
+        .await;
+        cleanup_prefix(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn a_replaced_token_is_reuse_after_its_grace_period() {
+        let repo = create_test_repo().await;
+        let users = MockRepository::new();
+        grace_contract::assert_a_replaced_token_is_reuse_after_its_grace_period(
             users,
             same_prefix(&repo).await,
         )

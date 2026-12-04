@@ -2605,28 +2605,43 @@ async fn no_order_lets_a_session_outlive_a_second_suspension() {
     assert!(kept > 0 && revoked > 0, "{kept} and {revoked} orders");
 }
 
+/// Send a refresh token of `CLIENT_ID` to `/token`, and return the new one.
+async fn refresh_as_client(h: &Harness, token: &str) -> oidc_exchange_core::error::Result<String> {
+    let request = RefreshRequest {
+        refresh_token: token.to_string(),
+        client_id: Some(CLIENT_ID.to_string()),
+        ..Default::default()
+    };
+    let response = h.service.refresh(request).await?;
+    Ok(response.refresh_token.expect("rotates").into_inner())
+}
+
+/// Sign in, and return a refresh token that was replaced `times` times.
+async fn replaced_token(h: &Harness, scopes: &[&str], times: usize) -> String {
+    let (code, _) = issued_code(h, scopes).await;
+    let tokens = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await
+        .expect("sign in");
+    let token = tokens.refresh_token.expect("token").into_inner();
+    for _ in 0..times {
+        refresh_as_client(h, &token).await.expect("refresh earlier");
+    }
+    token
+}
+
 /// A client signs out with a refresh token while another copy of it refreshes
 /// twice. Both start from the same token, which is live or was replaced a moment
-/// ago. The session always ends, and the sign-out is recorded as what ended it.
+/// ago, once or twice. The session always ends, and the sign-out is recorded as
+/// what ended it.
 #[tokio::test]
 async fn no_order_lets_a_refresh_outlive_a_sign_out() {
     let config = config();
-    let refresh = async |h: &Harness, token: &str| {
-        let request = RefreshRequest {
-            refresh_token: token.to_string(),
-            client_id: Some(CLIENT_ID.to_string()),
-            ..Default::default()
-        };
-        let response = h.service.refresh(request).await?;
-        Ok::<_, Error>(response.refresh_token.expect("rotates").into_inner())
-    };
-    for replaced in [false, true] {
+    for replaced in 0..=2 {
         // The second refresh presents the newest token, or the first one again.
         for again in [false, true] {
             let mut order: Vec<bool> = Vec::new();
-            // Two refreshes of a replaced token are reuse, which may end the
-            // session before the sign-out does.
-            let reuse = replaced && again;
             let mut orders_by_refreshes = [0; 3];
             loop {
                 let h = Harness::with_keys(
@@ -2634,27 +2649,18 @@ async fn no_order_lets_a_refresh_outlive_a_sign_out() {
                     MockRepository::new(),
                     Box::new(UnsignedKeys),
                 );
-                let (code, _) = issued_code(&h, &["mcp:read"]).await;
-                let tokens = h
-                    .service
-                    .oauth_exchange_code(exchange_request(&code, VERIFIER))
-                    .await
-                    .expect("sign in");
-                let token = tokens.refresh_token.expect("token").into_inner();
-                if replaced {
-                    refresh(&h, &token).await.expect("refresh earlier");
-                }
+                let token = replaced_token(&h, &["mcp:read"], replaced).await;
 
                 let sign_out = h.service.revoke(RevokeRequest {
                     token: token.clone(),
                     ..Default::default()
                 });
                 let other_copy = async {
-                    let Ok(newest) = refresh(&h, &token).await else {
+                    let Ok(newest) = refresh_as_client(&h, &token).await else {
                         return 0;
                     };
                     let next = if again { &token } else { &newest };
-                    1 + usize::from(refresh(&h, next).await.is_ok())
+                    1 + usize::from(refresh_as_client(&h, next).await.is_ok())
                 };
                 let (signed_out, refreshes, _) =
                     interleave(&h, &mut order, sign_out, other_copy).await;
@@ -2664,19 +2670,163 @@ async fn no_order_lets_a_refresh_outlive_a_sign_out() {
                 let sessions = h.repo.get_all_sessions().await;
                 assert!(sessions.is_empty(), "{case}: {sessions:?}");
                 let recorded = h.events_of(AuditEventType::TokenRevocation).await;
-                assert!(
-                    recorded.len() == 1 || (reuse && recorded.is_empty()),
-                    "{case}: {recorded:?}"
-                );
+                assert_eq!(recorded.len(), 1, "{case}: {recorded:?}");
+                let alarms = h.events_of(AuditEventType::RefreshTokenReuse).await;
+                assert!(alarms.is_empty(), "{case}: {alarms:?}");
                 orders_by_refreshes[refreshes] += 1;
                 if !next_order(&mut order) {
                     break;
                 }
             }
             let [none, one, two] = orders_by_refreshes;
-            assert!(none > 0 && one > 0, "{orders_by_refreshes:?}");
-            assert_eq!(two > 0, !reuse, "{orders_by_refreshes:?}");
+            assert!(
+                none > 0 && one > 0 && two > 0,
+                "{replaced}, {again}: {orders_by_refreshes:?}"
+            );
         }
+    }
+}
+
+/// Two copies of a refresh token arrive at the same moment. The token is live or
+/// was replaced a moment ago, once or twice. One of them may be refused because
+/// the other was faster, but the session goes on with the token of a copy that
+/// was answered last, and there is no alarm.
+#[tokio::test]
+async fn no_order_of_two_copies_ends_the_session() {
+    let config = config();
+    for replaced in 0..=2 {
+        let mut order: Vec<bool> = Vec::new();
+        let (mut both, mut one) = (0, 0);
+        loop {
+            let h = Harness::with_keys(
+                config.clone(),
+                MockRepository::new(),
+                Box::new(UnsignedKeys),
+            );
+            let token = replaced_token(&h, &["mcp:read"], replaced).await;
+            let (first, second, _) = interleave(
+                &h,
+                &mut order,
+                refresh_as_client(&h, &token),
+                refresh_as_client(&h, &token),
+            )
+            .await;
+
+            let case = format!("replaced: {replaced}, {order:?}");
+            let sessions = h.repo.get_all_sessions().await;
+            assert_eq!(sessions.len(), 1, "{case}");
+            let live = &sessions[0].refresh_token_hash;
+            let mut answered = 0;
+            let mut answered_with_live = false;
+            for answer in [first, second] {
+                match answer {
+                    Ok(token) => {
+                        answered += 1;
+                        answered_with_live |= oauth21_digest(&token) == *live;
+                    }
+                    Err(Error::InvalidToken { .. }) => {}
+                    Err(other) => panic!("{case}: {other:?}"),
+                }
+            }
+            assert!(answered_with_live, "{case}");
+            assert_eq!(sessions[0].generation as usize, replaced + answered);
+            let alarms = h.events_of(AuditEventType::RefreshTokenReuse).await;
+            assert!(alarms.is_empty(), "{case}: {alarms:?}");
+            if answered == 2 {
+                both += 1;
+            } else {
+                one += 1;
+            }
+            if !next_order(&mut order) {
+                break;
+            }
+        }
+        assert!(both > 0 && one > 0, "{replaced}: {both} and {one} orders");
+    }
+}
+
+/// A token that was replaced twice, and is still in its grace period, goes
+/// through the same checks as one that was replaced once, against the session as
+/// it is now.
+#[tokio::test]
+async fn a_token_in_its_grace_period_passes_the_checks_of_the_live_session() {
+    for replaced in [1, 2] {
+        let repo = MockRepository::new();
+        let h = Harness::over(config(), repo.clone());
+        let token = replaced_token(&h, &["mcp:read", "mcp:write"], replaced).await;
+        let user_id = only_user_id(&h).await;
+        let request = |client_id: &str, resource: Option<&str>, scope: Option<&str>| {
+            h.service.refresh(RefreshRequest {
+                refresh_token: token.clone(),
+                client_id: Some(client_id.to_string()),
+                resource: resource.map(str::to_string),
+                scope: scope.map(str::to_string),
+                ..Default::default()
+            })
+        };
+
+        // The operator narrows the session after the token was replaced.
+        let live = repo.get_all_sessions().await.remove(0);
+        h.service
+            .admin_narrow_user_session_scopes(
+                &operator(),
+                &user_id,
+                &session_id_for_family(&live.family_id),
+                &narrow_to(&["mcp:read"]),
+            )
+            .await
+            .expect("narrow");
+        let live = repo.get_all_sessions().await;
+
+        let refused = request("another-client", None, None).await;
+        assert!(
+            matches!(refused, Err(Error::InvalidGrant { .. })),
+            "{refused:?}"
+        );
+        let refused = request(CLIENT_ID, Some(FILES), None).await;
+        assert!(
+            matches!(refused, Err(Error::InvalidTarget { .. })),
+            "{refused:?}"
+        );
+        let refused = request(CLIENT_ID, None, Some("mcp:write")).await;
+        assert!(
+            matches!(refused, Err(Error::InvalidScope { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(repo.get_all_sessions().await, live, "nothing has moved");
+
+        let response = request(CLIENT_ID, None, None).await.expect("refresh");
+        assert_eq!(response.scope.as_deref(), Some("mcp:read"));
+        let live = repo.get_all_sessions().await;
+        assert_eq!(live[0].scopes, ["mcp:read"]);
+        assert_eq!(live[0].generation as usize, replaced + 1);
+
+        // A suspension that has not revoked the sessions yet.
+        repo.update_user(&user_id, &status_patch(UserStatus::Suspended))
+            .await
+            .expect("suspend");
+        let refused = request(CLIENT_ID, None, None).await;
+        assert!(
+            matches!(refused, Err(Error::UserSuspended { .. })),
+            "{refused:?}"
+        );
+        repo.update_user(&user_id, &status_patch(UserStatus::Active))
+            .await
+            .expect("reactivate");
+
+        // The session expires at its own time.
+        let mut expired = live[0].clone();
+        expired.expires_at = Timestamp::now() - SignedDuration::from_secs(1);
+        repo.store_refresh_token(&expired).await.expect("expire");
+        let refused = request(CLIENT_ID, None, None).await;
+        assert!(
+            matches!(refused, Err(Error::InvalidToken { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(repo.get_all_sessions().await, [expired]);
+
+        let alarms = h.events_of(AuditEventType::RefreshTokenReuse).await;
+        assert!(alarms.is_empty(), "{alarms:?}");
     }
 }
 

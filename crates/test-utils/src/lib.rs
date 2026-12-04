@@ -35,6 +35,8 @@ pub mod oauth21_contract;
 
 pub mod revoke_contract;
 
+pub mod grace_contract;
+
 pub mod user_status_contract;
 
 pub mod refresh_contract;
@@ -503,7 +505,7 @@ impl SessionRepository for MockRepository {
 
     /// Classify against live generations first, then retained retirement
     /// records. A record whose successor is still live reports `Superseded`
-    /// (the grace-eligible shape); anything else it reports `Retired`. All
+    /// (it names the live generation); anything else it reports `Retired`. All
     /// under one lock acquisition, so the answer can never straddle a
     /// concurrent rotation (SR1).
     async fn resolve_refresh_token(&self, token_hash: &str) -> Result<RefreshResolution> {
@@ -2126,7 +2128,9 @@ pub mod single_use_conformance {
 mod tests {
     use super::single_use_conformance as conformance;
     use super::{MockIdentityProvider, MockRepository, MOCK_CLIENT_ID};
-    use crate::{refresh_contract, revoke_contract, session_contract, user_status_contract};
+    use crate::{
+        grace_contract, refresh_contract, revoke_contract, session_contract, user_status_contract,
+    };
     use oidc_exchange_core::domain::{
         NewUser, RetiredRefreshToken, UserPatch, INITIAL_USER_VERSION, MAX_ADMIN_PAGE_SIZE,
     };
@@ -2309,6 +2313,19 @@ mod tests {
         let user = revoke_contract::create_user(&repo).await;
         revoke_contract::store_pre_rotation_sessions(&repo, &user).await;
         revoke_contract::assert_sign_out_ends_a_session_from_before_rotation(repo.clone(), repo)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_replaced_token_works_in_its_grace_period() {
+        let repo = MockRepository::new();
+        grace_contract::assert_a_replaced_token_works_in_its_grace_period(repo.clone(), repo).await;
+    }
+
+    #[tokio::test]
+    async fn a_replaced_token_is_reuse_after_its_grace_period() {
+        let repo = MockRepository::new();
+        grace_contract::assert_a_replaced_token_is_reuse_after_its_grace_period(repo.clone(), repo)
             .await;
     }
 

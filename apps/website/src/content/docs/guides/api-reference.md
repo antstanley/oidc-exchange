@@ -94,7 +94,7 @@ grant_type=refresh_token
 }
 ```
 
-By default (`[token] refresh_rotation = true`), each refresh rotates the token: the response carries a new `refresh_token`, the presented token is retired, and re-presenting a retired token is rejected as reuse (a short grace window covers a retried request). Setting `[token] refresh_rotation = false` is the only opt-out; it returns no new `refresh_token` and keeps the presented token valid until it expires or is revoked.
+By default (`[token] refresh_rotation = true`), each refresh rotates the token: the response carries a new `refresh_token`, and the one you sent is replaced. The replaced token still works for `refresh_rotation_grace` (10 seconds by default), however often you send it. After that, sending it ends the session, because the service takes it for a stolen token. See [Retries and several tabs](/guides/client-integration/#retries-and-several-tabs). Setting `[token] refresh_rotation = false` is the only opt-out; it returns no new `refresh_token` and keeps the presented token valid until it expires or is revoked.
 
 Each session is bound for its whole life to one audience: first-party sessions to `[token].audience`, OAuth client sessions to one [`[oauth21.resources.<name>]`](/guides/configuration/#oauth-21-resource-profiles) URI. A refresh can never switch audience, and a failed binding check rotates nothing. Every access token carries a single `aud` string. Tokens for an OAuth client session also carry `client_id`, a `ses_…` `sid`, and a space-delimited `scope` when any scopes are granted; the refresh response then includes the same `scope` field. A `scope` parameter narrows only the returned access token; the session keeps its granted scopes.
 

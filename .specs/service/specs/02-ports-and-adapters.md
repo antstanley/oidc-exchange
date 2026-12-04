@@ -87,9 +87,8 @@ pub enum RefreshResolution {
 }
 ```
 
-The port classifies; it does not decide policy. `Superseded` is a storage fact — the
-successor pointer still names the live generation — and the grace window that turns it into
-either a rotation or a reuse alarm is evaluated once in the core against
+The port classifies; it does not decide policy. Whether a retired hash leads to a rotation or to a
+reuse alarm depends on the grace period, which is evaluated once in the core against
 `token.refresh_rotation_grace`, not five times across the adapters.
 
 Five obligations attach to the session port. They are contract, not description: an adapter
@@ -97,7 +96,7 @@ either meets them or it does not ship.
 
 | | Obligation |
 |---|---|
-| **SR1** | **Consistency.** `resolve_refresh_token` is strongly consistent with the most recent write. Its negative and retired answers *are* security outcomes — an eventually consistent read turns a revoked token into a live one and a reuse alarm into a silent rejection. A lookup that overlaps a refresh answers as if it had come just before or just after it, or fails: an answer put together from both would end the session of an honest client as reuse. |
+| **SR1** | **Consistency.** `resolve_refresh_token` is strongly consistent with the most recent write. Its negative and retired answers *are* security outcomes — an eventually consistent read turns a revoked token into a live one and a reuse alarm into a silent rejection. A lookup that overlaps a refresh answers as if it had come just before or just after it, or fails: an answer put together from both can refuse a token that works. |
 | **SR2** | **Atomicity.** `rotate_refresh_token` applies its three effects — delete the live session, write the retirement record, install the replacement — as one atomic unit conditioned on `live_hash` still being live **and** its stored `scopes` still matching `replacement.scopes`, or applies none of them. A partial application either strands the old generation as still-valid or locks the holder out of a session they legitimately hold; conditioning on `scopes` prevents a concurrent refresh from overwriting a scope narrowing applied by `update_session_scopes`. |
 | **SR3** | **Single live generation.** At most one generation of a family is live at any instant, under concurrent redemption. Two callers redeeming the same hash produce exactly one `true` return. |
 | **SR4** | **Retirement durability.** By the time a rotation is observable, the retirement record it wrote is readable. A rotation whose replacement is visible before its retirement record leaves a window in which reuse reads as `Unknown`. |

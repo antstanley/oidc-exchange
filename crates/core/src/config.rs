@@ -781,9 +781,9 @@ pub struct RawTokenConfig {
     /// replacement response and rotation itself; retirement records left over
     /// from a rotation-enabled period are then refused as unknown.
     pub refresh_rotation: bool,
-    /// Duration string bounding how long the immediately-preceding generation
-    /// stays redeemable after a rotation. Narrowed at load: strictly positive
-    /// and capped at [`MAX_REFRESH_ROTATION_GRACE_SECS`].
+    /// Duration string: how long a replaced refresh token still works, counted
+    /// from its own replacement and however often it is used. Narrowed at load:
+    /// strictly positive and capped at [`MAX_REFRESH_ROTATION_GRACE_SECS`].
     pub refresh_rotation_grace: String,
     /// Duration string bounding how long a retired generation is remembered so
     /// its re-presentation raises a reuse alarm; per record it is additionally
@@ -832,8 +832,9 @@ pub struct TokenConfig {
     pub custom_claims: Option<HashMap<String, String>>,
     /// Whether refresh-token redemption rotates the presented generation.
     pub refresh_rotation: bool,
-    /// How long the immediately-preceding generation stays redeemable after a
-    /// rotation. Strictly positive, at most [`MAX_REFRESH_ROTATION_GRACE_SECS`].
+    /// How long a replaced refresh token still works, counted from its own
+    /// replacement and however often it is used. Strictly positive, at most
+    /// [`MAX_REFRESH_ROTATION_GRACE_SECS`].
     pub refresh_rotation_grace: std::time::Duration,
     /// How long a retired generation is remembered so its re-presentation
     /// raises a reuse alarm. Strictly positive.
@@ -3858,8 +3859,8 @@ fn parse_positive_duration_field(field: &str, value: &str) -> Result<std::time::
 }
 
 /// [`parse_positive_duration_field`] plus an inclusive upper bound in seconds.
-/// The grace window is a deliberate weakening of rotation (an
-/// immediately-preceding generation stays redeemable), so an unbounded value
+/// The grace window is a deliberate weakening of rotation (a replaced
+/// generation stays redeemable), so an unbounded value
 /// is indistinguishable from no rotation and is rejected at load rather than
 /// trusted.
 fn parse_positive_duration_field_capped(

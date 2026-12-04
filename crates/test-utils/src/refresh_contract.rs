@@ -20,12 +20,12 @@ use oidc_exchange_core::service::AppService;
 
 use super::*;
 
-type Request = Pin<Box<dyn Future<Output = ()> + Send>>;
+pub(crate) type Request = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// A key manager that runs the request in `meanwhile` while it signs.
-struct OverlappedKeys {
-    keys: MockKeyManager,
-    meanwhile: Arc<Mutex<Option<Request>>>,
+pub(crate) struct OverlappedKeys {
+    pub(crate) keys: MockKeyManager,
+    pub(crate) meanwhile: Arc<Mutex<Option<Request>>>,
 }
 
 #[async_trait]

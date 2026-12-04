@@ -60,7 +60,7 @@ access_token_ttl = "15m"               # short-lived JWT lifetime
 refresh_token_ttl = "30d"              # long-lived refresh token lifetime
 audience = "https://api.example.com"   # aud claim in first-party access tokens
 refresh_rotation = true                # rotate the refresh token on every redemption (default); false is rejected when oauth21.enabled = true
-refresh_rotation_grace = "10s"         # window the just-superseded token still redeems (max 60s)
+refresh_rotation_grace = "10s"         # how long a replaced token still works, however often it is sent (max 60s)
 refresh_reuse_retention = "24h"        # how long a retired token is remembered for reuse detection
 
 # Custom claims added to every access token JWT.

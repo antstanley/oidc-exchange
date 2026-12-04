@@ -544,8 +544,8 @@ arrived after the first. `UserStatus::transition_to` holds the rules, and every 
      ▼                      ▼
  ┌──────────────────────────────────┐
  │ RetiredRefreshToken records      │  presenting one of these:
- │ (kept for the reuse-retention    │   · successor still live, inside grace → rotate
- │  window, capped at family expiry)│   · otherwise → reuse: revoke the whole family
+ │ (kept for the reuse-retention    │   · within its grace period → rotate the live one
+ │  window, capped at family expiry)│   · after that → reuse: revoke the whole family
  └──────────────────────────────────┘
 ```
 

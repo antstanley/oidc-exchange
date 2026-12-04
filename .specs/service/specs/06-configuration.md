@@ -233,9 +233,9 @@ is a public client, whose refresh tokens must rotate (OAuth 2.1 §4.3.1), and th
 global, so config resolution rejects `token.refresh_rotation = false` together with
 `oauth21.enabled = true` (`ConfigError`).
 
-`refresh_rotation_grace` is the window in which the immediately-preceding generation is
-still redeemable; config resolution rejects a value above `60s`, because the window is a
-deliberate weakening and an unbounded one is indistinguishable from no rotation.
+`refresh_rotation_grace` is how long a replaced refresh token still works, counted from its own
+replacement and however often it is used; config resolution rejects a value above `60s`, because
+the window is a deliberate weakening and an unbounded one is indistinguishable from no rotation.
 `refresh_reuse_retention` is how long a retired generation is remembered so its
 re-presentation raises an alarm; it is capped per record at the family's own `expires_at`.
 Both durations are narrowed at load, so an unparseable or zero value fails config

@@ -57,6 +57,16 @@ curl -X POST https://auth.example.com/token \
 
 By default (`refresh_rotation = true`) the refresh grant rotates the refresh token: the response carries a new `refresh_token` and the presented one is retired. Replace your stored refresh token with the new value on every refresh, and discard the one you sent. With `refresh_rotation = false` the response omits `refresh_token` and the presented token stays valid until it expires or is explicitly revoked.
 
+### Retries and several tabs
+
+Refresh once at a time, and keep the newest refresh token. If your app runs in several tabs or processes that share a session, let one of them refresh for all. In a browser you can use the [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) for this.
+
+If you get no answer to a refresh, send the same refresh token again at once. A token that was replaced still works for 10 seconds (`refresh_rotation_grace`), however often you send it. The 10 seconds start when the service replaces the token, which is when it handles your first request. So set the timeout of a refresh request to a few seconds, so that your retries arrive in time. A retry that arrives later ends the session if the first request reached the service.
+
+Each of these refreshes returns a different refresh token, and only the last one issued stays valid. The others stop working 10 seconds after they were replaced. If your app keeps one of them and uses it later, the service takes it for a stolen token and ends the session, and the user has to sign in again.
+
+If two requests send the same token at the same moment, one of them can get `401 invalid_token` while the session goes on. Before you ask the user to sign in, check whether another tab has stored a newer token. Do not send many copies at once: each `401` counts towards the failed requests of your address (`rate_limit.per_ip_failures`, 10 in a minute by default), and an address that reaches the limit gets `429` until the minute is over.
+
 ## Token revocation
 
 To revoke a token (e.g., on user logout), send it to the revocation endpoint:
