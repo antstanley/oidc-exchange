@@ -876,7 +876,7 @@ impl SessionRepository for SingleUseFailRepo {
     async fn revoke_session(
         &self,
         token_hash: &oidc_exchange_core::secret::Secret<String>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.inner.revoke_session(token_hash).await
     }
 

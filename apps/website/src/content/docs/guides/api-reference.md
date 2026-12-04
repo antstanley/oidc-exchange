@@ -185,7 +185,7 @@ Mints a single-use nonce for the direct ID-token grant. Mounted only when `[gran
 
 ### POST /revoke
 
-Revoke a token as defined by RFC 7009. The endpoint returns `200 OK` even if the token is unknown or already revoked.
+Revoke a token as defined by RFC 7009. The endpoint returns `200 OK` even if the token is unknown or already revoked. After a `503`, the token may still work, so send the request again.
 
 **Request:**
 
@@ -203,6 +203,8 @@ token=dGhpcyBpcyBhIHJlZnJlc2ggdG9rZW4...
 | `token_type_hint` | No | `refresh_token` or `access_token`. If a refresh token is revoked, only that session is invalidated. If an access token is revoked, only the single session (family) named by the token's `sid` claim is invalidated, not all of the user's sessions. |
 
 **Response (200 OK):** Empty body.
+
+Your app may refresh the session while it signs out. If the refresh token you send could still be used when the request arrived, a `200` means that the whole session has ended, including any newer refresh token. That includes a token that was replaced within `token.refresh_rotation_grace` (10 seconds by default). A token that was replaced longer ago revokes nothing, so always send the newest one you have. Access tokens that were already issued stay valid until they expire.
 
 ### GET /keys
 

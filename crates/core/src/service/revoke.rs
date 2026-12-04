@@ -2,16 +2,23 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 use crate::domain::{
-    is_valid_family_id, is_valid_session_id, AuditFailure, AuditOutcome, ClientAddr, SecurityEvent,
-    SessionKind,
+    is_valid_family_id, is_valid_session_id, session_id_for_family, AuditFailure, AuditOutcome,
+    ClientAddr, RefreshResolution, SecurityEvent, Session, SessionKind,
 };
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::secret::Secret;
 use crate::service::AppService;
+use crate::time::Timestamp;
 
 /// Length in hex characters of a SHA-256 digest (32 bytes -> 64 hex chars).
 /// Named so the `revoke_refresh_token` postcondition assertion documents its
 /// bound instead of embedding a magic number.
 const TOKEN_HASH_HEX_LEN: usize = 64;
+
+/// How often `/revoke` tries to delete the session of a refresh token. An
+/// attempt fails only when the session has been refreshed since the last look
+/// at it, so one app does not use these up.
+const REVOKE_MAX_ATTEMPTS: u32 = 5;
 
 #[derive(Default)]
 pub struct RevokeRequest {
@@ -155,18 +162,17 @@ impl AppService {
         self.emit_mandatory_audit_event(event).await
     }
 
-    /// Hash and revoke a presented refresh token. Every resolved terminal path
-    /// emits exactly one mandatory, fixed-classification audit outcome.
-    /// Refresh-token revocation stays hash/session-scoped and distinct from
-    /// the family-scoped access-token arm above.
+    /// Hash a presented refresh token and end its session. Every resolved
+    /// terminal path emits exactly one mandatory, fixed-classification audit
+    /// outcome, and a success means that this request removed a session.
+    /// Unlike the access-token arm above, this leaves the retirement records.
     async fn revoke_refresh_token(
         &self,
         request: &RevokeRequest,
         client_addr: ClientAddr,
         user_agent: Option<String>,
     ) -> Result<()> {
-        let token_hash =
-            crate::secret::Secret::new(hex::encode(Sha256::digest(request.token.as_bytes())));
+        let token_hash = Secret::new(hex::encode(Sha256::digest(request.token.as_bytes())));
         // Postcondition of SHA-256 hex-encoding: always exactly 64 hex
         // characters. Catching a malformed hash here — before it reaches the
         // store — turns a silent lookup miss into a loud programmer error.
@@ -177,30 +183,17 @@ impl AppService {
         );
 
         // A missing session is `Ok(None)` (unknown/invalid token, handled
-        // below), but a genuine backend failure on this lookup propagates so
-        // the server maps it to 503 instead of a false 200.
-        let existing = self
-            .session_repo
-            .get_session_by_refresh_token(&token_hash)
-            .await?;
-
-        match existing {
+        // below), but a genuine backend failure propagates so the server maps
+        // it to 503 instead of a false 200.
+        match self.end_session_of(&token_hash).await? {
             Some(session) => {
-                // Invariants at the core-to-adapter boundary: every stored
+                // Invariant at the core-to-adapter boundary: every stored
                 // session carries the user it belongs to (the audit event
-                // needs a real actor, not a blank one), and a keyed lookup
-                // returns that very row rather than some other session's.
+                // needs a real actor, not a blank one).
                 assert!(
                     !session.user_id.is_empty(),
                     "revoke: stored session must have a non-empty user_id"
                 );
-                assert!(
-                    session.refresh_token_hash == token_hash,
-                    "revoke: hash-keyed lookup must return the matching session"
-                );
-                // A genuine backend failure here propagates so the server maps
-                // it to 503 instead of a false 200.
-                self.session_repo.revoke_session(&token_hash).await?;
                 self.emit_security_event(
                     SecurityEvent::SessionRevoked,
                     AuditOutcome::Success,
@@ -220,6 +213,98 @@ impl AppService {
                 self.emit_revoke_rejection(client_addr, user_agent).await
             }
         }
+    }
+
+    /// End the session that a refresh token belongs to, and return it as it was
+    /// deleted. `None` when the token could not be used for a refresh when the
+    /// request arrived, or when the session ended in another way meanwhile.
+    ///
+    /// The session may be refreshed at any moment, which moves it to a new
+    /// hash. So a token that was replaced within the grace period still reaches
+    /// its session, and a deletion that finds nothing looks for the session
+    /// again. Once a deletion has succeeded, no refresh can continue the
+    /// session, because each of them has to replace its live generation, or,
+    /// without rotation, to find it again after signing.
+    ///
+    /// Makes only keyed store calls. `revoke_family` would do the same, but it
+    /// scans the whole table on DynamoDB.
+    async fn end_session_of(&self, token_hash: &Secret<String>) -> Result<Option<Session>> {
+        let arrived = Timestamp::now();
+        // Without rotation, `/token` accepts no replaced token. Only one that
+        // was replaced after the request arrived (by an instance that does
+        // rotate) could still be used then.
+        let grace_secs = if self.config.token.refresh_rotation {
+            self.rotation_grace_secs()?
+        } else {
+            0
+        };
+
+        let found = match self
+            .session_repo
+            .resolve_refresh_token(token_hash.expose())
+            .await?
+        {
+            RefreshResolution::Live(session) => Some(session),
+            RefreshResolution::Superseded { live, retired_at }
+                if Self::within_grace(retired_at, grace_secs, arrived) =>
+            {
+                Some(live)
+            }
+            // Replaced more than once. `/token` would take this for reuse and
+            // end the session too.
+            RefreshResolution::Retired {
+                family_id,
+                user_id,
+                retired_at,
+            } if Self::within_grace(retired_at, grace_secs, arrived) => {
+                self.find_live_session(&user_id, &session_id_for_family(&family_id))
+                    .await?
+            }
+            RefreshResolution::Superseded { .. }
+            | RefreshResolution::Retired { .. }
+            | RefreshResolution::Unknown => None,
+        };
+        let Some(mut session) = found else {
+            return Ok(None);
+        };
+
+        for _ in 0..REVOKE_MAX_ATTEMPTS {
+            if self
+                .session_repo
+                .revoke_session(&session.refresh_token_hash)
+                .await?
+            {
+                return Ok(Some(session));
+            }
+            match self.find_refreshed_session(&session).await? {
+                Some(refreshed) => session = refreshed,
+                None => return Ok(None),
+            }
+        }
+        Err(Error::StoreError {
+            detail: "revoke: the session was refreshed before every attempt to delete it; retry"
+                .to_string(),
+        })
+    }
+
+    /// Find the live generation of a session that is no longer stored under the
+    /// hash in `session`. `None` when the session has ended.
+    async fn find_refreshed_session(&self, session: &Session) -> Result<Option<Session>> {
+        if !session.family_id.is_empty() {
+            return self
+                .find_live_session(&session.user_id, &session_id_for_family(&session.family_id))
+                .await;
+        }
+        // A session from before rotation gets its family in its first refresh,
+        // which leaves no record of the old hash. But the refresh keeps both
+        // times, and two sign-ins of one user do not share them.
+        let live = self
+            .session_repo
+            .list_live_sessions(&session.user_id, Timestamp::now(), usize::MAX)
+            .await?;
+        Ok(live.into_iter().find(|other| {
+            other.created_at == session.created_at && other.expires_at == session.expires_at
+        }))
     }
 
     /// The single rejected-credential record: a fixed-classification

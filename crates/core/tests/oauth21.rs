@@ -2477,6 +2477,81 @@ async fn no_order_lets_a_session_outlive_a_second_suspension() {
     assert!(kept > 0 && revoked > 0, "{kept} and {revoked} orders");
 }
 
+/// A client signs out with a refresh token while another copy of it refreshes
+/// twice. Both start from the same token, which is live or was replaced a moment
+/// ago. The session always ends, and the sign-out is recorded as what ended it.
+#[tokio::test]
+async fn no_order_lets_a_refresh_outlive_a_sign_out() {
+    let config = config();
+    let refresh = async |h: &Harness, token: &str| {
+        let request = RefreshRequest {
+            refresh_token: token.to_string(),
+            client_id: Some(CLIENT_ID.to_string()),
+            ..Default::default()
+        };
+        let response = h.service.refresh(request).await?;
+        Ok::<_, Error>(response.refresh_token.expect("rotates").into_inner())
+    };
+    for replaced in [false, true] {
+        // The second refresh presents the newest token, or the first one again.
+        for again in [false, true] {
+            let mut order: Vec<bool> = Vec::new();
+            // Two refreshes of a replaced token are reuse, which may end the
+            // session before the sign-out does.
+            let reuse = replaced && again;
+            let mut orders_by_refreshes = [0; 3];
+            loop {
+                let h = Harness::with_keys(
+                    config.clone(),
+                    MockRepository::new(),
+                    Box::new(UnsignedKeys),
+                );
+                let (code, _) = issued_code(&h, &["mcp:read"]).await;
+                let tokens = h
+                    .service
+                    .oauth_exchange_code(exchange_request(&code, VERIFIER))
+                    .await
+                    .expect("sign in");
+                let token = tokens.refresh_token.expect("token").into_inner();
+                if replaced {
+                    refresh(&h, &token).await.expect("refresh earlier");
+                }
+
+                let sign_out = h.service.revoke(RevokeRequest {
+                    token: token.clone(),
+                    ..Default::default()
+                });
+                let other_copy = async {
+                    let Ok(newest) = refresh(&h, &token).await else {
+                        return 0;
+                    };
+                    let next = if again { &token } else { &newest };
+                    1 + usize::from(refresh(&h, next).await.is_ok())
+                };
+                let (signed_out, refreshes, _) =
+                    interleave(&h, &mut order, sign_out, other_copy).await;
+
+                let case = format!("replaced: {replaced}, again: {again}, {order:?}");
+                signed_out.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                let sessions = h.repo.get_all_sessions().await;
+                assert!(sessions.is_empty(), "{case}: {sessions:?}");
+                let recorded = h.events_of(AuditEventType::TokenRevocation).await;
+                assert!(
+                    recorded.len() == 1 || (reuse && recorded.is_empty()),
+                    "{case}: {recorded:?}"
+                );
+                orders_by_refreshes[refreshes] += 1;
+                if !next_order(&mut order) {
+                    break;
+                }
+            }
+            let [none, one, two] = orders_by_refreshes;
+            assert!(none > 0 && one > 0, "{orders_by_refreshes:?}");
+            assert_eq!(two > 0, !reuse, "{orders_by_refreshes:?}");
+        }
+    }
+}
+
 /// A `/token` sign-in of a registered user.
 async fn sign_in(h: &Harness) -> oidc_exchange_core::error::Result<TokenResponse> {
     h.service
@@ -2695,26 +2770,6 @@ async fn a_sign_in_that_cannot_finish_the_check_returns_no_tokens() {
             usize::from(revocation_fails)
         );
     }
-}
-
-/// The suspension has removed the session already, and the store reports an
-/// error for that instead of ignoring it. The sign-in is refused as usual.
-#[tokio::test]
-async fn a_sign_in_is_refused_as_usual_if_its_session_is_already_gone() {
-    let (h, user) = with_registered_user(&config()).await;
-    let signed_in = sign_in_with(&h, async {
-        set_status(&h, &user.id, UserStatus::Suspended)
-            .await
-            .expect("suspend");
-        h.repo.set_session_fail_mode(true).await;
-    })
-    .await;
-    assert!(
-        matches!(signed_in, Err(Error::UserSuspended { .. })),
-        "{signed_in:?}"
-    );
-    assert!(h.repo.get_all_sessions().await.is_empty());
-    assert!(h.events_of(AuditEventType::StoreError).await.is_empty());
 }
 
 /// Refreshes return no new refresh token and leave the session as it is. Only

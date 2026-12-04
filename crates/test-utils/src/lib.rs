@@ -33,6 +33,8 @@ pub mod session_list_contract;
 
 pub mod oauth21_contract;
 
+pub mod revoke_contract;
+
 pub mod user_status_contract;
 
 pub mod refresh_contract;
@@ -68,10 +70,11 @@ pub struct MockRepository {
     /// state — models a session store that is unreachable, for exercising the
     /// `/revoke` 503 path.
     session_fail_mode: Arc<Mutex<bool>>,
-    /// When set, `get_session_by_refresh_token` returns `Err(StoreError)`
-    /// instead of a lookup result — models a session store that is
-    /// unreachable during the `/revoke` presence-check read, distinct from
-    /// `session_fail_mode` which only fires on the mutating revoke calls.
+    /// When set, `get_session_by_refresh_token` and `resolve_refresh_token`
+    /// return `Err(StoreError)` instead of a lookup result — models a session
+    /// store that is unreachable during the `/revoke` presence-check read,
+    /// distinct from `session_fail_mode` which only fires on the mutating
+    /// revoke calls.
     session_lookup_fail_mode: Arc<Mutex<bool>>,
     /// See [`Self::set_code_list_fail_mode`].
     code_list_fail_mode: Arc<AtomicBool>,
@@ -223,9 +226,9 @@ impl MockRepository {
         *self.session_fail_mode.lock().await = fail;
     }
 
-    /// Toggle whether `get_session_by_refresh_token` fails with
-    /// `Error::StoreError`, simulating an unreachable session store during
-    /// the `/revoke` presence-check read.
+    /// Toggle whether `get_session_by_refresh_token` and
+    /// `resolve_refresh_token` fail with `Error::StoreError`, simulating an
+    /// unreachable session store during the `/revoke` presence-check read.
     pub async fn set_session_lookup_fail_mode(&self, fail: bool) {
         *self.session_lookup_fail_mode.lock().await = fail;
     }
@@ -504,6 +507,11 @@ impl SessionRepository for MockRepository {
     /// under one lock acquisition, so the answer can never straddle a
     /// concurrent rotation (SR1).
     async fn resolve_refresh_token(&self, token_hash: &str) -> Result<RefreshResolution> {
+        if *self.session_lookup_fail_mode.lock().await {
+            return Err(Error::StoreError {
+                detail: "mock session store lookup failure".into(),
+            });
+        }
         let state = self.locked().await;
 
         if let Some(live) = state.sessions.get(token_hash) {
@@ -629,7 +637,7 @@ impl SessionRepository for MockRepository {
         Ok(true)
     }
 
-    async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<()> {
+    async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<bool> {
         let token_hash = token_hash.expose().as_str();
         if *self.session_fail_mode.lock().await {
             return Err(Error::StoreError {
@@ -637,8 +645,7 @@ impl SessionRepository for MockRepository {
             });
         }
         let mut state = self.locked().await;
-        state.sessions.remove(token_hash);
-        Ok(())
+        Ok(state.sessions.remove(token_hash).is_some())
     }
 
     /// Remove the family's live generation and every retained retirement
@@ -2119,7 +2126,7 @@ pub mod single_use_conformance {
 mod tests {
     use super::single_use_conformance as conformance;
     use super::{MockIdentityProvider, MockRepository, MOCK_CLIENT_ID};
-    use crate::{refresh_contract, session_contract, user_status_contract};
+    use crate::{refresh_contract, revoke_contract, session_contract, user_status_contract};
     use oidc_exchange_core::domain::{
         NewUser, RetiredRefreshToken, UserPatch, INITIAL_USER_VERSION, MAX_ADMIN_PAGE_SIZE,
     };
@@ -2286,6 +2293,22 @@ mod tests {
     async fn overlapped_suspension_revokes_sessions() {
         let repo = MockRepository::new();
         user_status_contract::assert_overlapped_suspension_revokes_sessions(repo.clone(), repo)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn sign_out_ends_a_session_that_is_being_refreshed() {
+        let repo = MockRepository::new();
+        revoke_contract::assert_sign_out_ends_a_session_that_is_being_refreshed(repo.clone(), repo)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn sign_out_ends_a_session_from_before_rotation() {
+        let repo = MockRepository::new();
+        let user = revoke_contract::create_user(&repo).await;
+        revoke_contract::store_pre_rotation_sessions(&repo, &user).await;
+        revoke_contract::assert_sign_out_ends_a_session_from_before_rotation(repo.clone(), repo)
             .await;
     }
 

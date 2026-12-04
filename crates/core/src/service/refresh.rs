@@ -128,7 +128,7 @@ impl AppService {
             }
             RefreshResolution::Superseded { live, retired_at } => {
                 let grace_secs = self.rotation_grace_secs()?;
-                if Self::within_grace(retired_at, grace_secs) {
+                if Self::within_grace(retired_at, grace_secs, Timestamp::now()) {
                     self.rotate_and_respond(live, true, &request).await
                 } else {
                     self.revoke_family_for_reuse(&live.family_id, &live.user_id, &request)
@@ -148,7 +148,7 @@ impl AppService {
     /// already bounds it to `(0, MAX_REFRESH_ROTATION_GRACE_SECS]`; the
     /// assertions re-check that invariant at the point of use rather than
     /// trusting config that tests may have built by hand.
-    fn rotation_grace_secs(&self) -> Result<u64> {
+    pub(crate) fn rotation_grace_secs(&self) -> Result<u64> {
         let secs = self.config.token.refresh_rotation_grace.as_secs();
         assert!(
             secs > 0 && secs <= MAX_REFRESH_ROTATION_GRACE_SECS,
@@ -158,13 +158,13 @@ impl AppService {
         Ok(secs)
     }
 
-    /// Whether a retirement record's `retired_at` still grants grace. A
+    /// Whether a retirement record's `retired_at` grants grace at `at`. A
     /// slightly-future `retired_at` (clock jitter between writer and reader)
     /// compares as inside the window, which is the safe direction: the record
     /// is brand-new, not stale.
-    fn within_grace(retired_at: Timestamp, grace_secs: u64) -> bool {
+    pub(crate) fn within_grace(retired_at: Timestamp, grace_secs: u64, at: Timestamp) -> bool {
         let window = SignedDuration::from_secs(grace_secs as i64);
-        Timestamp::now() - retired_at <= window
+        at - retired_at <= window
     }
 
     /// Shared refusal path for unknown / expired / missing-user / disabled-

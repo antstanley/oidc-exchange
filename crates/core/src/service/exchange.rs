@@ -444,15 +444,11 @@ impl AppService {
         // active again may go on, because a new sign-in would succeed too.
         let current = self.user_repo.get_user_by_id(&user.id).await;
         if !matches!(&current, Ok(Some(user)) if user.status == UserStatus::Active) {
-            let hash = &session.refresh_token_hash;
-            if let Err(error) = self.session_repo.revoke_session(hash).await {
-                // DynamoDB reports an error if the suspension removes the
-                // session at the same moment. It is gone then.
-                let stored = self.session_repo.get_session_by_refresh_token(hash).await?;
-                if stored.is_some() {
-                    return Err(ExchangeFlowError::from(error));
-                }
-            }
+            // `false` means that the suspension has removed the session
+            // already.
+            self.session_repo
+                .revoke_session(&session.refresh_token_hash)
+                .await?;
             return Err(match current? {
                 Some(user) if user.status == UserStatus::Suspended => {
                     ExchangeFlowError::from(Error::UserSuspended { user_id: user.id })

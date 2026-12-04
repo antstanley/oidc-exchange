@@ -121,8 +121,8 @@ pub trait SessionRepository: Send + Sync {
     async fn store_refresh_token(&self, session: &Session) -> Result<()>;
 
     /// Return the live session stored under `token_hash`, if any. Retirement
-    /// records are not sessions: a retired hash yields `None` here. Remains
-    /// for `/revoke`, which needs only liveness.
+    /// records are not sessions: a retired hash yields `None` here. For callers
+    /// that need only liveness.
     ///
     /// The answer is as of the most recent write, by any instance: the service
     /// uses it to find out whether a session ended while it signed the access
@@ -165,10 +165,13 @@ pub trait SessionRepository: Send + Sync {
     /// moves the deadline.
     async fn rotate_refresh_token(&self, live_hash: &str, replacement: &Session) -> Result<bool>;
 
-    /// Delete one live session by hash. Idempotent: deleting an unknown or
-    /// already-removed hash succeeds without effect. Does not touch retirement
-    /// records.
-    async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<()>;
+    /// Delete the live session stored under `token_hash`, and return whether
+    /// this call deleted one. `false` means that nothing was stored there: the
+    /// hash is unknown, the session has ended, or a refresh has replaced it, in
+    /// which case it is live under another hash. Of overlapping calls of this
+    /// method and [`rotate_refresh_token`](Self::rotate_refresh_token) for one
+    /// hash, at most one returns `true`. Does not touch retirement records.
+    async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<bool>;
 
     /// Remove the family's live generation and every retained retirement
     /// record for `family_id`, returning the total number removed (SR5).
