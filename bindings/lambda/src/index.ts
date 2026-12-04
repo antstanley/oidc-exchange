@@ -66,7 +66,7 @@ export function createHandler(
       request = normalise(event, maxBodyBytes);
     } catch (error) {
       if (error instanceof BodyTooLargeError) {
-        return { statusCode: 413, body: "", isBase64Encoded: false };
+        return translateResponse(event, { status: 413, headers: [], body: Buffer.alloc(0) });
       }
       throw error;
     }

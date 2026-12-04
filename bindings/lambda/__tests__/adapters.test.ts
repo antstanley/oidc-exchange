@@ -241,4 +241,23 @@ describe("fromAlbEvent", () => {
     expect(req.method).toBe("GET");
     expect(Buffer.from(req.rawPath).toString()).toBe("/auth/.well-known/openid-configuration");
   });
+
+  it.each([
+    ["multi-value", { multiValueQueryStringParameters: { uri: ["https%3A%2F%2Fa.test%2Fcb"] } }],
+    ["single-value", { queryStringParameters: { uri: "https%3A%2F%2Fa.test%2Fcb" } }],
+  ])("does not encode %s query parameters again", (_name, parameters) => {
+    const event = {
+      httpMethod: "GET",
+      path: "/authorize",
+      headers: {},
+      requestContext: { elb: { targetGroupArn: "arn:..." } },
+      ...parameters,
+      body: null,
+      isBase64Encoded: false,
+    } as unknown as ALBEvent;
+
+    expect(Buffer.from(fromAlbEvent(event).query!).toString()).toBe(
+      "uri=https%3A%2F%2Fa.test%2Fcb",
+    );
+  });
 });

@@ -28,7 +28,11 @@ export function fromApiGatewayV1(
   return {
     method: event.httpMethod,
     rawPath: Buffer.from(event.path || "/"),
-    query: encodeQuery(event.multiValueQueryStringParameters, event.queryStringParameters),
+    query: joinQuery(
+      event.multiValueQueryStringParameters,
+      event.queryStringParameters,
+      encodeURIComponent,
+    ),
     headers: flattenHeaders(event.headers, event.multiValueHeaders),
     body: decodeBody(event.body, event.isBase64Encoded, maxBodyBytes),
     pathIsRaw: false,
@@ -56,7 +60,12 @@ export function fromAlbEvent(
   return {
     method: event.httpMethod,
     rawPath: Buffer.from(event.path || "/"),
-    query: encodeQuery(event.multiValueQueryStringParameters, event.queryStringParameters),
+    // Unlike API Gateway, a load balancer leaves the query string percent-encoded.
+    query: joinQuery(
+      event.multiValueQueryStringParameters,
+      event.queryStringParameters,
+      (text) => text,
+    ),
     headers: flattenHeaders(event.headers, event.multiValueHeaders),
     body: decodeBody(event.body, event.isBase64Encoded, maxBodyBytes),
     pathIsRaw: false,
@@ -86,18 +95,18 @@ function flattenV2Headers(
   return headers;
 }
 
-function encodeQuery(
-  multi?: Record<string, string[] | undefined> | null,
-  single?: Record<string, string | undefined> | null,
+function joinQuery(
+  multi: Record<string, string[] | undefined> | null | undefined,
+  single: Record<string, string | undefined> | null | undefined,
+  encode: (text: string) => string,
 ): Buffer | undefined {
   const pairs: string[] = [];
   if (multi)
     for (const [name, values] of Object.entries(multi))
-      for (const value of values ?? [])
-        pairs.push(`${encodeURIComponent(name)}=${encodeURIComponent(value)}`);
+      for (const value of values ?? []) pairs.push(`${encode(name)}=${encode(value)}`);
   else if (single)
     for (const [name, value] of Object.entries(single))
-      if (value != null) pairs.push(`${encodeURIComponent(name)}=${encodeURIComponent(value)}`);
+      if (value != null) pairs.push(`${encode(name)}=${encode(value)}`);
   return pairs.length ? Buffer.from(pairs.join("&")) : undefined;
 }
 

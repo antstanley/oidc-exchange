@@ -25,17 +25,19 @@ function headerMaps(original) { const entries=[...original,{name:"x-oidc-conform
   for (const {name,value} of entries) (multi[name] ??= []).push(value);
   return { headers: Object.fromEntries(entries.map(({name,value}) => [name,value])), multi };
 }
-function queryMaps(raw) {
+// API Gateway decodes query parameters. A load balancer leaves them percent-encoded.
+function queryMaps(raw, decode) {
   if (!raw) return { single:null, multi:null };
   const multi = {};
-  for (const [name,value] of new URLSearchParams(raw)) (multi[name] ??= []).push(value);
+  const pairs = decode ? new URLSearchParams(raw) : raw.split("&").map((pair) => { const [name,...value]=pair.split("="); return [name,value.join("=")]; });
+  for (const [name,value] of pairs) (multi[name] ??= []).push(value);
   return { single:Object.fromEntries(Object.entries(multi).map(([name,values]) => [name,values.at(-1)])), multi };
 }
 function decodedPath(rawPath) {
   try { return decodeURIComponent(rawPath || "/"); } catch { return rawPath || "/"; }
 }
 function event(f) {
-  const {headers,multi}=headerMaps(f.headers); const query=queryMaps(f.query); const body=f.bodyLength?Buffer.alloc(f.bodyLength,120).toString("base64"):null;
+  const {headers,multi}=headerMaps(f.headers); const query=queryMaps(f.query, variant === "fallback" || f.lambdaEvent !== "alb"); const body=f.bodyLength?Buffer.alloc(f.bodyLength,120).toString("base64"):null;
   const hostPath=decodedPath(f.rawPath);
   if (variant === "fallback") return { httpMethod:f.method, resource:hostPath, path:hostPath, headers, multiValueHeaders:multi, queryStringParameters:query.single, multiValueQueryStringParameters:query.multi, body, isBase64Encoded:true, requestContext:{}, stageVariables:null, pathParameters:null };
   if (f.lambdaEvent === "alb") return { httpMethod:f.method, path:hostPath, headers, multiValueHeaders:multi, queryStringParameters:query.single, multiValueQueryStringParameters:query.multi, body, isBase64Encoded:true, requestContext:{elb:{targetGroupArn:"arn:test"}} };
