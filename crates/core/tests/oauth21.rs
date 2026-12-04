@@ -4,6 +4,7 @@
 //! over the shared mocks.
 
 use oidc_exchange_core::time::{SignedDuration, Timestamp};
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
@@ -2768,6 +2769,199 @@ async fn a_sign_in_that_cannot_finish_the_check_returns_no_tokens() {
             h.repo.get_all_sessions().await.len(),
             usize::from(revocation_fails)
         );
+    }
+}
+
+/// Refreshes return no new refresh token and leave the session as it is. Only
+/// possible without `oauth21`.
+fn config_without_rotation() -> Config {
+    let mut raw = raw_config();
+    raw.oauth21.enabled = false;
+    raw.token.refresh_rotation = false;
+    Config::resolve(raw).expect("resolves")
+}
+
+async fn refresh(h: &Harness, token: &str) -> oidc_exchange_core::error::Result<TokenResponse> {
+    h.service
+        .refresh(RefreshRequest {
+            refresh_token: token.to_string(),
+            ..Default::default()
+        })
+        .await
+}
+
+/// The events of `h` that say how a refresh ended.
+async fn refresh_outcomes(h: &Harness) -> Vec<AuditEvent> {
+    let mut events = h.audit.events().await;
+    events.retain(|event| {
+        event.event_type == AuditEventType::TokenRefresh || event.outcome != AuditOutcome::Success
+    });
+    events
+}
+
+/// A refresh without rotation that runs at the same time as a sign-out, a
+/// revocation, a suspension or a deletion. It returns no access token once that
+/// is answered with success, even if the user is active again, and records one
+/// event that says how it ended. This includes sessions from before rotation,
+/// which have no family.
+#[tokio::test]
+async fn no_order_lets_a_refresh_without_rotation_outlive_its_session() {
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        SignOut,
+        Revocation,
+        Suspension,
+        SuspensionAndReactivation,
+        Deletion,
+    }
+    let config = config_without_rotation();
+    let ends = [
+        End::SignOut,
+        End::Revocation,
+        End::Suspension,
+        End::SuspensionAndReactivation,
+        End::Deletion,
+    ];
+    for (end, has_family) in ends.into_iter().flat_map(|end| [(end, true), (end, false)]) {
+        let mut order: Vec<bool> = Vec::new();
+        let (mut refreshed, mut refused) = (0, 0);
+        loop {
+            let (h, user) = with_registered_user(&config).await;
+            let token = sign_in(&h).await.expect("sign in").refresh_token;
+            let token = token.expect("refresh token").into_inner();
+            if !has_family {
+                let mut session = h.repo.get_all_sessions().await.remove(0);
+                session.family_id = String::new();
+                h.repo
+                    .revoke_session(&session.refresh_token_hash)
+                    .await
+                    .expect("remove");
+                h.repo.store_refresh_token(&session).await.expect("store");
+            }
+
+            let answered = Cell::new(false);
+            let ending = async {
+                match end {
+                    End::SignOut => {
+                        let request = RevokeRequest {
+                            token: token.clone(),
+                            ..Default::default()
+                        };
+                        h.service.revoke(request).await.expect("sign out");
+                    }
+                    End::Revocation => {
+                        let revoked = h
+                            .service
+                            .admin_revoke_user_sessions(&operator(), &user.id, None)
+                            .await;
+                        assert_eq!(revoked.expect("revoke"), 1);
+                    }
+                    End::Suspension | End::SuspensionAndReactivation => {
+                        set_status(&h, &user.id, UserStatus::Suspended)
+                            .await
+                            .expect("suspend");
+                    }
+                    End::Deletion => h
+                        .service
+                        .admin_delete_user(&operator(), &user.id)
+                        .await
+                        .expect("delete"),
+                }
+                answered.set(true);
+                if matches!(end, End::SuspensionAndReactivation) {
+                    set_status(&h, &user.id, UserStatus::Active)
+                        .await
+                        .expect("reactivate");
+                }
+            };
+            let overlapping = async {
+                let result = refresh(&h, &token).await;
+                (result, answered.get())
+            };
+            let ((result, was_answered), (), _) =
+                interleave(&h, &mut order, overlapping, ending).await;
+
+            let case = format!("{end:?}, family: {has_family}, {order:?}");
+            let outcomes = refresh_outcomes(&h).await;
+            assert_eq!(outcomes.len(), 1, "{case}: {outcomes:?}");
+            let expected = match result {
+                Ok(_) => {
+                    assert!(!was_answered, "{case}: returned an access token");
+                    refreshed += 1;
+                    AuditEventType::TokenRefresh
+                }
+                Err(error) => {
+                    refused += 1;
+                    match error {
+                        Error::InvalidToken { .. } => AuditEventType::ValidationFailed,
+                        // The status is written, and the session was still there.
+                        Error::UserSuspended { .. } => AuditEventType::UserSuspended,
+                        other => panic!("{case}: {other:?}"),
+                    }
+                }
+            };
+            assert_eq!(outcomes[0].event_type, expected, "{case}");
+            if !next_order(&mut order) {
+                break;
+            }
+        }
+        assert!(refreshed > 0 && refused > 0, "{end:?}");
+    }
+}
+
+/// Makes the next look at the user or at the session fail, while it signs.
+struct FailingLookupKeys {
+    repo: MockRepository,
+    user: bool,
+}
+
+#[async_trait::async_trait]
+impl KeyManager for FailingLookupKeys {
+    async fn sign(&self, payload: &[u8]) -> oidc_exchange_core::error::Result<Vec<u8>> {
+        self.repo.set_user_lookup_fail_mode(self.user);
+        self.repo.set_session_lookup_fail_mode(!self.user).await;
+        UnsignedKeys.sign(payload).await
+    }
+    async fn verify(&self, _: &[u8], _: &[u8]) -> oidc_exchange_core::error::Result<bool> {
+        Ok(true)
+    }
+    async fn public_jwk(&self) -> oidc_exchange_core::error::Result<Value> {
+        Ok(Value::Null)
+    }
+    fn algorithm(&self) -> &str {
+        UnsignedKeys.algorithm()
+    }
+    fn key_id(&self) -> &str {
+        UnsignedKeys.key_id()
+    }
+}
+
+/// A refresh without rotation cannot look at the user or the session again. The
+/// caller gets an error and no access token, and can send the same refresh token
+/// again.
+#[tokio::test]
+async fn a_refresh_without_rotation_that_cannot_look_again_returns_no_token() {
+    for user in [true, false] {
+        let repo = MockRepository::new();
+        let h = Harness::over(config_without_rotation(), repo.clone());
+        let token = sign_in(&h).await.expect("sign in").refresh_token;
+        let token = token.expect("refresh token").into_inner();
+
+        let keys = FailingLookupKeys {
+            repo: repo.clone(),
+            user,
+        };
+        let failing = Harness::with_keys(config_without_rotation(), repo.clone(), Box::new(keys));
+        let result = refresh(&failing, &token).await;
+        assert!(
+            matches!(result, Err(Error::StoreError { .. })),
+            "{result:?}"
+        );
+        assert!(refresh_outcomes(&failing).await.is_empty());
+
+        repo.set_user_lookup_fail_mode(false);
+        repo.set_session_lookup_fail_mode(false).await;
+        refresh(&h, &token).await.expect("refresh again");
     }
 }
 

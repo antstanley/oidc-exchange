@@ -223,7 +223,8 @@ impl AppService {
     /// hash. So a token that was replaced within the grace period still reaches
     /// its session, and a deletion that finds nothing looks for the session
     /// again. Once a deletion has succeeded, no refresh can continue the
-    /// session, because each of them has to replace its live generation.
+    /// session, because each of them has to replace its live generation, or,
+    /// without rotation, to find it again after signing.
     ///
     /// Makes only keyed store calls. `revoke_family` would do the same, but it
     /// scans the whole table on DynamoDB.

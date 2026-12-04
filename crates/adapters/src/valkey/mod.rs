@@ -2956,6 +2956,7 @@ mod tests {
     // Rotation, reuse detection, and counter clamping (task 05)
     // -----------------------------------------------------------------------
 
+    use oidc_exchange_test_utils::refresh_contract;
     use oidc_exchange_test_utils::session_contract::{self, family_chain, fixture_family_id};
     use oidc_exchange_test_utils::user_status_contract;
     use oidc_exchange_test_utils::{revoke_contract, MockRepository};
@@ -2971,6 +2972,21 @@ mod tests {
             .expect("open SQLite");
         let users = crate::sqlite::SqliteRepository::new(pool, TEST_REUSE_RETENTION_SECS);
         user_status_contract::assert_overlapped_sign_in_is_refused(users, create_test_repo().await)
+            .await;
+    }
+
+    /// Users in SQLite, sessions in Valkey.
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn overtaken_refresh_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("users.sqlite3");
+        let pool = crate::sqlite::create_pool(path.to_str().expect("utf8 path"))
+            .await
+            .expect("open SQLite");
+        let users =
+            || crate::sqlite::SqliteRepository::new(pool.clone(), TEST_REUSE_RETENTION_SECS);
+        refresh_contract::assert_overtaken_refresh_is_refused(users, create_test_repo().await)
             .await;
     }
 

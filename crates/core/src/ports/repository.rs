@@ -20,9 +20,10 @@ pub const AUTH_CODE_LOOKBACK_MAX: SignedDuration = SignedDuration::from_hours(1)
 #[async_trait]
 pub trait UserRepository: Send + Sync {
     /// The user as of the most recent write, by any instance. The service looks
-    /// at the user after it has stored a session or an authorization code. A
-    /// stale answer would let either outlive a suspension, and refuse a user
-    /// who has just registered.
+    /// at the user after it has stored a session or an authorization code, or
+    /// signed the access token of a refresh without rotation. A stale answer
+    /// would let any of them outlive a suspension, and refuse a user who has
+    /// just registered.
     async fn get_user_by_id(&self, user_id: &str) -> Result<Option<User>>;
     async fn get_user_by_external_id(
         &self,
@@ -122,6 +123,11 @@ pub trait SessionRepository: Send + Sync {
     /// Return the live session stored under `token_hash`, if any. Retirement
     /// records are not sessions: a retired hash yields `None` here. For callers
     /// that need only liveness.
+    ///
+    /// The answer is as of the most recent write, by any instance: the service
+    /// uses it to find out whether a session ended while it signed the access
+    /// token.
+    ///
     /// The token-hash parameter is `&Secret<String>` rather than `&str` so an
     /// adapter that leaves it out of its span `skip(...)` fails to compile
     /// instead of publishing the session lookup key as a span field; the raw
