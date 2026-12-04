@@ -1807,6 +1807,48 @@ async fn a_redemption_cut_off_after_consuming_the_code_can_be_revoked_but_not_na
     assert!(matches!(again, Err(Error::NotFound { .. })), "{again:?}");
 }
 
+/// A redemption that takes more than a minute from consuming its code to
+/// claiming its marker is refused and removes its own session, because a
+/// revocation no longer looks at a code consumed that long ago. The test holds
+/// the redemption up for real, once its session is stored, so it runs for a
+/// minute.
+#[tokio::test]
+async fn a_redemption_held_up_for_more_than_a_minute_is_refused() {
+    let h = Harness::new(config());
+    let (code, _) = issued_code(&h, &["mcp:read"]).await;
+
+    h.repo.set_step_mode(true);
+    let mut redemption = Box::pin(tokio::task::unconstrained(
+        h.service
+            .oauth_exchange_code(exchange_request(&code, VERIFIER)),
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    while h.repo.get_all_sessions().await.is_empty() {
+        assert!(
+            redemption.as_mut().poll(&mut cx).is_pending(),
+            "the redemption ended before it stored a session"
+        );
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+    let redeemed = loop {
+        if let Poll::Ready(result) = redemption.as_mut().poll(&mut cx) {
+            break result;
+        }
+    };
+    drop(redemption);
+    h.repo.set_step_mode(false);
+
+    assert!(
+        matches!(redeemed, Err(Error::InvalidGrant { .. })),
+        "{redeemed:?}"
+    );
+    assert!(h.repo.get_all_sessions().await.is_empty());
+    assert!(h
+        .events_of(AuditEventType::OauthCodeExchanged)
+        .await
+        .is_empty());
+}
+
 /// The operations that race a redemption in the tests below.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum OperatorCall {

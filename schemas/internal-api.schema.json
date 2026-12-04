@@ -387,7 +387,7 @@
     "/internal/users/{id}/sessions/{sessionId}/scopes": {
       "patch": {
         "operationId": "narrowUserSessionScopes",
-        "description": "Permanently narrow the granted scopes of one oauth_client session; takes effect on the next refresh, or, when the session's authorization code has not been redeemed, when the client redeems it. A body equal to the current scopes is a 200 no-op. 400 (invalid_request) for a first_party session, malformed scopes, more than 64 scopes, or any scope not already granted; 404 for an unknown or soft-deleted user, or an id that names no such session of that user; 409 (conflict) when concurrent rotations or narrowings exhaust the retry budget. Access tokens already issued keep their scopes until they expire.",
+        "description": "Permanently narrow the granted scopes of one oauth_client session; takes effect on the next refresh, or, when the session's authorization code has not been redeemed, when the client redeems it. A body equal to the current scopes is a 200 no-op. 400 (invalid_request) for a first_party session, malformed scopes, more than 64 scopes, or any scope not already granted; 404 for an unknown or soft-deleted user, or an id that names no such session of that user; 409 (conflict) when a concurrent redemption, rotations or narrowings exhaust the retry budget, in which case nothing was narrowed. Access tokens already issued keep their scopes until they expire.",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "sessionId", "in": "path", "required": true, "schema": { "type": "string" } }

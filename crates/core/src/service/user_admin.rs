@@ -29,7 +29,7 @@ const SESSIONS_REVOKED_DETAIL_KEY: &str = "sessions_revoked";
 const SESSION_KIND_DETAIL_KEY: &str = "session_kind";
 
 /// Attempts `admin_narrow_user_session_scopes` makes before reporting
-/// `Conflict` when concurrent rotations or narrowings keep winning the
+/// `Conflict` when concurrent redemptions, rotations or narrowings keep winning the
 /// compare-and-swap.
 pub const MAX_SCOPE_NARROWING_ATTEMPTS: usize = 5;
 
