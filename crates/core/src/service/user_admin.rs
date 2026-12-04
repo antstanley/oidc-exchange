@@ -438,15 +438,19 @@ impl AppService {
         })
     }
 
-    /// Fetch the user (missing id -> `Error::NotFound`), validate any status
-    /// change against the lifecycle in [`UserStatus::can_transition_to`]
-    /// (invalid transition -> `Error::InvalidRequest`), apply the patch via
-    /// `repo.update_user()`, and, when the status *changed* to `Suspended` or
-    /// `Deleted`, cancel the user's unredeemed authorization codes and revoke
-    /// all their sessions (a same-status patch, e.g. `Suspended -> Suspended`,
-    /// does neither). Shared by [`Self::admin_update_user`] and
-    /// [`Self::admin_delete_user`] so both enforce identical transition and
-    /// revocation rules.
+    /// Fetch the user (missing id -> `Error::NotFound`), apply the patch via
+    /// `repo.update_user()`, which refuses a status change that the lifecycle
+    /// does not allow (`Error::InvalidRequest`), and, when the status *changed*
+    /// to `Suspended` or `Deleted`, cancel the user's unredeemed authorization
+    /// codes and revoke all their sessions (a same-status patch, e.g.
+    /// `Suspended -> Suspended`, does neither). Shared by
+    /// [`Self::admin_update_user`] and [`Self::admin_delete_user`] so both
+    /// enforce identical transition and revocation rules.
+    ///
+    /// Another request can change the user between the fetch and the write. The
+    /// version shows whether one did. If so, the status that was replaced is
+    /// unknown, and the codes and sessions are removed in any case: they can
+    /// belong to a reactivation that this suspension has just undone.
     ///
     /// The status is written first, so an error from the cancellation or the
     /// revocation leaves the user suspended or deleted. Repeating a suspension
@@ -467,27 +471,15 @@ impl AppService {
                 detail: format!("user not found: {}", user_id),
             })?;
 
-        if let Some(ref target) = patch.status {
-            if !current.status.can_transition_to(target) {
-                return Err(Error::InvalidRequest {
-                    reason: format!(
-                        "invalid status transition: {:?} -> {:?}",
-                        current.status, target
-                    ),
-                });
-            }
-        }
-
         let user = self.user_repo.update_user(user_id, patch).await?;
 
-        let entered_suspended_or_deleted = match &patch.status {
-            Some(target) => {
-                *target != current.status
-                    && matches!(target, UserStatus::Suspended | UserStatus::Deleted)
-            }
-            None => false,
-        };
-        if entered_suspended_or_deleted {
+        let replaced_current = user.version == current.version + 1;
+        let kept_status = replaced_current && patch.status.as_ref() == Some(&current.status);
+        let suspends_or_deletes = matches!(
+            patch.status,
+            Some(UserStatus::Suspended | UserStatus::Deleted)
+        );
+        if suspends_or_deletes && !kept_status {
             // Codes first (see `cancel_authorization_codes`). If that fails,
             // still revoke the sessions: repeating the request would not.
             let cancelled = self.cancel_authorization_codes(user_id, None).await;

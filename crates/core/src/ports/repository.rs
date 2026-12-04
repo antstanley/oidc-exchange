@@ -26,7 +26,17 @@ pub trait UserRepository: Send + Sync {
         provider: &str,
     ) -> Result<Option<User>>;
     async fn create_user(&self, user: &NewUser) -> Result<User>;
+
+    /// Apply `patch` and return the user as written.
+    ///
+    /// The store reads the user, sets a status with
+    /// [`UserStatus::transition_to`], and writes only if the user is still the
+    /// one it read; otherwise it starts again. So a status is always checked
+    /// against the status it replaces, and a refused patch writes nothing.
+    /// Every write raises [`User::version`] by exactly one.
     async fn update_user(&self, user_id: &str, patch: &UserPatch) -> Result<User>;
+
+    /// Set the status to `Deleted`, as [`Self::update_user`] does.
     async fn delete_user(&self, user_id: &str) -> Result<()>;
     async fn count_by_status(&self) -> Result<HashMap<String, u64>>;
 

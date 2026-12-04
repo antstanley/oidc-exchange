@@ -30,7 +30,11 @@ violation (SQL unique index, DynamoDB transaction cancellation) to this variant 
 can distinguish "already registered" from an infrastructure failure. `update_user` applies
 a patch atomically with respect to concurrent updates using the user's integer `version`:
 the write is conditioned on the version that was read and increments it, so two racing
-patches serialize and neither silently overwrites the other's fields. `delete_user` frees
+patches serialize and neither silently overwrites the other's fields. A status in the patch is
+set with `UserStatus::transition_to` on the user that this write replaces, so a change that the
+[user lifecycle](01-domain-model.md) does not allow is refused with `InvalidRequest` and writes
+nothing. Every write raises `version` by exactly one; the service uses that to see whether another
+request came in between. `delete_user` is `update_user` with the status `Deleted`. It frees
 the `(provider, external_id)` key: after a delete, `get_user_by_external_id` returns
 nothing for that identity and `create_user` succeeds as a new user.
 
