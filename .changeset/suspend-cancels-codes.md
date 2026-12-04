@@ -14,6 +14,6 @@ Suspending a user now cancels these codes too, and so does deleting one. A clien
 
 `POST /internal/oauth/transactions/{txId}/approve` now returns `403 access_denied` if the user is suspended, and `404` if the user has been deleted. The user has to start again from the client once they are active.
 
-If suspending a user fails with a `5xx` error, some of their sessions or codes may be left, and sending the same request again does not remove them. Call `DELETE /internal/users/{id}/sessions` before you reactivate the user.
+If suspending a user fails with a `5xx` error or a `408` timeout, or you get no answer, some of their sessions or codes may be left. Sending the same request again returns `200` but does not remove them. Call `DELETE /internal/users/{id}/sessions` before you reactivate the user.
 
 **Upgrading needs no action.** The fix is complete once every instance runs the new version. With DynamoDB or Valkey, it also does not reach codes that an old instance approved, which expire after `oauth21.auth_code_ttl`.

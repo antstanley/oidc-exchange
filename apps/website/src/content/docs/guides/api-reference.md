@@ -583,8 +583,9 @@ The user cannot sign in, refresh, or approve an OAuth client until they are acti
 does not bring back the old sessions or approvals, so the user has to sign in again. Access tokens
 that were already issued stay valid until they expire.
 
-If suspending a user fails with a `5xx` error, the user may be suspended while some sessions or codes
-are left. Sending the same request again does not remove them. Call
+If suspending a user fails with a `5xx` error or a `408` timeout, or you get no answer, the user may
+be suspended while some sessions or codes are left. Sending the same request again returns `200` but
+does not remove them. Call
 [`DELETE /internal/users/{id}/sessions`](#delete-internalusersidsessions) before you reactivate the
 user.
 
