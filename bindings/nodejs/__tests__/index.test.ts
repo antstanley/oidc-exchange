@@ -122,6 +122,20 @@ describe("OidcExchange", () => {
     expect((await overridden.handleRequest(request("/configured/health"))).status).toBe(404);
   });
 
+  it("limits requests by peerAddress and never by its absence", async () => {
+    const oidc = new OidcExchange({ configString: `${TEST_CONFIG}[rate_limit]\nper_ip = 1` });
+    const post = async (extra: Record<string, unknown>) =>
+      (await oidc.handleRequest(request("/token", { method: "POST", ...extra }))).status;
+
+    expect(await post({ peerAddress: "198.51.100.1" })).toBe(400);
+    expect(await post({ peerAddress: "198.51.100.1" })).toBe(429);
+    expect(await post({ peerAddress: "198.51.100.2" })).toBe(400);
+    for (const peerAddress of [undefined, "not an address"]) {
+      expect(await post({ peerAddress })).toBe(400);
+      expect(await post({ peerAddress })).toBe(400);
+    }
+  });
+
   it("retains deprecated synchronous compatibility", () => {
     const oidc = new OidcExchange({ configString: TEST_CONFIG });
     expect(oidc.handleRequestSync(request("/health")).status).toBe(200);

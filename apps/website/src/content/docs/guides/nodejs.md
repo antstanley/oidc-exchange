@@ -35,7 +35,9 @@ const response = await oidc.handleRequest({
 console.log(response.status); // 200
 ```
 
-`handleRequest` returns a Promise and takes the wire request fields `{ method, rawPath, query?, headers, body?, pathIsRaw }`. Keep the still-percent-encoded path separate from the query; the binding owns decoding and configured base-path stripping. Headers are ordered arrays of `{ name, value }` objects.
+`handleRequest` returns a Promise and takes the wire request fields `{ method, rawPath, query?, headers, body?, pathIsRaw, peerAddress? }`. Keep the still-percent-encoded path separate from the query; the binding owns decoding and configured base-path stripping. Headers are ordered arrays of `{ name, value }` objects.
+
+Set `peerAddress` to the IP address that connected to your server, such as `req.socket.remoteAddress`, to turn on the [rate limits per address](/guides/configuration/#trusted-proxies-and-rate-limiting). Never copy it from a request header, because a client can send any value there. If your server is behind a proxy, list the proxy in `server.trusted_proxies`. Otherwise all its clients share one address.
 
 ### Migrating from 0.2
 
@@ -123,7 +125,9 @@ app.all("/auth/*", async (c) => {
     responseHeaders.append(name, value);
   }
 
-  return new Response(new Uint8Array(response.body), { status: response.status, headers: responseHeaders });
+  // `Response` refuses any body, even an empty one, with a status such as 204.
+  const responseBody = response.body.length > 0 ? new Uint8Array(response.body) : null;
+  return new Response(responseBody, { status: response.status, headers: responseHeaders });
 });
 
 serve({ fetch: app.fetch, port: 3000 });
@@ -144,6 +148,8 @@ const oidc = new OidcExchange({
 });
 const app = Fastify();
 
+// Without this, Fastify parses JSON and plain text itself and the service gets no body.
+app.removeAllContentTypeParsers();
 app.addContentTypeParser("*", { parseAs: "buffer" }, (_req, body, done) => {
   done(null, body);
 });
@@ -202,7 +208,9 @@ async function handler(request: Request) {
   const responseHeaders = new Headers();
   for (const { name, value } of response.headers) responseHeaders.append(name, value);
 
-  return new Response(new Uint8Array(response.body), { status: response.status, headers: responseHeaders });
+  // `Response` refuses any body, even an empty one, with a status such as 204.
+  const responseBody = response.body.length > 0 ? new Uint8Array(response.body) : null;
+  return new Response(responseBody, { status: response.status, headers: responseHeaders });
 }
 
 export const GET = handler;
@@ -269,7 +277,9 @@ export const handle: Handle = async ({ event, resolve }) => {
   const responseHeaders = new Headers();
   for (const { name, value } of response.headers) responseHeaders.append(name, value);
 
-  return new Response(new Uint8Array(response.body), { status: response.status, headers: responseHeaders });
+  // `Response` refuses any body, even an empty one, with a status such as 204.
+  const responseBody = response.body.length > 0 ? new Uint8Array(response.body) : null;
+  return new Response(responseBody, { status: response.status, headers: responseHeaders });
 };
 ```
 
@@ -300,6 +310,8 @@ export const handler = createHandler({
 ```
 
 The handler converts Lambda events to HTTP requests and routes them through oidc-exchange. It converts each response to the format expected by Lambda.
+
+Behind API Gateway and function URLs, the [rate limits per address](/guides/configuration/#trusted-proxies-and-rate-limiting) use the source address that AWS reports. Each running copy of the function counts separately, so also limit requests in API Gateway or AWS WAF. A load balancer reports no address, so the limits per address do not apply there.
 
 You can deploy with AWS Serverless Application Model (SAM), AWS Cloud Development Kit (CDK), Serverless Framework, or Terraform.
 

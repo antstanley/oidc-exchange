@@ -30,6 +30,13 @@ pub const MAX_FORWARDED_CHAIN_ENTRIES: usize = MAX_TRUSTED_PROXY_HOPS;
 #[derive(Clone, Debug)]
 pub struct SuppliedLocation(pub SessionLocation);
 
+/// The address that connected to an in-process embedder, as the embedder or its platform saw it,
+/// carried as a request extension for the same reason as [`SuppliedLocation`]. It stands in for the
+/// socket peer, so `server.trusted_proxies` applies to it. It is not a `ConnectInfo`, because that
+/// would turn on the admin routes' lockout.
+#[derive(Clone, Copy, Debug)]
+pub struct SuppliedPeer(pub IpAddr);
+
 /// Request-scoped audit metadata with server-established address provenance.
 #[derive(Clone, Debug)]
 pub struct AuditContext {
@@ -48,7 +55,8 @@ impl AuditContext {
 }
 
 /// Builds a context from an optional observed peer. Lambda can provide its platform
-/// request-context address and FFI deliberately passes `None`.
+/// request-context address. An embedder has no socket, so it passes `None` here and supplies its
+/// peer, if it has one, as a [`SuppliedPeer`] extension.
 pub fn audit_context_from_request<B>(
     request: &Request<B>,
     peer: Option<SocketAddr>,
@@ -76,7 +84,10 @@ pub fn audit_context_with_location<B>(
 ) -> AuditContext {
     let forwarded = bounded_header(request, "x-forwarded-for", MAX_FORWARDED_HEADER_LEN);
     let peer = lambda_platform_source_ip(request).or(peer);
-    let peer_ip = peer.map(|peer| peer.ip());
+    let supplied = request.extensions().get::<SuppliedPeer>();
+    let peer_ip = supplied
+        .map(|SuppliedPeer(address)| *address)
+        .or(peer.map(|peer| peer.ip()));
     let mut client_addr = resolve_client_addr(peer_ip, forwarded.as_deref(), trusted, hops);
     let mut location = None;
 
@@ -360,6 +371,26 @@ mod tests {
         let context =
             audit_context_with_location(&request, None, &[], 1, &SessionLocationConfig::default());
         assert_eq!(context.location, Some(supplied));
+    }
+
+    #[test]
+    fn embedder_supplied_peer_is_used_and_trusted_proxies_apply_to_it() {
+        let resolve = |supplied: Option<&str>| {
+            let mut request = located_request(&[("x-forwarded-for", "203.0.113.4")]);
+            if let Some(address) = supplied {
+                request.extensions_mut().insert(SuppliedPeer(ip(address)));
+            }
+            audit_context_from_request(&request, None, &trusted(), 1).client_addr
+        };
+        assert_eq!(resolve(None), ClientAddr::Unknown);
+        assert_eq!(
+            resolve(Some("198.51.100.9")),
+            ClientAddr::Peer(ip("198.51.100.9"))
+        );
+        assert_eq!(
+            resolve(Some("10.0.0.9")),
+            ClientAddr::Forwarded(ip("203.0.113.4"))
+        );
     }
 
     #[test]

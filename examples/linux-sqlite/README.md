@@ -79,4 +79,4 @@ rm -rf data/ lmdb/ keys/
 
 ## Further reading
 
-See [docs/integration/linux-sqlite.md](../../docs/integration/linux-sqlite.md) for a deeper walkthrough.
+See the [Linux + SQLite deployment guide](https://oidc-exchange.iamstan.dev/deployment/linux-sqlite/) for a deeper walkthrough.

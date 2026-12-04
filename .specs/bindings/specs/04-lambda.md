@@ -50,6 +50,11 @@ that an ALB requires.
   used as they are, because a load balancer does not. Headers become ordered pairs that preserve
   multi-value entries, and v2 `cookies` become `cookie` headers. The adapter strips no path and
   deduplicates no headers; the shared normaliser does that.
+- **Caller address** — `peerAddress` is the source address the platform reports:
+  `requestContext.http.sourceIp` for v2 and `requestContext.identity.sourceIp` for v1. A value that
+  is empty or not a string is left out. An ALB event carries no such field, only the
+  `X-Forwarded-For` header, so `fromAlbEvent` sets none and the per-address rate limits do not
+  apply. The native binary on Lambda does the same.
 - **Helpers** — `decodeBody(body, isBase64Encoded, limit)` decodes base64 or UTF-8 and throws
   `BodyTooLargeError` when the body is above the limit.
 
@@ -63,10 +68,10 @@ Built with `tsc` to `dist/` (JS + `.d.ts`). Depends on `@oidc-exchange/node`;
 All vitest, and all cover the three event shapes:
 
 - `__tests__/adapters.test.ts` — event detection and translation (paths, query strings, headers,
-  cookies, base64 bodies).
+  cookies, base64 bodies, caller addresses).
 - `__tests__/response.test.ts` — response headers, cookies, and text and binary bodies.
-- `__tests__/handler.test.ts` — `createHandler` over the real native addon: a JSON response, and
-  the `413` for an oversized body.
+- `__tests__/handler.test.ts` — `createHandler` over the real native addon: a JSON response,
+  the `413` for an oversized body, and a per-address limit that refuses one address and not another.
 
 ## Assumptions and open questions
 
@@ -89,6 +94,10 @@ All vitest, and all cover the three event shapes:
   Gateway REST API decodes a base64 body only when its `binaryMediaTypes` match the first media
   type in the request's `Accept` header, and by default it has none, so encoding every body sent
   base64 text to clients.
+- *The caller address comes from the platform, never a header.* **API Gateway and function URLs
+  report who connected to them, and a client cannot forge that.** Behind CloudFront or another proxy
+  that is the proxy, so `server.trusted_proxies` and `server.trusted_proxy_hops` apply as they do
+  everywhere else.
 
 ### Open questions
 

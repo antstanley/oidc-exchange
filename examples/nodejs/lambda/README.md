@@ -42,7 +42,7 @@ The handler also accepts events from API Gateway REST APIs, Lambda function URLs
 
 ## Before production
 
-- The Lambda package does not see client addresses, so the per-address limits under `[rate_limit]` have no effect. Limit requests in API Gateway or AWS WAF.
+- Each running copy of the function counts requests separately for the limits under `[rate_limit]`. Also limit requests in API Gateway or AWS WAF.
 - `registration.mode = "open"` in `config.toml` lets anyone with a Google account register.
 - Audit events are discarded. Set an adapter under `[audit]` to keep them.
 

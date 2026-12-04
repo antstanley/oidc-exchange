@@ -234,19 +234,30 @@ service retains its configured limiter separately for provider and subject enfor
 
 Applied to the router, outermost first:
 
-1. **Request ID** (`middleware/request_id.rs`) — reuses an inbound `X-Request-Id` only when
+1. **Outer catch-panic** (tower `CatchPanicLayer`, `middleware/error_handler.rs`) — wraps
+   everything below, so a panic in any layer becomes
+   `500 {"error":"server_error","error_description":"internal server error"}` instead of a dropped
+   connection or an unwind into an embedding host. A response it produces carries no `x-request-id`,
+   which is why the stack has an inner guard as well.
+2. **Base-path strip** (`middleware/base_path.rs`) — removes `server.base_path` at a path-segment
+   boundary before the router picks a route. `base_path` is normalised at config load, so the
+   middleware never sees `""` or `"/"`.
+3. **Request ID** (`middleware/request_id.rs`) — reuses an inbound `X-Request-Id` only when
    it is a plausible correlation identifier: non-empty, at most 128 bytes, and drawn from
    `[A-Za-z0-9_-]`. Anything else is discarded and a fresh UUIDv4 generated instead; the
    request is never failed over a malformed correlation header, and the rejected value is
    never logged. Opens a request span carrying `request_id` and echoes the response header.
-2. **Request timeout** — bounds the rest of the stack and handler at
-   `server.request_timeout` (default `30s`) and returns `408`.
-3. **Audit context / client address** (`middleware/audit_context.rs`) — resolves `ClientAddr`.
+4. **Request timeout** — bounds the rest of the stack and handler at
+   `server.request_timeout` (default `30s`) and returns `408`. It sits inside the request-id layer,
+   so a timeout response still carries the request id.
+5. **Audit context / client address** (`middleware/audit_context.rs`) — resolves `ClientAddr`.
    Under hyper, `ConnectInfo` supplies a `Peer`; Lambda uses the platform request-context
-   source IP; FFI has no peer and records `Unknown`. When the observed peer is in
-   `server.trusted_proxies`, the `X-Forwarded-For` entry `server.trusted_proxy_hops` from the
+   source IP; an embedded runtime uses the peer address its host passed, or `Unknown` without one.
+   When the observed peer is in `server.trusted_proxies`, the `X-Forwarded-For` entry `server.trusted_proxy_hops` from the
    right is parsed as `Forwarded`. Otherwise the peer remains authoritative. User-Agent and
-   device-id values are truncated to 256 characters.
+   `X-Device-Id` values are truncated to 256 characters. The result is an `AuditContext` request
+   extension, which the handlers pass into the core requests: new sessions record the address,
+   user agent, device id, and location, and audit events the address and user agent.
 
    When `session.location` names headers, the middleware reads them only if the request's peer is in
    `server.trusted_proxies`, or `session.location.trust_headers_from_any_peer = true`. Header values are
@@ -257,7 +268,11 @@ Applied to the router, outermost first:
    `trust_headers_from_any_peer`; otherwise the existing `Peer`/`Forwarded` resolution stands. Absent,
    empty, or unparseable headers yield no location and leave address resolution unchanged. With no
    header named (the default) the middleware does nothing new.
-4. **Catch panic** — renders a safe `500` response.
+6. **Inner catch-panic** (same layer as the outer one) — sits near the handler, so the `500` for a
+   handler panic still passes back out through the request-id layer and carries `x-request-id`.
+7. **Body limit** (`axum::extract::DefaultBodyLimit`) — answers `413` when a handler reads a body
+   above `server.max_request_body_bytes`. Every embedded runtime enforces the same number
+   before routing, so one configured value bounds every runtime shape.
 
 Public routes additionally use, in route-layer execution order, the per-IP throttle, access
 log, and concurrency guard. The throttle runs before handler/provider work; only `Peer`,
@@ -455,42 +470,3 @@ These mappings govern direct responses only. Errors delivered to a client by red
 - Telemetry exporters `otlp`/`xray` are accepted in config but currently fall back to JSON
   logging; the tower OTEL HTTP-span layer is not yet wired. See
   [07-telemetry-and-audit.md](07-telemetry-and-audit.md).
-
-
-## Runtime parity update
-
-Applied to the router (`routes/mod.rs`), outermost first:
-
-1. **Outer catch-panic** (`middleware/error_handler.rs`, tower `CatchPanicLayer`) — wraps
-   the base-path service and everything inside it, so a panic in any layer becomes
-   `500 {"error":"server_error","error_description":"internal server error"}` instead of a
-   dropped connection or an unwind into an embedding host. It is the outermost guard, not a
-   move of the inner one: moving the single guard outward would cost a caught handler panic
-   its `x-request-id`, so the stack carries two.
-2. **Base-path strip** (`middleware/base_path.rs`) — strip `server.base_path` at a
-   path-segment boundary before the routing decision. `base_path` is normalised at config
-   load, so the middleware never sees `""` or `"/"`, and no assertion runs on a request path.
-3. **Request ID** (`middleware/request_id.rs`) — reuse `X-Request-Id` or generate a UUIDv4;
-   open a per-request `info_span` carrying `request_id` so all downstream logs — including
-   the `server_error` detail log — inherit it; echo in the response header.
-4. **Request timeout** (`tower_http::timeout::TimeoutLayer`) — abort any request that runs
-   longer than `server.request_timeout` (default `30s`) and respond `408`. Sits inside the
-   request-id layer, so a timeout response still carries the request id, and outside the
-   rest of the stack, so the bound covers the remaining middleware and the handler.
-5. **Body limit** (`axum::extract::DefaultBodyLimit`) — reject a request body above
-   `server.max_request_body_bytes` with `413`. Embedded hosts enforce the same number before
-   they buffer, so one configured value bounds all five runtime shapes.
-6. **Audit context** (`middleware/audit_context.rs`) — extract `X-Forwarded-For`,
-   `User-Agent`, `X-Device-Id` into an `AuditContext` request extension, which the `/token`
-   and `/revoke` handlers pass into the core request structs so the stored session records
-   `ip_address`/`user_agent`/`device_id` (and, when `[session.location]` is configured, `location`) and audit events record `ip_address`/`user_agent`.
-7. **Inner catch-panic** (`middleware/error_handler.rs`, tower `CatchPanicLayer`) — nearest
-   the handler, so a caught handler panic still passes back out through the request-id layer
-   and its response carries `x-request-id`.
-
-Internal routes mount only when `internal_api.enabled = true` and the role is `admin` or
-`all`; with the flag false no internal routes are mounted regardless of role. When mounted,
-they additionally pass through **internal auth** (`middleware/internal_auth.rs`):
-`Authorization: Bearer <secret>` compared to `internal_api.shared_secret` in constant time
-(`subtle`); missing/wrong → `401`. A missing or empty secret is rejected at startup, never
-discovered at request time.

@@ -607,6 +607,25 @@ The server uses the connection peer as the client address by default. It reads
 address `forwarded`; direct peers are `peer`. A forwarding header from any other peer is
 client-asserted and is never used as a rate-limit key or authorization input.
 
+Where the peer address comes from depends on how you run the service:
+
+| How you run it | Peer address |
+|---|---|
+| Server binary or container | The TCP connection |
+| AWS Lambda behind API Gateway or a function URL (native binary or `@oidc-exchange/lambda`) | The source address that AWS reports |
+| AWS Lambda behind an Application Load Balancer | None |
+| `@oidc-exchange/node` | The `peerAddress` you pass with each request, or none |
+| Python package | None |
+
+Without a peer address, the service ignores `X-Forwarded-For`, and the limits per address do not
+apply. Limit requests in front of the service instead.
+
+On Lambda, the source address is whatever connected to AWS. If that is CloudFront or another proxy,
+all its clients share one address until you list the proxy in `trusted_proxies`. With CloudFront in
+front of API Gateway, also set `trusted_proxy_hops = 2`, because API Gateway adds CloudFront's own
+address as the last entry. Check the `X-Forwarded-For` header your function receives first, and make
+sure clients can reach the function only through your proxy.
+
 Each address has two budgets per `window`:
 
 - `per_ip` counts every request to `/token`, `/revoke`, `/nonce`, `/authorize`, and `/callback`.
@@ -617,15 +636,15 @@ Each address has two budgets per `window`:
 If your application's backend calls the service for its users, all of them share the backend's
 address and both budgets. A few failed requests could then block sign-in and token refresh for
 everyone until the window ends. Raise both values to suit your traffic, or set
-`per_ip_failures = 0` and limit failed sign-ins in your application.
+`per_ip_failures = 0` and limit failed sign-ins in your application. Setting `per_ip = 0` as well
+turns off both limits per address.
 
 ## Session location
 
 `GET /internal/users/{id}/sessions` lists a user's live sessions (one per refresh-token family,
 newest first, at most 50) with an opaque stable `id` and an optional `location`
-(`city`, `region`, `country`). The service records whatever location its caller supplies; the
-HTTP server fills it from the request headers named under `[session.location]`. Nothing is
-read by default, and no provider name appears in the code: header names are configuration.
+(`city`, `region`, `country`). The service fills it from the request headers named under
+`[session.location]`. Nothing is read by default, and no provider name appears in the code: header names are configuration.
 Values are percent-decoded, stripped of control characters, trimmed, and capped at 80
 characters per part.
 
@@ -641,9 +660,8 @@ or overwrite any client-supplied copies. An address accepted this way is recorde
 `asserted` and is never a rate-limit key. The setting is rejected at load when no header is
 named.
 
-The `[session.location]` mapping applies only to the HTTP server, including the native binary on
-Lambda. The Node.js, Python, and `@oidc-exchange/lambda` bindings have no transport peer to
-vouch for headers, so they never apply it and record no session location.
+Where the service has no peer address (see the table above), only `trust_headers_from_any_peer`
+makes it read these headers.
 
 The shipped in-process limiter is per process. Use an API gateway, WAF, or other edge control
 for a global limit across replicas or Lambda execution environments.

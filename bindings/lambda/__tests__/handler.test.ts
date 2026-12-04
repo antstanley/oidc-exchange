@@ -8,13 +8,11 @@ import { createHandler } from "../src/index";
 
 const MAX_BODY_BYTES = 32;
 const directory = mkdtempSync(join(tmpdir(), "oidc-lambda-"));
+const keyPath = join(directory, "key.pem");
 let handler: ReturnType<typeof createHandler>;
 
-beforeAll(() => {
-  const keyPath = join(directory, "key.pem");
-  const { privateKey } = generateKeyPairSync("ed25519");
-  writeFileSync(keyPath, privateKey.export({ type: "pkcs8", format: "pem" }));
-  handler = createHandler({
+const newHandler = (extraConfig = "") =>
+  createHandler({
     basePath: "/auth",
     configString: `
 [server]
@@ -36,8 +34,14 @@ kid = "test-key-1"
 adapter = "noop"
 [telemetry]
 enabled = false
+${extraConfig}
 `,
   });
+
+beforeAll(() => {
+  const { privateKey } = generateKeyPairSync("ed25519");
+  writeFileSync(keyPath, privateKey.export({ type: "pkcs8", format: "pem" }));
+  handler = newHandler();
 });
 
 afterAll(() => rmSync(directory, { recursive: true, force: true }));
@@ -102,5 +106,53 @@ describe.each([
       body: "",
       isBase64Encoded: false,
     });
+  });
+});
+
+describe("per-address rate limits", () => {
+  const send = async (handle: typeof handler, event: object) =>
+    ((await handle(event as APIGatewayProxyEventV2, {} as Context)) as { statusCode: number })
+      .statusCode;
+
+  it.each([
+    [
+      "API Gateway v2",
+      (sourceIp: string) => ({
+        ...v2("POST", "/auth/token"),
+        requestContext: { http: { method: "POST", path: "/auth/token", sourceIp } },
+      }),
+    ],
+    [
+      "API Gateway v1",
+      (sourceIp: string) => ({
+        ...v1("POST", "/auth/token"),
+        requestContext: { identity: { sourceIp } },
+      }),
+    ],
+  ])("refuse only the address that spent its budget for %s", async (_name, from) => {
+    const limited = newHandler("[rate_limit]\nper_ip = 1");
+
+    expect(await send(limited, from("198.51.100.1"))).toBe(400);
+    expect(await send(limited, from("198.51.100.1"))).toBe(429);
+    expect(await send(limited, from("198.51.100.2"))).toBe(400);
+  });
+
+  it("do not apply behind a load balancer, which sends no source address", async () => {
+    const limited = newHandler("[rate_limit]\nper_ip = 1");
+    const event = { ...alb("POST", "/auth/token"), headers: { "x-forwarded-for": "198.51.100.1" } };
+
+    expect(await send(limited, event)).toBe(400);
+    expect(await send(limited, event)).toBe(400);
+  });
+
+  it("do not apply to an event whose source address is not a string, which is still served", async () => {
+    const limited = newHandler("[rate_limit]\nper_ip = 1");
+    const event = {
+      ...v2("POST", "/auth/token"),
+      requestContext: { http: { method: "POST", path: "/auth/token", sourceIp: 3232235777 } },
+    };
+
+    expect(await send(limited, event)).toBe(400);
+    expect(await send(limited, event)).toBe(400);
   });
 });

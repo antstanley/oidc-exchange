@@ -79,4 +79,4 @@ This example shows how to run **oidc-exchange** on a Linux host with PostgreSQL 
 
 ## Further reading
 
-See [docs/integration/linux-postgres.md](../../docs/integration/linux-postgres.md) for a full integration guide.
+See the [Linux + PostgreSQL deployment guide](https://oidc-exchange.iamstan.dev/deployment/linux-postgres/) for a full integration guide.

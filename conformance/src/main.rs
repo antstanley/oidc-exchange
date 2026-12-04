@@ -57,6 +57,7 @@ fn run_ffi(exchange: &OidcExchange, input: Input) -> Value {
                 path_is_raw: input.path_is_raw,
             },
             location: None,
+            peer_address: None,
         })
         .expect("production FFI request failed");
     output(input.id, response.status, &response.body)

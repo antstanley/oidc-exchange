@@ -55,4 +55,4 @@ Generic container deployment with Docker Compose (for local development) and Kub
 
 ## Further Reading
 
-See [docs/integration/container.md](../../docs/integration/container.md) for detailed integration guidance.
+See the [container deployment guide](https://oidc-exchange.iamstan.dev/deployment/container/) for detailed integration guidance.

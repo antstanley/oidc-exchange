@@ -22,6 +22,7 @@ pub struct HttpRequest {
     pub headers: Vec<HeaderEntry>,
     pub body: Option<Buffer>,
     pub path_is_raw: bool,
+    pub peer_address: Option<String>,
 }
 
 #[napi(object)]
@@ -146,6 +147,7 @@ fn request_to_wire(request: HttpRequest) -> WireRequest {
             path_is_raw: request.path_is_raw,
         },
         location: None,
+        peer_address: request.peer_address,
     }
 }
 

@@ -66,10 +66,14 @@ pub struct WireRequest {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub hints: TransportHints,
-    /// Embedder-supplied session location for token exchanges. `None` records
-    /// no location: the FFI audit-context layer has no transport peer, so the
-    /// `[session.location]` header mapping is never applied here.
+    /// Embedder-supplied session location for token exchanges. It takes precedence over the
+    /// `[session.location]` header mapping.
     pub location: Option<WireLocation>,
+    /// IP address that connected to the embedder, as the embedder or its platform saw it. Never copy
+    /// it from a request header, because a client can set those. It stands in for the socket peer,
+    /// so `server.trusted_proxies` applies to it. `None`, or a value that is not an IP address,
+    /// leaves the client address unknown, and the per-address rate limits are then not applied.
+    pub peer_address: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,6 +318,23 @@ impl OidcExchange {
                 oidc_exchange::middleware::audit_context::SuppliedLocation(location),
             );
         }
+        if let Some(address) = request.peer_address {
+            match address.parse::<std::net::IpAddr>() {
+                // Node reports IPv4 clients of a dual-stack socket as `::ffff:192.0.2.1`, which no
+                // IPv4 range in `trusted_proxies` would match.
+                Ok(address) => {
+                    built.extensions_mut().insert(
+                        oidc_exchange::middleware::audit_context::SuppliedPeer(
+                            address.to_canonical(),
+                        ),
+                    );
+                }
+                Err(_) => tracing::warn!(
+                    "invalid peer address ignored at FFI boundary; per-address rate limits do not \
+                     apply to this request"
+                ),
+            }
+        }
         #[cfg(feature = "conformance")]
         built
             .extensions_mut()
@@ -402,6 +423,7 @@ impl OidcExchange {
             body,
             hints: TransportHints { path_is_raw: false },
             location: None,
+            peer_address: None,
         }))
     }
 }
@@ -575,6 +597,7 @@ mod tests {
             body: SUBJECT.as_bytes().to_vec(),
             hints: TransportHints { path_is_raw: true },
             location: None,
+            peer_address: None,
         }
     }
 

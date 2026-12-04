@@ -13,6 +13,12 @@ export interface HttpRequest {
   body?: Buffer;
   /** True only when rawPath came from a host-provided raw request target. */
   pathIsRaw: boolean;
+  /**
+   * IP address that connected to your server, such as `socket.remoteAddress`. Never copy it from a
+   * request header, because a client can set those. The service applies `server.trusted_proxies` to
+   * it. Without it, or if it is not an IP address, the per-address rate limits do not apply.
+   */
+  peerAddress?: string;
 }
 
 export interface HttpResponse {
