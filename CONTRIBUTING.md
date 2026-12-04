@@ -531,6 +531,7 @@ The `examples/aws-web/` directory contains a complete demo application (SvelteKi
 2. Generate a local signing key:
 
    ```bash
+   mkdir -p keys
    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out keys/dev.pem
    ```
 

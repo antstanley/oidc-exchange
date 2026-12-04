@@ -45,6 +45,8 @@ Export the public key from your current signing key as well—you will need this
 openssl pkey -in keys/old.pem -pubout -out keys/old.pub.pem
 ```
 
+If your current key is Ed25519 and you are on macOS, run this command with OpenSSL 3 or later, for example from `brew install openssl`. The built-in `openssl` cannot read Ed25519 keys: it fails with `unsupported algorithm` and leaves an empty `keys/old.pub.pem`.
+
 ### AWS KMS
 
 Create a new P-384 signing key in AWS KMS and save its public key as a PEM file:

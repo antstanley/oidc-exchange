@@ -213,6 +213,7 @@ Prefix with a type when it helps clarity: `fix:`, `feat:`, `refactor:`, `test:`,
 2. Generate a local signing key:
 
    ```bash
+   mkdir -p keys
    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out keys/dev.pem
    ```
 
