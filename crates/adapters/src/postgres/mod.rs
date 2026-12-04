@@ -2413,6 +2413,14 @@ mod tests {
         user_status_contract::assert_overlapped_suspension_revokes_sessions(repo, sessions).await;
     }
 
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn overlapped_sign_in_is_refused() {
+        let repo = create_isolated_schema_repo("oidc_adapter_test_overlapped_sign_in").await;
+        let sessions = PostgresRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
+        user_status_contract::assert_overlapped_sign_in_is_refused(repo, sessions).await;
+    }
+
     /// Negative-space: when every attempt's version-conditioned write loses the race (the
     /// row's `version` "keeps changing" out from under it), `retry_on_version_conflict`
     /// must exhaust `UPDATE_MAX_ATTEMPTS` and return `Error::Conflict` — not loop unbounded

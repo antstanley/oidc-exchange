@@ -2037,6 +2037,7 @@ mod single_use_tests {
     use super::*;
     use oidc_exchange_core::time::SignedDuration;
     use oidc_exchange_test_utils::session_contract::{self, family_chain, fixture_family_id};
+    use oidc_exchange_test_utils::user_status_contract;
     use oidc_exchange_test_utils::{revoke_contract, MockRepository};
     use tempfile::TempDir;
 
@@ -2094,6 +2095,19 @@ mod single_use_tests {
         )
         .expect("open LMDB environment");
         TestRepo { repo, _dir: dir }
+    }
+
+    /// Users in SQLite, sessions in LMDB.
+    #[tokio::test]
+    async fn overlapped_sign_in_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("users.sqlite3");
+        let pool = crate::sqlite::create_pool(path.to_str().expect("utf8 path"))
+            .await
+            .expect("open SQLite");
+        let users = crate::sqlite::SqliteRepository::new(pool, TEST_REUSE_RETENTION_SECS);
+        let TestRepo { repo, _dir } = create_test_repo().await;
+        user_status_contract::assert_overlapped_sign_in_is_refused(users, repo).await;
     }
 
     /// Store one distinct, already-expired session, returning the store

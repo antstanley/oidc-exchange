@@ -433,7 +433,39 @@ impl AppService {
             response.expires_in
         );
 
-        // 10. The terminal success audit is emitted by the `exchange`
+        // 10. Look at the user again. A suspension or deletion writes the
+        // status and then revokes the user's sessions, and may have done both
+        // between steps 4 and 8. Now that the session is stored, either that
+        // revocation finds it, or this finds the new status. Nobody has the
+        // refresh token yet, so revoking the one generation is enough.
+        //
+        // This comes after signing, so that no token is returned that was
+        // signed after the user was suspended. A user who was suspended and is
+        // active again may go on, because a new sign-in would succeed too.
+        let current = self.user_repo.get_user_by_id(&user.id).await;
+        if !matches!(&current, Ok(Some(user)) if user.status == UserStatus::Active) {
+            // `false` means that the suspension has removed the session
+            // already.
+            self.session_repo
+                .revoke_session(&session.refresh_token_hash)
+                .await?;
+            return Err(match current? {
+                Some(user) if user.status == UserStatus::Suspended => {
+                    ExchangeFlowError::from(Error::UserSuspended { user_id: user.id })
+                }
+                // A later sign-in no longer finds a deleted user, and gets this
+                // error unless it may register a new one. This one does not
+                // register anybody.
+                _ => ExchangeFlowError::Attributed {
+                    error: Error::AccessDenied {
+                        reason: "the user was deleted during the sign-in".to_string(),
+                    },
+                    actor: user.id,
+                },
+            });
+        }
+
+        // 11. The terminal success audit is emitted by the `exchange`
         // wrapper, through the mandatory (durability-governed) path.
         Ok(ExchangeSuccess {
             refresh_token_hash: session.refresh_token_hash.clone(),

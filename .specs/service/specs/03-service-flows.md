@@ -22,7 +22,8 @@ as authentication outcomes; instead of returning silently, the flow records one 
 `StoreError` audit event for them — `Error` severity, outcome `failure`/`store_error`,
 `detail.store_detail` carrying the store's diagnostic — through best-effort `emit_audit`,
 whose own failure is discarded so the original `StoreError` always reaches the caller.
-Success is emitted after storing the session and signing the access token; under
+Success is emitted after storing the session, signing the access token and looking at the user
+again; under
 `audit.durability = "enforce"`, a failed terminal emit revokes that just-stored session
 before returning the error. Principal creation is a separate state-change event, so a
 losing JIT-registration racer emits none.
@@ -112,7 +113,19 @@ losing JIT-registration racer emits none.
    `[oauth21.resources.*]` URI.
 7. **Sign access token** — `build_access_token(&user, &session, &[])` (below): the token is
    minted for `[token].audience` with `sid = session.family_id`.
-8. **Respond** — `TokenResponse { access_token, refresh_token: Some(opaque), token_type:
+8. **Look at the user again** — `get_user_by_id(user.id)`. The user may have been suspended or
+   deleted since step 4, too early for that to revoke the session of step 6 (see
+   [*A sign-in at the same moment*](#revoking-or-narrowing-a-session-before-its-code-is-redeemed)).
+   If they are not `Active`, remove the session with `revoke_session` and refuse:
+   - **Suspended** → `UserSuspended`, as in step 4.
+   - **Deleted** (or missing) → `AccessDenied` (audited `RegistrationDenied`, naming the user id),
+     which is what step 4 answers to the identity of a deleted user when it may not register.
+     This sign-in does not register it, whatever `registration.mode` is.
+
+   If the lookup fails, the session is removed too and the `StoreError` is returned. If
+   `revoke_session` fails, its `StoreError` is returned. It does not fail when the suspension
+   has removed the session already: it returns `false` then.
+9. **Respond** — `TokenResponse { access_token, refresh_token: Some(opaque), token_type:
    "Bearer", expires_in, scope: None }` (`scope` omitted on serialization).
 
 `ExchangeRequest` carries the client context (`ip_address`, `user_agent`, `device_id`)
@@ -389,6 +402,7 @@ The callers revoke stored sessions **after** this call, which finds the sessions
 **Suspending or deleting a user** also ends what the user approved before, so `apply_validated_patch` makes the same two steps once it has written the status: `cancel_authorization_codes(user_id, None)`, then `revoke_all_user_sessions(user_id)`. A redemption that was already running when the user was suspended therefore opens no session that could be refreshed after a reactivation.
 
 - *An approval at the same moment* may store its code after the suspension has listed the codes. `/approve` therefore looks at the user after it has stored the code. Either the suspension finds the code, or `/approve` finds the suspension and does not release the code. So a code that `/approve` released before the user was reactivated cannot be redeemed afterwards. A consent page that is still open can be approved after the reactivation, because that is a new approval.
+- *A sign-in at the same moment* (`exchange`) may have found the user `Active` and store its session after the suspension has revoked the others. It therefore looks at the user again once the session is stored and the access token is signed. The suspension writes the status and then revokes; the sign-in stores the session and then reads the status. So either the suspension finds the session, or the sign-in finds the suspension, removes its session and returns no tokens. This needs only that each store's reads return its latest write, so users and sessions may be in different stores. If the user is suspended and active again by then, the sign-in succeeds, and its session is kept unless the suspension had found it. If the session could not be removed, or the request was cut off before that, the session stays until it expires or is revoked, and can appear in the session list. Nobody can use it, because its refresh token was never returned.
 - *If a step fails,* the caller gets the error and the user stays suspended or deleted. The sessions are revoked even when cancelling the codes failed. A request that is cut off after the status was written, by `server.request_timeout` (`408`) or a closed connection, may have done neither step. Repeating the suspension succeeds but does neither step again, because the status no longer changes. `DELETE /internal/users/{id}/sessions` does both, also for a suspended user, and can be repeated. After a deletion nothing needs to be done: a deleted user's codes and sessions are refused for good, and are removed when they expire.
 
 **`find_scope_holder(user_id, session_id)`** finds what a narrowing has to write to:
@@ -760,6 +774,8 @@ moment: when the redemption stores its session between the two steps that each s
 - *The redemption limits itself to one minute.* **The limit is a constant that the redemption enforces, not the revoking process's `server.request_timeout`.** The process that serves `/token` and the one that serves `/internal` can be configured differently, and a suspended process can continue a request long after any timeout.
 - *Suspension and deletion cancel codes.* **They use the same cancellation as a revocation, on one shared path.** That redemption and refresh refuse a suspended user is not enough, because the user may be reactivated. Deletion is final and would only leave unused records behind, but treating it differently would be more code.
 - *A suspension cleans up once, when the status changes.* **Reactivation does not clean up again.** Doing so would also catch what a failed suspension left behind, but two reactivations at the same moment could then end a session that the user opened after the first.
+- *A sign-in reads the user a second time.* **The check is a read after the session is stored, not a condition on storing it.** A condition would save the read, but it needs users and sessions in one store, and on DynamoDB a permission that existing deployments may not have granted. The read comes after signing, so that a slow signature does not produce a token for a user who was suspended meanwhile.
+- *A sign-in may outlast a suspension that is already over.* **If the second read says `Active`, the sign-in succeeds, even if the user was suspended in between.** The person could sign in again at that moment, and nothing was handed out before the suspension, unlike an approved code. The version would not tell either: changing a user's claims raises it too.
 - *The version shows whether a suspension was a repeat.* **`update_user` does not return the status it replaced.** If the version went up by one, the write replaced the user that the service had loaded, and the service knows their status. If it went up by more, a reactivation may have come in between, and the suspension cleans up without knowing. If none did, there is nothing to remove, except what an earlier suspension failed to remove.
 
 ### Open questions

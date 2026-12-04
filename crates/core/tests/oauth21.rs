@@ -17,13 +17,15 @@ use oidc_exchange_core::config::{Config, RawConfig};
 use oidc_exchange_core::domain::{
     is_valid_session_id, oauth21_digest, session_id_for_family, AccessTokenClaims, AuditEvent,
     AuditEventType, AuditFailure, AuditOutcome, AuditSeverity, AuthCodeConsumeResult,
-    AuthTransactionState, IdentityClaims, NarrowSessionScopesRequest, NewUser, OAuthApproveRequest,
-    OAuthApproveResponse, OAuthDenyError, OAuthDenyRequest, OperatorAuthMechanism,
-    OperatorPrincipal, SessionKind, TokenResponse, User, UserPatch, UserStatus,
+    AuthTransactionState, ClientAddr, IdentityClaims, NarrowSessionScopesRequest, NewUser,
+    OAuthApproveRequest, OAuthApproveResponse, OAuthDenyError, OAuthDenyRequest,
+    OperatorAuthMechanism, OperatorPrincipal, SessionKind, TokenResponse, User, UserPatch,
+    UserStatus,
 };
 use oidc_exchange_core::error::Error;
 use oidc_exchange_core::ports::{IdentityProvider, KeyManager, SessionRepository, UserRepository};
 use oidc_exchange_core::secret::Secret;
+use oidc_exchange_core::service::exchange::{ExchangeCredential, ExchangeRequest};
 use oidc_exchange_core::service::oauth21::{
     code_redemption_marker_key, parse_query, AuthorizeOutcome, AuthorizeRequest, CallbackOutcome,
     CallbackRequest, ConsentRedirect, OAuthCodeExchangeRequest,
@@ -2546,6 +2548,226 @@ async fn no_order_lets_a_refresh_outlive_a_sign_out() {
             assert!(none > 0 && one > 0, "{orders_by_refreshes:?}");
             assert_eq!(two > 0, !reuse, "{orders_by_refreshes:?}");
         }
+    }
+}
+
+/// A `/token` sign-in of a registered user.
+async fn sign_in(h: &Harness) -> oidc_exchange_core::error::Result<TokenResponse> {
+    h.service
+        .exchange(ExchangeRequest {
+            credential: ExchangeCredential::AuthorizationCode {
+                code: "upstream-code".to_string(),
+                redirect_uri: "https://app.example.com/callback".to_string(),
+            },
+            provider: PROVIDER.to_string(),
+            provider_access_token: None,
+            client_addr: ClientAddr::Unknown,
+            user_agent: None,
+            device_id: None,
+            location: None,
+        })
+        .await
+}
+
+/// A harness that registers nobody new, and the user that [`sign_in`] signs in.
+async fn with_registered_user(config: &Config) -> (Harness, User) {
+    let h = Harness::with_keys(
+        config.clone(),
+        MockRepository::new(),
+        Box::new(UnsignedKeys),
+    );
+    let claims = MockIdentityProvider::default_claims();
+    let user = h
+        .repo
+        .create_user(&NewUser {
+            external_id: claims.subject,
+            provider: PROVIDER.to_string(),
+            email: claims.email,
+            display_name: None,
+        })
+        .await
+        .expect("register");
+    (h, user)
+}
+
+/// The events of `h` that say how a sign-in ended.
+async fn sign_in_outcomes(h: &Harness) -> Vec<AuditEvent> {
+    let mut events = h.audit.events().await;
+    events.retain(|event| {
+        event.event_type == AuditEventType::TokenExchange || event.outcome != AuditOutcome::Success
+    });
+    events
+}
+
+/// A sign-in that runs at the same time as a suspension or deletion. It leaves
+/// no session, and if it is refused, the answer and the audit event are those of
+/// a sign-in that arrives afterwards. If the user is reactivated as well, the
+/// sign-in may also count as one that arrives after that, and keep its session.
+#[tokio::test]
+async fn no_order_lets_a_sign_in_outlive_a_suspension_or_deletion() {
+    let mut raw = raw_config();
+    raw.registration.mode = "existing_users_only".to_string();
+    let config = Config::resolve(raw).expect("resolves");
+    for (statuses, refusal) in [
+        (&[UserStatus::Suspended][..], AuditEventType::UserSuspended),
+        (
+            &[UserStatus::Deleted][..],
+            AuditEventType::RegistrationDenied,
+        ),
+        (
+            &[UserStatus::Suspended, UserStatus::Active][..],
+            AuditEventType::UserSuspended,
+        ),
+    ] {
+        let reactivated = statuses.last() == Some(&UserStatus::Active);
+        let mut order: Vec<bool> = Vec::new();
+        let (mut revoked, mut refused, mut kept) = (0, 0, 0);
+        loop {
+            let (h, user) = with_registered_user(&config).await;
+            let status_changes = async {
+                for status in statuses {
+                    set_status(&h, &user.id, status.clone())
+                        .await
+                        .expect("set the status");
+                }
+            };
+            let (signed_in, (), signed_in_first) =
+                interleave(&h, &mut order, sign_in(&h), status_changes).await;
+            let case = format!("{statuses:?} {order:?}");
+
+            let sessions = h.repo.get_all_sessions().await.len();
+            let outcomes = sign_in_outcomes(&h).await;
+            assert_eq!(outcomes.len(), 1, "{case}: {outcomes:?}");
+            match signed_in {
+                Ok(_) => {
+                    assert_eq!(outcomes[0].event_type, AuditEventType::TokenExchange);
+                    assert!(signed_in_first || reactivated, "{case}: signed in");
+                    assert!(
+                        sessions == 0 || (!signed_in_first && reactivated),
+                        "{case}: a session survived"
+                    );
+                    revoked += usize::from(sessions == 0);
+                    kept += sessions;
+                }
+                Err(error) => {
+                    assert_eq!(sessions, 0, "{case}: a session survived");
+                    assert_eq!(outcomes[0].event_type, refusal, "{case}");
+                    if !reactivated {
+                        let late = sign_in(&h).await.expect_err("refused");
+                        assert_eq!(error.client_description(), late.client_description());
+                        let outcomes = sign_in_outcomes(&h).await;
+                        assert_eq!(outcomes[0].event_type, outcomes[1].event_type);
+                        assert_eq!(outcomes[0].severity, outcomes[1].severity);
+                        assert_eq!(outcomes[0].outcome, outcomes[1].outcome);
+                    }
+                    refused += 1;
+                }
+            }
+            if !next_order(&mut order) {
+                break;
+            }
+        }
+        assert!(revoked > 0 && refused > 0, "{statuses:?}");
+        assert_eq!(kept > 0, reactivated, "{statuses:?}");
+    }
+}
+
+/// Run `meanwhile` once a sign-in has stored its session, and before it looks at
+/// the user again.
+async fn sign_in_with(
+    h: &Harness,
+    meanwhile: impl Future<Output = ()>,
+) -> oidc_exchange_core::error::Result<TokenResponse> {
+    h.repo.set_step_mode(true);
+    let mut signing_in = Box::pin(tokio::task::unconstrained(sign_in(h)));
+    let mut cx = Context::from_waker(Waker::noop());
+    while h.repo.get_all_sessions().await.is_empty() {
+        assert!(
+            signing_in.as_mut().poll(&mut cx).is_pending(),
+            "the sign-in ended without looking at the user again"
+        );
+    }
+    h.repo.set_step_mode(false);
+    meanwhile.await;
+    signing_in.await
+}
+
+/// Suspends every user while it signs, the way the service does.
+struct SuspendingKeys(MockRepository);
+
+#[async_trait::async_trait]
+impl KeyManager for SuspendingKeys {
+    async fn sign(&self, payload: &[u8]) -> oidc_exchange_core::error::Result<Vec<u8>> {
+        for user in self.0.get_all_users().await {
+            self.0
+                .update_user(&user.id, &status_patch(UserStatus::Suspended))
+                .await?;
+            self.0.revoke_all_user_sessions(&user.id).await?;
+        }
+        UnsignedKeys.sign(payload).await
+    }
+    async fn verify(&self, _: &[u8], _: &[u8]) -> oidc_exchange_core::error::Result<bool> {
+        Ok(true)
+    }
+    async fn public_jwk(&self) -> oidc_exchange_core::error::Result<Value> {
+        Ok(Value::Null)
+    }
+    fn algorithm(&self) -> &str {
+        UnsignedKeys.algorithm()
+    }
+    fn key_id(&self) -> &str {
+        UnsignedKeys.key_id()
+    }
+}
+
+/// Signing can take a while, for example with KMS. If the user is suspended
+/// meanwhile, the sign-in does not return the access token.
+#[tokio::test]
+async fn a_sign_in_is_refused_if_the_user_is_suspended_while_it_signs() {
+    let repo = MockRepository::new();
+    let keys = SuspendingKeys(repo.clone());
+    let h = Harness::with_keys(config(), repo, Box::new(keys));
+    let signed_in = sign_in(&h).await;
+    assert!(
+        matches!(signed_in, Err(Error::UserSuspended { .. })),
+        "{signed_in:?}"
+    );
+    assert!(h.events_of(AuditEventType::TokenExchange).await.is_empty());
+}
+
+/// The second look at the user, or the removal of the session that follows it,
+/// fails. The caller gets an error and no tokens. If the session could not be
+/// removed, it is left behind, but nobody has its refresh token.
+#[tokio::test]
+async fn a_sign_in_that_cannot_finish_the_check_returns_no_tokens() {
+    for (suspended, lookup_fails, revocation_fails) in [
+        (false, true, false),
+        (false, true, true),
+        (true, false, true),
+    ] {
+        let (h, user) = with_registered_user(&config()).await;
+        let signed_in = sign_in_with(&h, async {
+            if suspended {
+                h.repo
+                    .update_user(&user.id, &status_patch(UserStatus::Suspended))
+                    .await
+                    .expect("suspend");
+            }
+            h.repo.set_user_lookup_fail_mode(lookup_fails);
+            h.repo.set_session_fail_mode(revocation_fails).await;
+        })
+        .await;
+        assert!(
+            matches!(signed_in, Err(Error::StoreError { .. })),
+            "{signed_in:?}"
+        );
+        let events = h.audit.events().await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].event_type, AuditEventType::StoreError);
+        assert_eq!(
+            h.repo.get_all_sessions().await.len(),
+            usize::from(revocation_fails)
+        );
     }
 }
 

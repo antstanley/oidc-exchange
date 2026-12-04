@@ -581,7 +581,8 @@ Update user fields. Only provided fields are modified.
 Set `status` to `suspended` to suspend a user, and to `active` to reactivate them. Suspending revokes
 all of the user's sessions and cancels
 [authorization codes that a client has not redeemed yet](#sessions-that-the-client-has-not-opened-yet).
-The user cannot sign in, refresh, or approve an OAuth client until they are active again. Reactivating
+The user cannot sign in, refresh, or approve an OAuth client until they are active again. A sign-in
+that is running when you suspend them is refused too, with `403 access_denied`. Reactivating
 does not bring back the old sessions or approvals, so the user has to sign in again. Access tokens
 that were already issued stay valid until they expire.
 
@@ -601,6 +602,9 @@ keeps losing to others gives up with `409 conflict` and has changed nothing.
 Soft-deletes the user (sets status to `Deleted`), revokes all active sessions, and cancels
 authorization codes that a client has not redeemed yet. A deleted user cannot be reactivated. Deleting
 them again fails with `400 invalid_request`.
+
+A sign-in that is running when you delete the user is refused with `403 access_denied`. If
+`registration.mode` is `open`, the person can sign in again, which registers them as a new user.
 
 ### Claims endpoints
 
@@ -642,7 +646,7 @@ All error responses follow the OAuth 2.0 error format (RFC 6749 Section 5.2):
 | `unsupported_grant_type` | 400 | Unknown or empty `grant_type`, or an `id_token` field when the direct grant is disabled |
 | `invalid_token` | 401 | Malformed or expired token |
 | `unauthorized` | 401 | Missing or invalid authentication |
-| `access_denied` | 403 | Registration denied (domain not allowed, existing_users_only mode, or user suspended) |
+| `access_denied` | 403 | Registration denied (domain not allowed, existing_users_only mode, user suspended, or user deleted during the sign-in) |
 | `slow_down` | 429 | Rate limit exceeded; retry after the delay in the `Retry-After` header |
 | `server_error` | 500/502/504 | Internal failure, provider error, or provider timeout |
 

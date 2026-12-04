@@ -62,14 +62,14 @@ Access patterns:
 
 | Operation | DynamoDB call |
 |---|---|
-| `get_user_by_id` | `GetItem` on `USER#<id>` / `PROFILE` |
+| `get_user_by_id` | strongly consistent `GetItem` on `USER#<id>` / `PROFILE` |
 | `get_user_by_external_id` | two strongly consistent `GetItem`s: the guard (`EXT#<provider>#<external_id>` / `UNIQUE`) to resolve `user_id`, then `USER#<user_id>` / `PROFILE` |
 | `get_session_by_refresh_token` | `GetItem` on `SESSION#<hash>` |
 | `resolve_refresh_token` | strongly consistent `GetItem`s on both `SESSION#<hash>` and `RETIRED#<hash>` |
 | `revoke_session` | strongly consistent `GetItem` on `SESSION#<hash>`, then one `TransactWriteItems`: conditioned delete of the session and roster update |
 | `store_refresh_token` | one `TransactWriteItems`: conditioned put of the session and roster update; in about 1 of 8 calls, and when the roster is full, a pruning of the roster first (below) |
 | `rotate_refresh_token` | in about 1 of 8 calls, and when the roster is full, a pruning of the roster first (below); then one `TransactWriteItems`: conditioned delete of the live session (`attribute_exists(pk)` and `scopes` matching `replacement.scopes`), put of the retirement item, conditioned put of the replacement, and roster update conditioned on the roster's `sessions` set still equalling the strongly consistent read the new set was computed from (a failure of that condition alone writes nothing and re-reads, bounded by `ROSTER_CAS_ATTEMPTS`, so a session of another family stored or revoked for the same user in between is never dropped from or resurrected in the roster); a `TransactionConflict` cancellation on any statement (another in-flight write on one of the items, e.g. a second family of the same user rotating at the same instant) likewise writes nothing and is retried with backoff inside the same bound instead of surfacing as a store error |
-| `revoke_family` / `revoke_all_user_sessions` / `revoke_user_sessions_by_kind` | strongly consistent `GetItem` of the user item's roster, `BatchWrite` deletes (unprocessed items retried), and roster `UpdateItem` conditioned on the deleted sessions still being the live ones there (for `revoke_user_sessions_by_kind`, removing only matching families and their live hashes); a failed condition starts again, bounded by `REVOCATION_MAX_ATTEMPTS`. `revoke_family` first finds the family's owner with a strongly consistent `Scan`, repeated once if it finds nothing |
+| `revoke_family` / `revoke_all_user_sessions` / `revoke_user_sessions_by_kind` | strongly consistent `GetItem` of the user item's roster, `BatchWrite` deletes (unprocessed items retried), and roster `UpdateItem` conditioned on the deleted sessions still being the live ones there (for `revoke_user_sessions_by_kind`, removing only matching families and their live hashes); a failed condition, or a conflict with a transaction on the roster, starts again, bounded by `REVOCATION_MAX_ATTEMPTS`. `revoke_family` first finds the family's owner with a strongly consistent `Scan`, repeated once if it finds nothing |
 | `update_session_scopes` | one `UpdateItem` on `SESSION#<hash>` / `SESSION` setting `scopes`, conditioned on `attribute_exists(pk) AND family_id = :family_id AND scopes = :expected` |
 | `list_live_sessions` | strongly consistent `GetItem` of the user item's `families` roster, then `BatchGetItem` of the live generations; if any are missing, `TransactGetItems` of the user item and the missing ones, at most 99 at a time; GSI1 is never queried |
 | `count_by_status` / `count_active_sessions` | table scans / counts |
@@ -114,7 +114,11 @@ token, which is refused but raises no alarm.
 `revoke_session` needs the session's user and family for the roster update, so it reads the item first. A
 missing item means `false`, and so does `ConditionalCheckFailed` on the `Delete`: a refresh or another
 revocation was first. A `TransactionConflict` (another write of the same user) is retried with backoff, at
-most 5 times in all (`REVOCATION_MAX_ATTEMPTS`) before it fails with `Error::StoreError`.
+most 5 times in all (`REVOCATION_MAX_ATTEMPTS`) before it fails with `Error::StoreError`. After any other
+failure of the transaction it reads the item again, and answers `false` if it is gone. `revoke_family` and
+the revocation of all of a user's sessions take the family out of the roster. The roster update is then
+invalid, and the transaction can fail for that instead of for the condition on the `Delete` (Floci
+reports it so).
 
 `rotate_refresh_token` is one `TransactWriteItems`: a `Delete` of the live session item
 conditioned on `attribute_exists(pk)`, a `Put` of the retirement item, and a `Put` of the
