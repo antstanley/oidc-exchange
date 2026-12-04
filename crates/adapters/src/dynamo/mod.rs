@@ -2624,14 +2624,13 @@ impl SessionRepository for DynamoRepository {
                 values,
             )?);
         for attempt in 1..=REVOCATION_MAX_ATTEMPTS {
+            Self::oauth21_backoff(attempt).await;
             match revocation.clone().send().await {
                 Ok(_) => return Ok(true),
                 Err(err) if Self::lost_race_reason(&err, 0) => return Ok(false),
                 // Another write to the session or the user's roster is in
                 // progress. The next attempt shows what became of the session.
-                Err(err) if Self::transaction_contended(&err) => {
-                    Self::oauth21_backoff(attempt + 1).await;
-                }
+                Err(err) if Self::transaction_contended(&err) => {}
                 Err(err) => return Err(Self::store_err(err)),
             }
         }
