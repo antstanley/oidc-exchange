@@ -86,7 +86,8 @@ function normalise(event: LambdaEvent, maxBodyBytes: number) {
 
 /**
  * Text is returned as it is, and only other bytes are base64-encoded. An API Gateway REST API
- * sends a base64 body to the client undecoded unless its `binaryMediaTypes` match the request.
+ * sends a base64 body to the client undecoded unless its `binaryMediaTypes` match the request's
+ * `Accept` header.
  */
 function encodeBody(bytes: Uint8Array): { body: string; isBase64Encoded: boolean } {
   const isBase64Encoded = !isUtf8(bytes);

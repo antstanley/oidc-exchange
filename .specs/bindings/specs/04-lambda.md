@@ -66,8 +66,9 @@ shapes.
 - *Three event shapes, one handler.* **A single `createHandler` covers REST, HTTP API/Function
   URL, and ALB.** Detection at runtime avoids a per-trigger entry point.
 - *Text bodies stay text.* **Only bodies that are not valid UTF-8 are base64-encoded.** An API
-  Gateway REST API decodes a base64 body only when its `binaryMediaTypes` match the request, and
-  by default it has none, so encoding every body sent base64 text to clients.
+  Gateway REST API decodes a base64 body only when its `binaryMediaTypes` match the first media
+  type in the request's `Accept` header, and by default it has none, so encoding every body sent
+  base64 text to clients.
 
 ### Open questions
 
