@@ -21,13 +21,23 @@ An AWS Cloud Development Kit (CDK) example is in `examples/aws-web/infra/`. The 
 
 ## Step-by-step
 
-**1. Build the Lambda bootstrap binary**
+These steps deploy the service with the AWS Command Line Interface (CLI). Run them in one shell session from the repository root, because later steps use variables set by earlier ones. To deploy with CDK instead, follow the [`examples/aws-web` README](https://github.com/antstanley/oidc-exchange/tree/main/examples/aws-web#readme).
+
+You need the AWS CLI with a default region set, a Rust toolchain, and [`cargo-lambda`](https://www.cargo-lambda.info/guide/installation.html).
+
+Turn off the AWS CLI's pager for this session. Otherwise a long response opens in a pager, which swallows the commands you pasted after it:
 
 ```bash
-cargo lambda build --release
+export AWS_PAGER=""
 ```
 
-This produces `target/lambda/oidc-exchange/bootstrap`, a statically linked binary compatible with the `provided.al2023` Lambda runtime.
+**1. Build the binary**
+
+```bash
+cargo lambda build --release --arm64
+```
+
+This produces `target/lambda/oidc-exchange/bootstrap` for the `provided.al2023` Lambda runtime. The build must match the function's architecture. These steps create an `arm64` function, so keep the `--arm64` flag even on an x86-64 machine. For an x86-64 function, use `--x86-64` here and `--architectures x86_64` in step 8.
 
 **2. Create the DynamoDB table**
 
@@ -46,28 +56,152 @@ aws dynamodb create-table \
     AttributeName=sk,KeyType=RANGE \
   --global-secondary-indexes \
     'IndexName=GSI1,KeySchema=[{AttributeName=GSI1pk,KeyType=HASH},{AttributeName=GSI1sk,KeyType=RANGE}],Projection={ProjectionType=ALL}' \
-  --billing-mode PAY_PER_REQUEST \
+  --billing-mode PAY_PER_REQUEST
+
+aws dynamodb wait table-exists --table-name oidc-exchange
+
+# Let DynamoDB delete expired sessions
+aws dynamodb update-time-to-live \
+  --table-name oidc-exchange \
   --time-to-live-specification 'Enabled=true,AttributeName=ttl'
 ```
 
-**3. Create the KMS signing key**
+**3. Create the signing key, audit queue, and client secret**
 
 ```bash
-aws kms create-key \
+KMS_KEY_ARN=$(aws kms create-key \
   --key-spec ECC_NIST_P384 \
   --key-usage SIGN_VERIFY \
-  --description "oidc-exchange JWT signing key"
+  --description "oidc-exchange JWT signing key" \
+  --query KeyMetadata.Arn --output text)
+
+AUDIT_QUEUE_URL=$(aws sqs create-queue \
+  --queue-name oidc-exchange-audit \
+  --attributes MessageRetentionPeriod=1209600 \
+  --query QueueUrl --output text)
+
+AUDIT_QUEUE_ARN=$(aws sqs get-queue-attributes \
+  --queue-url "$AUDIT_QUEUE_URL" \
+  --attribute-names QueueArn \
+  --query Attributes.QueueArn --output text)
+
+GOOGLE_SECRET_ARN=$(aws secretsmanager create-secret \
+  --name oidc-exchange/google-client-secret \
+  --secret-string "your-client-secret" \
+  --query ARN --output text)
 ```
 
-Save the key's Amazon Resource Name (ARN) for the configuration.
+The queue keeps unread audit events for 14 days, the longest SQS allows. The default is 4 days.
 
-**4. Configure**
+**4. Create the execution role**
+
+```bash
+cat > trust-policy.json <<'EOF'
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": { "Service": "lambda.amazonaws.com" },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
+EOF
+
+ROLE_ARN=$(aws iam create-role \
+  --role-name oidc-exchange-role \
+  --assume-role-policy-document file://trust-policy.json \
+  --query Role.Arn --output text)
+
+# Allow the function to write its logs to CloudWatch
+aws iam attach-role-policy \
+  --role-name oidc-exchange-role \
+  --policy-arn arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+```
+
+Then attach the [permissions the service needs](#iam-permissions):
+
+```bash
+TABLE_ARN=$(aws dynamodb describe-table \
+  --table-name oidc-exchange \
+  --query Table.TableArn --output text)
+
+cat > permissions.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetItem",
+        "dynamodb:BatchGetItem",
+        "dynamodb:PutItem",
+        "dynamodb:UpdateItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:BatchWriteItem",
+        "dynamodb:Query",
+        "dynamodb:Scan"
+      ],
+      "Resource": ["$TABLE_ARN", "$TABLE_ARN/index/GSI1"]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["kms:Sign", "kms:GetPublicKey"],
+      "Resource": "$KMS_KEY_ARN"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "sqs:SendMessage",
+      "Resource": "$AUDIT_QUEUE_ARN"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "secretsmanager:GetSecretValue",
+      "Resource": "$GOOGLE_SECRET_ARN"
+    }
+  ]
+}
+EOF
+
+aws iam put-role-policy \
+  --role-name oidc-exchange-role \
+  --policy-name oidc-exchange \
+  --policy-document file://permissions.json
+```
+
+**5. Create the HTTP API**
+
+Create the API before the function, because the service needs its public URL as the token issuer.
+
+```bash
+API_ID=$(aws apigatewayv2 create-api \
+  --name oidc-exchange \
+  --protocol-type HTTP \
+  --query ApiId --output text)
+
+API_ENDPOINT=$(aws apigatewayv2 get-api \
+  --api-id "$API_ID" \
+  --query ApiEndpoint --output text)
+
+ISSUER_URL="$API_ENDPOINT/auth"
+```
+
+If you serve the API from a custom domain, set `ISSUER_URL` to that address instead, for example `https://auth.example.com/auth`.
+
+**6. Configure**
 
 Create `config/lambda.toml`:
 
 ```toml
 [server]
-issuer = "https://auth.example.com"
+issuer = "${ISSUER_URL}"
+# API Gateway forwards the full path, so strip the prefix before routing.
+base_path = "/auth"
+
+[token]
+# The `aud` claim in access tokens. Set it to the API that will accept them.
+audience = "https://api.example.com"
 
 [key_manager]
 adapter = "kms"
@@ -114,76 +248,151 @@ endpoint_origins = ["https://oauth2.googleapis.com", "https://www.googleapis.com
 
 `rate_limit.store = "in_process"` holds budgets per Lambda execution environment, not shared across them. Under concurrency the effective limit is roughly N times the configured value, where N is the number of warm execution environments serving traffic.
 
-**5. Deploy the Lambda function**
+**7. Package the function**
+
+The package holds the binary, the configuration file, and a startup script:
+
+```
+deploy/
+├── bootstrap          # startup script that Lambda runs
+├── oidc-exchange      # the binary from step 1
+└── config/
+    └── lambda.toml
+```
+
+Do not put `GOOGLE_CLIENT_SECRET` (or any secret) in the function's environment variables: it would be stored in the function configuration and returned by every `GetFunctionConfiguration` call. The startup script reads it from Secrets Manager at each cold start instead, and passes it only to the service process. The service then resolves the `${GOOGLE_CLIENT_SECRET}` placeholder in `config/lambda.toml`.
 
 ```bash
-# Copy the bootstrap binary
-cp target/lambda/oidc-exchange/bootstrap deploy/
+mkdir -p deploy/config
+cp target/lambda/oidc-exchange/bootstrap deploy/oidc-exchange
+cp config/lambda.toml deploy/config/
 
-# Create the function
-aws lambda create-function \
+cat > deploy/bootstrap <<'EOF'
+#!/bin/sh
+set -eu
+
+response=$(curl --silent --show-error --fail --max-time 5 \
+  --aws-sigv4 "aws:amz:$AWS_REGION:secretsmanager" \
+  --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+  --header "X-Amz-Security-Token: $AWS_SESSION_TOKEN" \
+  --header "X-Amz-Target: secretsmanager.GetSecretValue" \
+  --header "Content-Type: application/x-amz-json-1.1" \
+  --data "{\"SecretId\":\"$GOOGLE_SECRET_ARN\"}" \
+  "https://secretsmanager.$AWS_REGION.amazonaws.com/")
+
+# Take the SecretString value out of the JSON response.
+case $response in
+  *'"SecretString":"'*) ;;
+  *) echo "the Secrets Manager response has no SecretString" >&2; exit 1 ;;
+esac
+secret=${response#*'"SecretString":"'}
+secret=${secret%%'"'*}
+
+# A backslash means the value was escaped in the JSON, so it is not plain text.
+case $secret in
+  *\\*) echo "the secret must be plain text without quotes, backslashes or line breaks" >&2; exit 1 ;;
+esac
+export GOOGLE_CLIENT_SECRET="$secret"
+
+cd "$LAMBDA_TASK_ROOT"
+exec ./oidc-exchange
+EOF
+chmod +x deploy/bootstrap
+
+(cd deploy && zip -r ../oidc-exchange.zip .)
+```
+
+The script expects the secret to be stored as plain text, as in step 3, with no double quotes, backslashes or line breaks. It stops with an error if the secret is stored as key/value pairs, which is what the Secrets Manager console does by default. `provided.al2023` includes the `curl` it uses. Lambda does not support `AWS_LAMBDA_EXEC_WRAPPER` scripts on this runtime, so the startup script has to be `bootstrap` itself.
+
+**8. Create the Lambda function**
+
+`OIDC_EXCHANGE_ENV=lambda` selects `config/lambda.toml`.
+
+```bash
+FUNCTION_ARN=$(aws lambda create-function \
   --function-name oidc-exchange \
   --runtime provided.al2023 \
   --handler bootstrap \
   --architectures arm64 \
-  --zip-file fileb://deploy/bootstrap.zip \
-  --role arn:aws:iam::123456789012:role/oidc-exchange-role \
+  --zip-file fileb://oidc-exchange.zip \
+  --role "$ROLE_ARN" \
   --memory-size 256 \
   --timeout 29 \
-  --environment "Variables={OIDC_EXCHANGE_ENV=lambda,GOOGLE_CLIENT_ID=...,KMS_KEY_ARN=...,AUDIT_QUEUE_URL=...}"
+  --environment "Variables={OIDC_EXCHANGE_ENV=lambda,ISSUER_URL=$ISSUER_URL,GOOGLE_CLIENT_ID=your-client-id,GOOGLE_SECRET_ARN=$GOOGLE_SECRET_ARN,KMS_KEY_ARN=$KMS_KEY_ARN,AUDIT_QUEUE_URL=$AUDIT_QUEUE_URL}" \
+  --query FunctionArn --output text)
+
+aws lambda wait function-active-v2 --function-name oidc-exchange
 ```
 
-Do not pass `GOOGLE_CLIENT_SECRET` (or any secret) as a plaintext `Variables=` entry: it would be stored in the function configuration and returned by every `GetFunctionConfiguration` call. Deliver it by reference instead. Store the value in Secrets Manager, then fetch it at cold start with a short `AWS_LAMBDA_EXEC_WRAPPER` script (or the AWS Parameters and Secrets Lambda Extension) that exports `GOOGLE_CLIENT_SECRET` into the process environment before `bootstrap` runs. The service then resolves the `${GOOGLE_CLIENT_SECRET}` placeholder in `config/lambda.toml` from that process environment.
+If AWS answers that the role cannot be assumed by Lambda, wait a few seconds and run the command again. A new role takes a moment to become usable.
 
-Or use the CDK stack in `examples/aws-web/infra/` for a fully automated deployment:
+**9. Route the API to the function**
 
 ```bash
-cd examples/aws-web/infra
-npm install
-npx cdk deploy \
-  -c googleClientId="your-client-id" \
-  -c googleClientSecret="your-client-secret"
+INTEGRATION_ID=$(aws apigatewayv2 create-integration \
+  --api-id "$API_ID" \
+  --integration-type AWS_PROXY \
+  --integration-uri "$FUNCTION_ARN" \
+  --payload-format-version 2.0 \
+  --query IntegrationId --output text)
+
+aws apigatewayv2 create-route \
+  --api-id "$API_ID" \
+  --route-key 'ANY /auth/{proxy+}' \
+  --target "integrations/$INTEGRATION_ID"
+
+aws apigatewayv2 create-stage \
+  --api-id "$API_ID" \
+  --stage-name '$default' \
+  --auto-deploy
+
+# Allow this API to invoke the function
+REGION=$(echo "$FUNCTION_ARN" | cut -d: -f4)
+ACCOUNT_ID=$(echo "$FUNCTION_ARN" | cut -d: -f5)
+
+aws lambda add-permission \
+  --function-name oidc-exchange \
+  --statement-id api-gateway \
+  --action lambda:InvokeFunction \
+  --principal apigateway.amazonaws.com \
+  --source-arn "arn:aws:execute-api:${REGION}:${ACCOUNT_ID}:${API_ID}/*"
 ```
 
-**6. Create the API Gateway route**
-
-Route `/auth/{proxy+}` to the Lambda function. The CDK example does this automatically. For manual setup:
+**10. Check the deployment**
 
 ```bash
-aws apigatewayv2 create-api \
-  --name oidc-exchange \
-  --protocol-type HTTP
+curl "$API_ENDPOINT/auth/health"
+curl "$API_ENDPOINT/auth/keys"
+```
 
-# Add Lambda integration and routes for /auth/{proxy+}
+The second command returns the public half of the KMS key with `"kid":"prod-2"`. If either call fails, read the function's log with `aws logs tail /aws/lambda/oidc-exchange`.
+
+## Update the deployment
+
+After you change `config/lambda.toml`, repeat step 7 to rebuild the package. For a new version of the service, repeat step 1 first. Then upload the package:
+
+```bash
+aws lambda update-function-code \
+  --function-name oidc-exchange \
+  --zip-file fileb://oidc-exchange.zip
 ```
 
 ## IAM permissions
 
-The Lambda execution role needs these Identity and Access Management (IAM) permissions:
+Step 4 grants the Lambda execution role these Identity and Access Management (IAM) permissions:
 
-```json
-{
-  "Effect": "Allow",
-  "Action": [
-    "dynamodb:GetItem",
-    "dynamodb:PutItem",
-    "dynamodb:UpdateItem",
-    "dynamodb:DeleteItem",
-    "dynamodb:Query",
-    "dynamodb:BatchWriteItem"
-  ],
-  "Resource": [
-    "arn:aws:dynamodb:*:*:table/oidc-exchange",
-    "arn:aws:dynamodb:*:*:table/oidc-exchange/index/GSI1"
-  ]
-}
-```
+| Actions | Resource | Used for |
+|---------|----------|----------|
+| `dynamodb:GetItem`, `BatchGetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `BatchWriteItem`, `Query`, `Scan` | The table and its `GSI1` index | Users and sessions |
+| `kms:Sign`, `kms:GetPublicKey` | The signing key | Signing tokens and publishing the public key |
+| `sqs:SendMessage` | The audit queue | Audit events, if you use a queue |
+| `secretsmanager:GetSecretValue` | The client secret | Reading the secret at cold start |
 
-Also allow `kms:Sign` and `kms:GetPublicKey` on the signing key. If you use an audit queue, allow `sqs:SendMessage` on that queue.
+Do not leave out `dynamodb:Scan` or `dynamodb:BatchWriteItem`. The service uses both to end a session when an already-used refresh token is presented again. Without them, that request fails and the session stays active.
 
 ## Cold start considerations
 
-A cold start occurs when Lambda initializes a new function instance. The `provided.al2023` runtime with a Rust binary typically starts in 50 to 150 milliseconds. KMS signing adds about 20 milliseconds per request. To reduce startup delays:
+A cold start occurs when Lambda initializes a new function instance. The `provided.al2023` runtime with a Rust binary typically starts in 50 to 150 milliseconds. The startup script's Secrets Manager call adds to that on each cold start. KMS signing adds about 20 milliseconds per request. To reduce startup delays:
 
 - Use ARM64 (`arm64` architecture) for lower cost and comparable performance.
 - Set memory to 256 MB or higher; Lambda allocates CPU proportionally to memory.

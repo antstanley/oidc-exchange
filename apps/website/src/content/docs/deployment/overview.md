@@ -31,8 +31,9 @@ All environments require:
 cargo build --release
 # Output: target/release/oidc-exchange
 
-# AWS Lambda binary (requires cargo-lambda)
-cargo lambda build --release
+# AWS Lambda binary for an arm64 function (requires cargo-lambda)
+# Use --x86-64 for an x86-64 function
+cargo lambda build --release --arm64
 # Output: target/lambda/oidc-exchange/bootstrap
 ```
 
