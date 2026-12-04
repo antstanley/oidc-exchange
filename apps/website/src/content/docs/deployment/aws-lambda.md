@@ -25,6 +25,12 @@ These steps deploy the service with the AWS Command Line Interface (CLI). Run th
 
 You need the AWS CLI with a default region set, a Rust toolchain, and [`cargo-lambda`](https://www.cargo-lambda.info/guide/installation.html).
 
+Turn off the AWS CLI's pager for this session. Otherwise a long response opens in a pager, which swallows the commands you pasted after it:
+
+```bash
+export AWS_PAGER=""
+```
+
 **1. Build the binary**
 
 ```bash
@@ -71,6 +77,7 @@ KMS_KEY_ARN=$(aws kms create-key \
 
 AUDIT_QUEUE_URL=$(aws sqs create-queue \
   --queue-name oidc-exchange-audit \
+  --attributes MessageRetentionPeriod=1209600 \
   --query QueueUrl --output text)
 
 AUDIT_QUEUE_ARN=$(aws sqs get-queue-attributes \
@@ -83,6 +90,8 @@ GOOGLE_SECRET_ARN=$(aws secretsmanager create-secret \
   --secret-string "your-client-secret" \
   --query ARN --output text)
 ```
+
+The queue keeps unread audit events for 14 days, the longest SQS allows. The default is 4 days.
 
 **4. Create the execution role**
 
@@ -190,6 +199,10 @@ issuer = "${ISSUER_URL}"
 # API Gateway forwards the full path, so strip the prefix before routing.
 base_path = "/auth"
 
+[token]
+# The `aud` claim in access tokens. Set it to the API that will accept them.
+audience = "https://api.example.com"
+
 [key_manager]
 adapter = "kms"
 
@@ -273,7 +286,13 @@ case $response in
   *) echo "the Secrets Manager response has no SecretString" >&2; exit 1 ;;
 esac
 secret=${response#*'"SecretString":"'}
-export GOOGLE_CLIENT_SECRET="${secret%%'"'*}"
+secret=${secret%%'"'*}
+
+# A backslash means the value was escaped in the JSON, so it is not plain text.
+case $secret in
+  *\\*) echo "the secret must be plain text without quotes, backslashes or line breaks" >&2; exit 1 ;;
+esac
+export GOOGLE_CLIENT_SECRET="$secret"
 
 cd "$LAMBDA_TASK_ROOT"
 exec ./oidc-exchange
@@ -283,15 +302,7 @@ chmod +x deploy/bootstrap
 (cd deploy && zip -r ../oidc-exchange.zip .)
 ```
 
-The script expects the secret to be stored as plain text, as in step 3, and to contain no double quotes or backslashes. `provided.al2023` includes the `curl` it uses. Lambda does not support `AWS_LAMBDA_EXEC_WRAPPER` scripts on this runtime, so the startup script has to be `bootstrap` itself.
-
-Repeat this step whenever you change `config/lambda.toml`, then upload the new package:
-
-```bash
-aws lambda update-function-code \
-  --function-name oidc-exchange \
-  --zip-file fileb://oidc-exchange.zip
-```
+The script expects the secret to be stored as plain text, as in step 3, with no double quotes, backslashes or line breaks. It stops with an error if the secret is stored as key/value pairs, which is what the Secrets Manager console does by default. `provided.al2023` includes the `curl` it uses. Lambda does not support `AWS_LAMBDA_EXEC_WRAPPER` scripts on this runtime, so the startup script has to be `bootstrap` itself.
 
 **8. Create the Lambda function**
 
@@ -355,6 +366,16 @@ curl "$API_ENDPOINT/auth/keys"
 ```
 
 The second command returns the public half of the KMS key with `"kid":"prod-2"`. If either call fails, read the function's log with `aws logs tail /aws/lambda/oidc-exchange`.
+
+## Update the deployment
+
+After you change `config/lambda.toml`, repeat step 7 to rebuild the package. For a new version of the service, repeat step 1 first. Then upload the package:
+
+```bash
+aws lambda update-function-code \
+  --function-name oidc-exchange \
+  --zip-file fileb://oidc-exchange.zip
+```
 
 ## IAM permissions
 
