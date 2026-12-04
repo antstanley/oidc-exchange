@@ -26,8 +26,8 @@ describe("translateResponse", () => {
         "content-type": "text/plain",
       },
       cookies: ["a=1", "b=2"],
-      body: "b2s=",
-      isBase64Encoded: true,
+      body: "ok",
+      isBase64Encoded: false,
     });
   });
   it.each([
@@ -48,7 +48,24 @@ describe("translateResponse", () => {
         "Set-Cookie": ["b=2"],
         "content-type": ["text/plain"],
       },
-      body: "b2s=",
+      body: "ok",
+      isBase64Encoded: false,
+    });
+  });
+  it.each([
+    ["API Gateway v2", v2],
+    ["API Gateway v1", v1],
+    ["ALB", alb],
+  ])("returns text unencoded and other bytes as base64 for %s", (_name, event) => {
+    const translate = (body: Uint8Array) => translateResponse(event, { ...response, body });
+
+    expect(translate(Buffer.from('{"name":"Zoë"}'))).toMatchObject({
+      body: '{"name":"Zoë"}',
+      isBase64Encoded: false,
+    });
+    expect(translate(Buffer.alloc(0))).toMatchObject({ body: "", isBase64Encoded: false });
+    expect(translate(Buffer.from([0xff, 0x00]))).toMatchObject({
+      body: "/wA=",
       isBase64Encoded: true,
     });
   });

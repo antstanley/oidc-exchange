@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import type {
   APIGatewayProxyEvent,
   APIGatewayProxyEventV2,
@@ -83,11 +84,23 @@ function normalise(event: LambdaEvent, maxBodyBytes: number) {
   return fromApiGatewayV1(event as APIGatewayProxyEvent, maxBodyBytes);
 }
 
+/**
+ * Text is returned as it is, and only other bytes are base64-encoded. An API Gateway REST API
+ * sends a base64 body to the client undecoded unless its `binaryMediaTypes` match the request.
+ */
+function encodeBody(bytes: Uint8Array): { body: string; isBase64Encoded: boolean } {
+  const isBase64Encoded = !isUtf8(bytes);
+  return {
+    body: Buffer.from(bytes).toString(isBase64Encoded ? "base64" : "utf8"),
+    isBase64Encoded,
+  };
+}
+
 export function translateResponse(
   event: LambdaEvent,
   response: { status: number; headers: Array<{ name: string; value: string }>; body: Uint8Array },
 ): LambdaResult {
-  const body = Buffer.from(response.body).toString("base64");
+  const encodedBody = encodeBody(response.body);
   if (isApiGatewayV2(event)) {
     const headers: Record<string, string> = {};
     const cookies: string[] = [];
@@ -99,8 +112,7 @@ export function translateResponse(
       statusCode: response.status,
       headers,
       ...(cookies.length ? { cookies } : {}),
-      body,
-      isBase64Encoded: true,
+      ...encodedBody,
     };
   }
   const headers: Record<string, string> = {};
@@ -109,5 +121,5 @@ export function translateResponse(
     (multiValueHeaders[name] ??= []).push(value);
     if (!(name in headers)) headers[name] = value;
   }
-  return { statusCode: response.status, headers, multiValueHeaders, body, isBase64Encoded: true };
+  return { statusCode: response.status, headers, multiValueHeaders, ...encodedBody };
 }

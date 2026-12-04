@@ -26,7 +26,8 @@ function createHandler(
 
 `createHandler` constructs one `OidcExchange` from the options and returns a handler. Per
 invocation it normalises the event, calls `handleRequest`, converts response headers to a plain
-object, base64-encodes the body, and returns the shape appropriate to the detected event type.
+object, and returns the shape appropriate to the detected event type. A body that is valid UTF-8
+is returned as text with `isBase64Encoded: false`, and any other body is base64-encoded.
 
 ## Event adapters (`src/adapters.ts`)
 
@@ -47,6 +48,8 @@ Built with `tsc` to `dist/` (JS + `.d.ts`). Depends on `@oidc-exchange/node`;
 
 `__tests__/adapters.test.ts` (vitest): event detection for all three shapes and normalisation
 behaviour (basePath stripping, query strings, header flattening, base64 bodies).
+`__tests__/response.test.ts`: response headers, cookies, and text and binary bodies for all three
+shapes.
 
 ## Assumptions and open questions
 
@@ -62,6 +65,9 @@ behaviour (basePath stripping, query strings, header flattening, base64 bodies).
   inherits the native binary distribution for free.
 - *Three event shapes, one handler.* **A single `createHandler` covers REST, HTTP API/Function
   URL, and ALB.** Detection at runtime avoids a per-trigger entry point.
+- *Text bodies stay text.* **Only bodies that are not valid UTF-8 are base64-encoded.** An API
+  Gateway REST API decodes a base64 body only when its `binaryMediaTypes` match the request, and
+  by default it has none, so encoding every body sent base64 text to clients.
 
 ### Open questions
 
