@@ -147,7 +147,7 @@ whose it is. The scan is not a snapshot. A refresh while it runs can delete the 
 not reached yet, and put the new session and the retirement record of the old one where the scan has
 already been. A scan that finds nothing is therefore repeated once, which finds the retirement record.
 
-Both return the count: for `revoke_family` the count is records removed (live plus retired); for `revoke_all_user_sessions` the count is the number of families in the roster that had a live generation, each counted once however often the revocation starts again, not the number of hashes deleted. The cost is stated plainly: every
+Both return the count: for `revoke_family` the count is records removed (live plus retired); for `revoke_all_user_sessions` the count is the number of families in the roster that had a live generation, each counted once however often the revocation starts again, not the number of hashes deleted. One case counts twice: a session from before refresh rotation that is refreshed while the revocation runs, once under its hash and once under its new family. `revoke_user_sessions_by_kind` does the same. The cost is stated plainly: every
 session write becomes a transaction touching the user item, so a single user's concurrent
 logins now contend on one item, and that item grows with the user's sessions and retirement
 items. That is the price of a revocation that means what it says; SR5 in the conformance suite

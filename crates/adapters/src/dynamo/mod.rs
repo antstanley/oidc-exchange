@@ -2922,6 +2922,9 @@ impl SessionRepository for DynamoRepository {
         // Sessions whose deletion has been counted, by family id, or by hash if
         // they have none. They count even if a pruning drops them from the
         // roster before the clear below, which then starts the next attempt.
+        // A session without a family that is refreshed between two attempts is
+        // counted twice, under its hash and under its new family, as in
+        // `revoke_user_sessions_by_kind`.
         let mut counted: HashSet<String> = HashSet::new();
 
         for _attempt in 1..=REVOCATION_MAX_ATTEMPTS {
