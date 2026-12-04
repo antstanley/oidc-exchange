@@ -308,9 +308,9 @@ repository traits — the zero-dependency single-host option.
 
 A file database uses a pool of up to 5 connections. The exact path `:memory:` opens an
 in-memory database instead, on a pool of one connection that has no idle timeout and no maximum
-lifetime. Its data lasts as long as the pool. The server opens one pool for users and one for
-sessions, so in memory these are two separate databases; neither repository reads the other's
-tables.
+lifetime, and that is not tested before each use. Its data lasts as long as the pool. The server
+opens one pool for users and one for sessions, so in memory these are two separate databases;
+neither repository reads the other's tables.
 
 As in Postgres, `sessions` carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, `audience TEXT NOT NULL DEFAULT ''`, `client_id TEXT`, `client_name TEXT`, and `scopes TEXT NOT NULL DEFAULT '[]'` (compact canonical JSON array text produced by `serde_json::to_string`, `"[]"` when empty), and `retired_refresh_tokens` carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, added by the same `pragma_table_info`-guarded idempotent `ALTER TABLE` upgrade step (`SESSION_FAMILY_COLUMNS` and a matching `retired_refresh_tokens` column guard). `rotate_refresh_token` conditions its `DELETE FROM sessions` on `refresh_token_hash = ?1 AND scopes = ?2` inside `BEGIN IMMEDIATE … COMMIT` and copies `live.session_kind` onto the inserted `retired_refresh_tokens` row. `revoke_user_sessions_by_kind` runs `DELETE FROM sessions WHERE user_id = ?1 AND session_kind = ?2` and `DELETE FROM retired_refresh_tokens WHERE user_id = ?1 AND session_kind = ?2` inside one `BEGIN … COMMIT` and returns `sessions` rows affected. `update_session_scopes` runs `UPDATE sessions SET scopes = ?1 WHERE refresh_token_hash = ?2 AND family_id = ?3 AND scopes = ?4` (`?4` = the canonical JSON text of `expected_scopes`) and reports `rows_affected == 1`.
 
@@ -446,7 +446,9 @@ mirror it.
   closes it.** SQLite gives each connection to `:memory:` its own empty database and deletes it
   when the connection closes. With several connections the startup migrations ran against
   different databases and failed with `duplicate column name`, and sqlx's default idle timeout
-  (10 minutes) and maximum lifetime (30 minutes) would discard the data of a running service.
+  (10 minutes) and maximum lifetime (30 minutes) would discard the data of a running service. So
+  would sqlx's default test of a connection before each use: a caller cancelled during the test,
+  as when a client disconnects, makes sqlx close the connection.
 - *Embedded/in-memory session stores.* **LMDB and Valkey cover session-only topologies.** A
   single-host SQLite+LMDB or a fleet with SQL+Valkey can each be expressed in config.
 

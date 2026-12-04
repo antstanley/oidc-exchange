@@ -176,12 +176,15 @@ pub async fn create_pool(path: &str) -> std::result::Result<SqlitePool, Error> {
         .foreign_keys(true);
 
     // Each connection to `:memory:` opens its own empty database, and closing the connection
-    // deletes it. So an in-memory pool holds one connection and never closes it.
+    // deletes it. So an in-memory pool holds one connection and never closes it. The pool
+    // must not test the connection before handing it out: sqlx closes a connection whose
+    // caller is cancelled during that test, for example when a client disconnects.
     let pool_options = if path == IN_MEMORY_PATH {
         SqlitePoolOptions::new()
             .max_connections(1)
             .idle_timeout(None)
             .max_lifetime(None)
+            .test_before_acquire(false)
     } else {
         SqlitePoolOptions::new().max_connections(5)
     };
@@ -2087,6 +2090,7 @@ mod tests {
         assert_eq!(pool.options().get_max_connections(), 1);
         assert_eq!(pool.options().get_idle_timeout(), None);
         assert_eq!(pool.options().get_max_lifetime(), None);
+        assert!(!pool.options().get_test_before_acquire());
 
         let repo = std::sync::Arc::new(SqliteRepository::new(pool, TEST_REUSE_RETENTION_SECS));
         let mut tasks = Vec::with_capacity(CALLERS);
@@ -2108,6 +2112,58 @@ mod tests {
             let found = task.await.expect("task").expect("shared database");
             assert!(found.is_some(), "a created user must be readable");
         }
+    }
+
+    /// Callers that are cancelled part-way, as when a client disconnects, must not make the
+    /// pool close the connection that holds the in-memory database.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelled_callers_keep_the_in_memory_database() {
+        const ROUNDS: u64 = 1000;
+
+        let pool = create_pool(IN_MEMORY_PATH).await.expect("create_pool");
+        let repo = std::sync::Arc::new(SqliteRepository::new(
+            pool.clone(),
+            TEST_REUSE_RETENTION_SECS,
+        ));
+        let new_user = |external_id: String| NewUser {
+            external_id,
+            provider: "google".to_string(),
+            email: None,
+            display_name: None,
+        };
+        let kept = repo
+            .create_user(&new_user("google|kept".to_string()))
+            .await
+            .expect("create user");
+
+        let mut cancelled = 0;
+        for round in 0..ROUNDS {
+            let repo = std::sync::Arc::clone(&repo);
+            let user = new_user(format!("google|cancelled-{round}"));
+            let caller = tokio::spawn(async move {
+                // One plain statement and one transaction, cancelled at varying points.
+                let _ = repo.create_user(&user).await;
+                let _ = repo.cleanup_expired_sessions().await;
+            });
+            if round % 2 == 0 {
+                tokio::task::yield_now().await;
+            }
+            caller.abort();
+            if caller.await.is_err() {
+                cancelled += 1;
+            }
+        }
+        assert!(cancelled > 0, "no caller was cancelled");
+
+        let found = repo.get_user_by_id(&kept.id).await.expect("get user");
+        assert!(
+            found.is_some(),
+            "the database must survive cancelled callers"
+        );
+        assert_eq!(pool.size(), 1);
+        repo.cleanup_expired_sessions()
+            .await
+            .expect("a transaction must still work");
     }
 
     /// Negative-space: a `users` row written before the `version` column existed must
