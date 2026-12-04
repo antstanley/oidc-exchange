@@ -195,7 +195,7 @@ enabled = true
 store = "in_process"                   # "in_process" or "none"
 window = "1m"
 per_ip = 60
-per_ip_failures = 10                    # consumed only by authentication failures
+per_ip_failures = 10                    # failed sign-ins and refreshes; 0 disables it
 per_subject = 10
 per_provider = 600
 max_concurrent_requests = 256
@@ -605,6 +605,18 @@ The server uses the connection peer as the client address by default. It reads
 `trusted_proxy_hops` entries from the **right** of the comma-separated chain. This makes the
 address `forwarded`; direct peers are `peer`. A forwarding header from any other peer is
 client-asserted and is never used as a rate-limit key or authorization input.
+
+Each address has two budgets per `window`:
+
+- `per_ip` counts every request to `/token`, `/revoke`, `/nonce`, `/authorize`, and `/callback`.
+- `per_ip_failures` counts only requests that fail authentication, such as a bad code or an
+  expired refresh token. An address that spends it gets `429 slow_down` on all of those routes,
+  including for valid requests, until the window that began with its first failure ends.
+
+If your application's backend calls the service for its users, all of them share the backend's
+address and both budgets. A few failed requests could then block sign-in and token refresh for
+everyone until the window ends. Raise both values to suit your traffic, or set
+`per_ip_failures = 0` and limit failed sign-ins in your application.
 
 ## Session location
 

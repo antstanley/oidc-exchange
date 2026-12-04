@@ -111,7 +111,7 @@ This example swaps keys in a single deploy and accepts that short interruption. 
 4. On success, you are redirected to the `/authenticated` page showing your token claims
 5. Click **Sign Out** to clear session cookies
 
-The demo app calls the auth service from its own Lambda function, so all visitors share one rate limit. Each page view and each sign-in uses one of the 60 requests per minute that the service allows by default. Past that, the page shows "Could not start sign-in" for up to a minute. If you expect more traffic, raise `per_ip` under `[rate_limit]` in `config/oidc-exchange.toml`.
+The demo app calls the auth service from its own Lambda function, so all visitors share one rate limit. Each page view and each sign-in uses one of the 60 requests per minute that the service allows by default. Past that, the page shows "Could not start sign-in" for up to a minute. Ten failed sign-ins or token refreshes within a minute have the same effect on every visitor. If you expect more traffic, raise `per_ip` and `per_ip_failures` under `[rate_limit]` in `config/oidc-exchange.toml`.
 
 ## Cleanup
 

@@ -211,7 +211,7 @@ The `[rate_limit]` section bounds per-request and failed-authentication budgets.
 
 ### In-process fixed window
 
-This adapter counts requests within fixed time windows. It limits the number of stored keys and removes expired entries. Each process has its own limits, so instances do not share request budgets.
+This adapter counts requests, and separately failed authentications, within fixed time windows. An address that reaches either limit is refused until the window ends. It limits the number of stored keys and removes expired entries. Each process has its own limits, so instances do not share request budgets.
 
 ```toml
 [rate_limit]

@@ -52,7 +52,10 @@ pub fn public_concurrency_layer(
     }
 }
 
-/// Applies the normal, server-established IP budget before any public handler or provider work.
+/// Applies the per-IP budgets before any public handler or provider work: an
+/// address whose failed authentications spent `per_ip_failures` is refused until
+/// that window ends, and every other request consumes one unit of `per_ip`.
+/// A limiter error never refuses a request.
 pub async fn public_throttle_layer(
     State(state): State<AppState>,
     request: Request<axum::body::Body>,
@@ -77,18 +80,21 @@ pub async fn public_throttle_layer(
     let Some(address) = context.client_addr.rate_limit_key() else {
         return next.run(request).await;
     };
-    match state
-        .rate_limiter
-        .check_and_consume(&RateLimitKey::ClientAddr(address))
-        .await
-    {
+    let failure_key = RateLimitKey::ClientAddrFailure(address);
+    let decision = match state.rate_limiter.check(&failure_key).await {
+        Ok(RateLimitDecision::Allow) | Err(_) => {
+            state
+                .rate_limiter
+                .check_and_consume(&RateLimitKey::ClientAddr(address))
+                .await
+        }
+        locked_out => locked_out,
+    };
+    match decision {
         Ok(RateLimitDecision::Allow) | Err(_) => {
             let mut response = next.run(request).await;
             if is_public_authentication_failure(&mut response).await {
-                let _ = state
-                    .rate_limiter
-                    .check_and_consume(&RateLimitKey::ClientAddrFailure(address))
-                    .await;
+                let _ = state.rate_limiter.check_and_consume(&failure_key).await;
             }
             response
         }
