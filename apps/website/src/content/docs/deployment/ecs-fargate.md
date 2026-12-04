@@ -177,7 +177,7 @@ Terraform creates two Identity and Access Management (IAM) roles:
 - `logs:CreateLogStream`, `logs:PutLogEvents`.
 
 **Task role**, used by the running container to access AWS services:
-- DynamoDB: `GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Query`, `BatchWriteItem`.
+- DynamoDB: `GetItem`, `BatchGetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `BatchWriteItem`, `Query`, `Scan`.
 - KMS: `Sign`, `GetPublicKey`.
 - SQS: `SendMessage`.
 

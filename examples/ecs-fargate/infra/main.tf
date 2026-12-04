@@ -466,11 +466,15 @@ resource "aws_iam_role_policy" "ecs_task_permissions" {
     Statement = [
       {
         Effect = "Allow"
+        # The Batch actions are for sessions, which move to DynamoDB if you
+        # remove [session_repository] from config/fargate.toml.
         Action = [
           "dynamodb:GetItem",
+          "dynamodb:BatchGetItem",
           "dynamodb:PutItem",
           "dynamodb:UpdateItem",
           "dynamodb:DeleteItem",
+          "dynamodb:BatchWriteItem",
           "dynamodb:Query",
           "dynamodb:Scan"
         ]
