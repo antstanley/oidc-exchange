@@ -1760,6 +1760,134 @@ async fn a_suspension_that_cannot_cancel_codes_still_revokes_the_sessions() {
     assert_eq!(unredeemed().await, 0);
 }
 
+/// A harness whose user has a live session and an unredeemed code, which is
+/// returned with the user's id.
+async fn with_session_and_code() -> (Harness, String, String) {
+    let h = Harness::new(config());
+    let (opened, _) = issued_code(&h, &["mcp:read"]).await;
+    h.service
+        .oauth_exchange_code(exchange_request(&opened, VERIFIER))
+        .await
+        .expect("redeem");
+    let (code, _) = issued_code(&h, &["mcp:read"]).await;
+    let user_id = only_user_id(&h).await;
+    (h, user_id, code)
+}
+
+/// What an operator does after a deletion that did not succeed: delete the user
+/// again, and if that is refused because the user is already deleted, revoke
+/// their sessions. Returns how many that revoked, or `None` if it was not
+/// needed. Afterwards nothing is left, and every step can be repeated.
+async fn finish_deletion(h: &Harness, user_id: &str, code: &str, case: &str) -> Option<u64> {
+    let revoke = async || {
+        h.service
+            .admin_revoke_user_sessions(&operator(), user_id, None)
+            .await
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"))
+    };
+    let revoked = match h.service.admin_delete_user(&operator(), user_id).await {
+        Ok(()) => None,
+        Err(Error::InvalidRequest { .. }) => Some(revoke().await),
+        Err(other) => panic!("{case}: {other:?}"),
+    };
+
+    assert!(h.repo.get_all_sessions().await.is_empty(), "{case}");
+    let codes = h.repo.get_all_authorization_codes().await;
+    assert!(codes.iter().all(|c| c.consumed_at.is_some()), "{case}");
+    let redeemed = h
+        .service
+        .oauth_exchange_code(exchange_request(code, VERIFIER))
+        .await;
+    assert!(
+        matches!(redeemed, Err(Error::InvalidGrant { .. })),
+        "{case}: {redeemed:?}"
+    );
+
+    assert_eq!(revoke().await, 0, "{case}");
+    let deleted = h.service.admin_delete_user(&operator(), user_id).await;
+    assert!(
+        matches!(deleted, Err(Error::InvalidRequest { .. })),
+        "{case}: {deleted:?}"
+    );
+    let user = h.repo.get_user_by_id(user_id).await.expect("read");
+    assert_eq!(user.expect("kept").status, UserStatus::Deleted, "{case}");
+    revoked
+}
+
+/// A deletion that could not cancel the codes, or revoke the sessions, or do
+/// either, reports the error and has still deleted the user. Once the store works again,
+/// revoking the user's sessions removes what is left. The audit event and the
+/// notice of the deletion itself are not sent any more.
+#[tokio::test]
+async fn a_deletion_that_failed_can_be_finished() {
+    for (codes_fail, sessions_fail, left) in [(true, false, 1), (false, true, 1), (true, true, 2)] {
+        let case = format!("codes fail: {codes_fail}, sessions fail: {sessions_fail}");
+        let (h, user_id, code) = with_session_and_code().await;
+        h.repo.set_code_list_fail_mode(codes_fail);
+        h.repo.set_session_fail_mode(sessions_fail).await;
+        let deleted = h.service.admin_delete_user(&operator(), &user_id).await;
+        assert!(
+            matches!(deleted, Err(Error::StoreError { .. })),
+            "{case}: {deleted:?}"
+        );
+        let revoked = h
+            .service
+            .admin_revoke_user_sessions(&operator(), &user_id, None)
+            .await;
+        assert!(
+            matches!(revoked, Err(Error::StoreError { .. })),
+            "{case}: {revoked:?}"
+        );
+
+        h.repo.set_code_list_fail_mode(false);
+        h.repo.set_session_fail_mode(false).await;
+        let revoked = finish_deletion(&h, &user_id, &code, &case).await;
+        assert_eq!(revoked, Some(left), "{case}");
+
+        let events = h.events_of(AuditEventType::AllSessionsRevoked).await;
+        assert_eq!(events[0].operator, Some(operator()), "{case}");
+        assert_eq!(events[0].actor.as_deref(), Some(user_id.as_str()), "{case}");
+        assert_eq!(events[0].detail["sessions_revoked"], left, "{case}");
+        assert!(h.events_of(AuditEventType::UserDeleted).await.is_empty());
+        let notices = h.user_sync.calls().await;
+        assert!(
+            !notices
+                .iter()
+                .any(|n| matches!(n, UserSyncCall::Deleted(_))),
+            "{case}"
+        );
+    }
+}
+
+/// The same for a deletion that is cut off, by a timeout or a closed connection,
+/// before any one of its store calls.
+#[tokio::test]
+async fn a_deletion_that_was_cut_off_can_be_finished() {
+    let mut revoked = Vec::new();
+    for calls in 0.. {
+        let (h, user_id, code) = with_session_and_code().await;
+        h.repo.set_step_mode(true);
+        let operator = operator();
+        let deletion = h.service.admin_delete_user(&operator, &user_id);
+        let mut deletion = Box::pin(tokio::task::unconstrained(deletion));
+        let mut cx = Context::from_waker(Waker::noop());
+        // Each poll runs up to the next store call.
+        let finished = (0..=calls).any(|_| deletion.as_mut().poll(&mut cx).is_ready());
+        drop(deletion);
+        h.repo.set_step_mode(false);
+        if finished {
+            break;
+        }
+        revoked.push(finish_deletion(&h, &user_id, &code, &format!("{calls} store calls")).await);
+    }
+    // Cut off before the status write, the second deletion does everything.
+    // After it, both the code and the session are left at first, and at the
+    // last store call only the session.
+    assert_eq!(revoked.first(), Some(&None));
+    assert_eq!(revoked.iter().flatten().next(), Some(&2), "{revoked:?}");
+    assert_eq!(revoked.last(), Some(&Some(1)), "{revoked:?}");
+}
+
 #[tokio::test]
 async fn narrowing_by_session_id_narrows_the_unredeemed_code() {
     let h = Harness::new(config());

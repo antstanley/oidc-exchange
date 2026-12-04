@@ -1526,13 +1526,9 @@ async fn revoke_all_sessions_counts_is_idempotent_and_keeps_user_active() {
 }
 
 #[tokio::test]
-async fn revoke_all_sessions_unknown_or_deleted_user_is_404() {
-    use oidc_exchange_core::ports::UserRepository;
-    let (app, repo, audit) = build_admin_plane_with_store_and_audit();
-    let (user_id, _) = seed_user_with_session(&repo).await;
-
+async fn revoke_all_sessions_unknown_user_is_404() {
+    let (app, _repo, audit) = build_admin_plane_with_store_and_audit();
     let unknown = app
-        .clone()
         .oneshot(delete_request("/internal/users/usr_missing/sessions", true))
         .await
         .unwrap();
@@ -1541,18 +1537,57 @@ async fn revoke_all_sessions_unknown_or_deleted_user_is_404() {
         body_to_json(unknown.into_body()).await["error"],
         "not_found"
     );
+    assert!(audit.events().await.is_empty());
+}
 
-    repo.delete_user(&user_id).await.expect("soft delete");
-    let deleted = app
-        .oneshot(delete_request(
-            &format!("/internal/users/{user_id}/sessions"),
-            true,
-        ))
+/// A deletion that fails after it has written the status. Deleting the user
+/// again is refused, and revoking all their sessions is what finishes it.
+#[tokio::test]
+async fn revoke_all_sessions_finishes_a_deletion_that_failed() {
+    let (app, repo, _audit) = build_admin_plane_with_store_and_audit();
+    let (user_id, session) = seed_user_with_session(&repo).await;
+    let user_uri = format!("/internal/users/{user_id}");
+    let sessions_uri = format!("{user_uri}/sessions");
+    let delete = async |uri: &str| {
+        let response = app
+            .clone()
+            .oneshot(delete_request(uri, true))
+            .await
+            .unwrap();
+        (response.status(), body_to_json(response.into_body()).await)
+    };
+
+    repo.set_session_fail_mode(true).await;
+    let (status, _) = delete(&user_uri).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let (status, _) = delete(&sessions_uri).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    repo.set_session_fail_mode(false).await;
+
+    let (status, body) = delete(&user_uri).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_request");
+    let (status, _) = delete(&session_uri(&user_id, &session)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(repo.get_all_sessions().await.len(), 1);
+
+    for left in [1, 0] {
+        let (status, body) = delete(&sessions_uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "sessions_revoked": left }));
+        assert!(repo.get_all_sessions().await.is_empty());
+    }
+    let user = app
+        .oneshot(
+            Request::builder()
+                .uri(&user_uri)
+                .header("authorization", format!("Bearer {TEST_SECRET}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
-    assert_eq!(deleted.status(), StatusCode::NOT_FOUND);
-    assert_eq!(repo.get_all_sessions().await.len(), 1, "nothing revoked");
-    assert!(audit.events().await.is_empty());
+    assert_eq!(body_to_json(user.into_body()).await["status"], "deleted");
 }
 
 #[tokio::test]

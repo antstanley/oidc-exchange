@@ -241,7 +241,7 @@ With `oauth21.enabled = true`, `POST /token` also serves the OAuth 2.1 `authoriz
 | PATCH | `/internal/users/{id}/claims` | Merge user claims |
 | DELETE | `/internal/users/{id}/claims` | Clear user claims |
 | GET | `/internal/users/{id}/sessions` | List the user's live sessions, newest first (at most 50), with `session_kind`, `audience`, `client_id`, `client_name`, and `scopes` |
-| DELETE | `/internal/users/{id}/sessions` | Revoke all of the user's live sessions, or only one kind with `?session_kind=first_party\|oauth_client`; returns `{ "sessions_revoked": <n> }` (the user stays active) |
+| DELETE | `/internal/users/{id}/sessions` | Revoke all of the user's live sessions, or only one kind with `?session_kind=first_party\|oauth_client`; returns `{ "sessions_revoked": <n> }` (the user's status does not change) |
 | DELETE | `/internal/users/{id}/sessions/{sessionId}` | Revoke one live session by the `ses_…` id the list returned; `204` |
 | PATCH | `/internal/users/{id}/sessions/{sessionId}/scopes` | Permanently narrow an OAuth client session's granted scopes (`{ "scopes": [...] }`, a subset of the current ones) |
 | GET | `/internal/oauth/transactions/{txId}` | Consent details for a pending OAuth 2.1 authorization (only when `oauth21.enabled = true`) |

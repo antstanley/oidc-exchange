@@ -271,6 +271,8 @@ The webhook sends this payload:
 
 The event types are `user.created`, `user.updated`, and `user.deleted`. If user synchronization fails, the service logs a warning with `tracing::warn!`. The failure does not fail the original request.
 
+A change that fails halfway sends no event, even if the user was already changed. This matters most for a deletion, because you cannot repeat it: see [If deleting a user fails](/guides/api-reference/#if-deleting-a-user-fails).
+
 ### Verifying a delivery (receiver contract)
 
 Each delivery is authenticated and identified by three headers:

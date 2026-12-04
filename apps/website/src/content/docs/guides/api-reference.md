@@ -384,7 +384,7 @@ shared_secret = "${INTERNAL_API_SECRET}"
 | PATCH | `/internal/users/{id}` | Update a user |
 | DELETE | `/internal/users/{id}` | Soft-delete a user (revokes all sessions) |
 | GET | `/internal/users/{id}/sessions` | List the user's live sessions, newest first, at most 50 (404 for an unknown or soft-deleted user) |
-| DELETE | `/internal/users/{id}/sessions` | Revoke all of the user's sessions, or only one kind with `?session_kind=first_party\|oauth_client`; returns `{ "sessions_revoked": <n> }` (400 for an invalid `session_kind`, 404 for an unknown or soft-deleted user) |
+| DELETE | `/internal/users/{id}/sessions` | Revoke all of the user's sessions, or only one kind with `?session_kind=first_party\|oauth_client`; returns `{ "sessions_revoked": <n> }` (400 for an invalid `session_kind`, 404 for an unknown user) |
 | DELETE | `/internal/users/{id}/sessions/{sessionId}` | Revoke one session by its `ses_…` id; `204` (404 for an unknown or soft-deleted user, or an id that names no current session of that user) |
 | PATCH | `/internal/users/{id}/sessions/{sessionId}/scopes` | Permanently narrow an OAuth client session's granted scopes; returns the updated session |
 | GET | `/internal/users/{id}/claims` | Get a user's private claims |
@@ -420,10 +420,13 @@ after success is `404`.
 
 ### DELETE /internal/users/{id}/sessions
 
-Revokes every session of the user and answers `200 { "sessions_revoked": <n> }`. The user
-stays active. Repeating the call returns `{ "sessions_revoked": 0 }`. The list returns at most 50
+Revokes every session of the user and answers `200 { "sessions_revoked": <n> }`. The user's
+status does not change. Repeating the call returns `{ "sessions_revoked": 0 }`. The list returns at most 50
 sessions, but this call revokes them all, and it includes
 [sessions that the client has not opened yet](#sessions-that-the-client-has-not-opened-yet).
+
+This is the only session endpoint that also works for a deleted user. Use it if
+[deleting a user failed](#if-deleting-a-user-fails).
 
 Add `?session_kind=first_party` or `?session_kind=oauth_client` to revoke only sessions of that
 kind, leaving the other kind intact. Any other value (including an empty one) is `400
@@ -603,6 +606,22 @@ them again fails with `400 invalid_request`.
 
 A sign-in that is running when you delete the user is refused with `403 access_denied`. If
 `registration.mode` is `open`, the person can sign in again, which registers them as a new user.
+
+#### If deleting a user fails
+
+If the request fails with a `5xx` error or a `408` timeout, or you get no answer, the user may be
+deleted while some sessions or codes are left. Nobody can sign in or refresh with them, but they stay
+stored, with IP address, location and user agent, until they expire. To finish the deletion:
+
+1. Send the same request again. `200` means that the user is deleted and nothing is left.
+2. If the answer is `400 invalid_request`, the user was already deleted. Call
+   [`DELETE /internal/users/{id}/sessions`](#delete-internalusersidsessions) and repeat it until it
+   answers `200`. Then nothing is left.
+
+After step 2, the `user_deleted` audit event and the `user.deleted`
+[webhook](/architecture/adapters/#user-sync) of the deletion may be missing, and the service does not
+send them later. The audit log has an `all_sessions_revoked` event for the call in step 2. If another
+system relies on the webhook, tell it about the deletion yourself.
 
 ### Claims endpoints
 

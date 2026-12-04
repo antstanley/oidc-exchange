@@ -2293,6 +2293,12 @@ mod tests {
         user_status_contract::assert_overlapped_sign_in_is_refused(repo.clone(), repo).await;
     }
 
+    #[tokio::test]
+    async fn stopped_deletion_can_be_finished() {
+        let repo = MockRepository::new();
+        user_status_contract::assert_stopped_deletion_can_be_finished(repo.clone(), repo).await;
+    }
+
     const FAMILY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
     const FAMILY_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbb";
 

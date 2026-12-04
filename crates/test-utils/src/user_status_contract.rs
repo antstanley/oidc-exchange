@@ -14,9 +14,13 @@ use oidc_exchange_core::domain::{
     ClientAddr, OperatorAuthMechanism, OperatorPrincipal, TokenResponse,
 };
 use oidc_exchange_core::service::exchange::{ExchangeCredential, ExchangeRequest};
+use oidc_exchange_core::service::refresh::RefreshRequest;
 use oidc_exchange_core::service::AppService;
 
 use super::*;
+use crate::oauth21_contract::{
+    fixture_code, fixture_nonce_hash, oauth21_base_instant, seed_awaiting_consent,
+};
 
 /// The identity provider that the users of these tests sign in with.
 pub const PROVIDER: &str = "mock";
@@ -97,6 +101,10 @@ struct Fixture<U> {
 
 impl<U: UserRepository + 'static> Fixture<U> {
     fn new(users: U, sessions: impl SessionRepository + 'static) -> Self {
+        Self::with_config(users, sessions, Config::test_default())
+    }
+
+    fn with_config(users: U, sessions: impl SessionRepository + 'static, config: Config) -> Self {
         let provider = MockIdentityProvider::new(PROVIDER);
         let users = Arc::new(users);
         let meanwhile = Arc::new(Mutex::new(None));
@@ -114,7 +122,7 @@ impl<U: UserRepository + 'static> Fixture<U> {
             Box::new(MockRateLimiter::new()),
             providers,
             Box::new(MockClientResolver::new()),
-            Config::test_default(),
+            config,
         );
         Self {
             service: Arc::new(service),
@@ -440,4 +448,83 @@ pub async fn assert_sign_in_is_refused_after_the_status_write(
     );
     let live = f.service.admin_list_user_sessions(&user_id).await;
     assert!(live.expect("list").expect("not deleted").is_empty());
+}
+
+/// A deletion stops after it has written the status, and leaves two sessions,
+/// the record of a replaced refresh token, and a code that has not been
+/// redeemed. Revoking the user's sessions removes them, and can be repeated. The
+/// person has signed up again meanwhile, and keeps that session.
+pub async fn assert_stopped_deletion_can_be_finished(
+    users: impl UserRepository + 'static,
+    sessions: impl SessionRepository + 'static,
+) {
+    const SUBJECT: &str = "deletion-stopped";
+    let registered = users
+        .create_user(&NewUser {
+            external_id: SUBJECT.to_string(),
+            provider: PROVIDER.to_string(),
+            email: None,
+            display_name: None,
+        })
+        .await
+        .expect("register");
+    let user_id = registered.id;
+
+    let now = oauth21_base_instant();
+    let consent = seed_awaiting_consent(&sessions, SUBJECT, "code", now).await;
+    let mut code = fixture_code(SUBJECT, &consent, now);
+    code.user_id.clone_from(&user_id);
+    let approved = sessions
+        .approve_auth_transaction(&consent.tx_id, &fixture_nonce_hash(&consent), &code, now)
+        .await
+        .expect("approve");
+    assert!(matches!(approved, AuthTxDecisionResult::Applied(_)));
+
+    let mut config = Config::test_default();
+    config.oauth21.enabled = true;
+    let f = Fixture::with_config(users, sessions, config);
+    assert_eq!(f.sign_in(SUBJECT).await, user_id);
+    let tokens = sign_in(&f.service, &f.provider, SUBJECT)
+        .await
+        .expect("sign in");
+    let refresh = async |token: Option<Secret<String>>| {
+        f.service
+            .refresh(RefreshRequest {
+                refresh_token: token.expect("a refresh token").expose().clone(),
+                ..RefreshRequest::default()
+            })
+            .await
+    };
+    let tokens = refresh(tokens.refresh_token).await.expect("refresh");
+
+    f.users
+        .update_user(&user_id, &status_patch(UserStatus::Deleted))
+        .await
+        .expect("write the status");
+    let new_user_id = f.sign_in(SUBJECT).await;
+    assert_ne!(new_user_id, user_id);
+    let deleted = f.service.admin_delete_user(&operator(), &user_id).await;
+    assert!(
+        matches!(deleted, Err(Error::InvalidRequest { .. })),
+        "{deleted:?}"
+    );
+
+    for left in [3, 0] {
+        let revoked = f
+            .service
+            .admin_revoke_user_sessions(&operator(), &user_id, None)
+            .await
+            .expect("revoke");
+        assert_eq!(revoked, left);
+    }
+    assert_eq!(f.status_of(&user_id).await, UserStatus::Deleted);
+    refresh(tokens.refresh_token)
+        .await
+        .expect_err("the session is gone");
+
+    let kept = f.service.admin_list_user_sessions(&new_user_id).await;
+    assert_eq!(kept.expect("list").expect("not deleted").len(), 1);
+    let stats = f.service.admin_stats().await.expect("stats");
+    assert_eq!(stats.sessions.active, 1);
+    assert_eq!((stats.users.active, stats.users.deleted), (1, 1));
 }

@@ -270,10 +270,10 @@ const INVALID_SESSION_KIND_REASON: &str = "session_kind must be one of: first_pa
 /// revoke every session of the user, or only those of one kind, cancelling
 /// authorization codes that have not been redeemed unless the kind is
 /// `first_party`.
-/// `200 { "sessions_revoked": n }`; the user stays active. The filter is
-/// validated before the user is looked up (`400 invalid_request` for any
-/// other value, including empty or repeated); `404` for an unknown or
-/// soft-deleted user.
+/// `200 { "sessions_revoked": n }`; the user's status does not change. The
+/// filter is validated before the user is looked up (`400 invalid_request` for
+/// any other value, including empty or repeated); `404` for an unknown user. A
+/// soft-deleted user is accepted, to finish a deletion that stopped halfway.
 pub async fn revoke_user_sessions(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,

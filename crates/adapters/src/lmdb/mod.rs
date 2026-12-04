@@ -2109,6 +2109,19 @@ mod single_use_tests {
         user_status_contract::assert_overlapped_sign_in_is_refused(users, repo).await;
     }
 
+    /// Users in SQLite, sessions in LMDB.
+    #[tokio::test]
+    async fn stopped_deletion_can_be_finished() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("users.sqlite3");
+        let pool = crate::sqlite::create_pool(path.to_str().expect("utf8 path"))
+            .await
+            .expect("open SQLite");
+        let users = crate::sqlite::SqliteRepository::new(pool, TEST_REUSE_RETENTION_SECS);
+        let TestRepo { repo, _dir } = create_test_repo().await;
+        user_status_contract::assert_stopped_deletion_can_be_finished(users, repo).await;
+    }
+
     /// Store one distinct, already-expired session, returning the store
     /// outcome so the fill loop can detect the insertion boundary.
     async fn seed_expired_session(
