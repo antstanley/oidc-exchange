@@ -373,6 +373,12 @@ const ROSTER_PRUNE_MAX: usize = 50;
 /// until then.
 const ROSTER_PRUNE_MARGIN: SignedDuration = SignedDuration::from_hours(1);
 
+/// How long one pruning may take before the sign-in or refresh goes on without
+/// it. A pruning makes up to 6 requests and normally takes well under a second.
+/// But while DynamoDB throttles the table, the retries of its deletes alone can
+/// take 12 seconds, which is too much of `server.request_timeout`.
+const ROSTER_PRUNE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// DynamoDB cancellation-reason code for an update that it cannot apply, such
 /// as one that makes an item larger than 400 KB.
 const VALIDATION_ERROR_CODE: &str = "ValidationError";
@@ -1070,10 +1076,15 @@ impl DynamoRepository {
     }
 
     /// Remove what has ended from the user's roster ([`Self::try_prune_roster`]).
-    /// A failure is only logged: the sign-in or refresh can do without it.
+    /// A failure is only logged: the sign-in or refresh can do without it. So
+    /// is a pruning that takes longer than [`ROSTER_PRUNE_TIMEOUT`], which is
+    /// abandoned. It can be abandoned after any of its requests, because the
+    /// roster then still names everything that is in the table.
     async fn prune_roster(&self, user_id: &str) {
-        if let Err(error) = self.try_prune_roster(user_id).await {
-            warn!(%error, "pruning a user's session roster failed");
+        match tokio::time::timeout(ROSTER_PRUNE_TIMEOUT, self.try_prune_roster(user_id)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(%error, "pruning a user's session roster failed"),
+            Err(_) => warn!("pruning a user's session roster took too long and was abandoned"),
         }
     }
 
@@ -7468,6 +7479,42 @@ mod tests {
         refresh(&repo, &chain.gen1, &gen2).await;
 
         let _ = client.delete_table().table_name(table).send().await;
+    }
+
+    /// A pruning that takes too long is abandoned, and the sign-in goes on.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_slow_pruning_is_abandoned() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-prune-slow";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let user = "usr_prune_slow";
+        seed_fixture_users(&client, TABLE, &[user]).await;
+        // The pruning's second request is held back for longer than a pruning
+        // may take.
+        let repo = repo_with_hook(TABLE, |operation, earlier| {
+            if (operation, earlier) == ("TransactGetItems", 0) {
+                std::thread::sleep(ROSTER_PRUNE_TIMEOUT + Duration::from_millis(100));
+            }
+        })
+        .await;
+        let session = |n| session_contract::family_chain("dynamo:prune-slow", n, user).gen0;
+        // An expired session that is still in the table. The pruning has to
+        // delete it before it updates the roster, so it cannot get that far.
+        let mut expired = with_last_digit(session(0), 'f');
+        expired.expires_at = Timestamp::now() - SignedDuration::from_hours(2);
+        repo.store_refresh_token(&expired).await.expect("store");
+
+        let new = with_last_digit(session(1), '0');
+        repo.store_refresh_token(&new).await.expect("sign in");
+
+        let roster = repo.get_user_roster(user).await.expect("roster");
+        assert_eq!(
+            sorted(roster.sessions),
+            sorted(vec![hash_of(&expired), hash_of(&new)])
+        );
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
     }
 
     /// What sign-ins and refreshes cost, with and without a pruning.

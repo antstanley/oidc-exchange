@@ -8,7 +8,7 @@ With DynamoDB, the service keeps the list of each user's sessions in one item, a
 
 This affects you if you store sessions in DynamoDB. A list is full after about 1,550 sign-ins or 6,400 refreshes by one user. A client that refreshes every 15 minutes takes about 66 days, and two such clients half as long.
 
-Sign-ins and refreshes now remove entries that are no longer needed. About 1 in 8 of them makes 2 to 5 more DynamoDB requests for this, which use about 100 read units for a user with a long list. The others make none.
+Sign-ins and refreshes now remove entries that are no longer needed. About 1 in 8 of them makes 2 to 5 more DynamoDB requests for this, which use about 100 read units for a user with a long list, and up to about 400 while a list is nearly full. The others make none.
 
 **If a user is already locked out,** they can sign in again after you upgrade. To let them in before that, end all their sessions with `DELETE /internal/users/{id}/sessions`.
 

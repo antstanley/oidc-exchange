@@ -182,7 +182,10 @@ the live session has ended, it empties `live` and keeps the rest, as `revoke_ses
 conditioned on the `live` hash of every family it changes. If one of them has been refreshed or revoked
 since step 2, the pruning removes nothing.
 
-A pruning that fails is logged as a warning, and the sign-in or refresh goes on without it. If DynamoDB
+A pruning that fails is logged as a warning, and the sign-in or refresh goes on without it. So is one
+that takes longer than 5 seconds (`ROSTER_PRUNE_TIMEOUT`), which is abandoned: while DynamoDB throttles the
+table, the retries of step 3 alone can take 12 seconds. Step 3 comes before step 4, so a pruning that
+stops after any step leaves a roster that still names every item in the table. If DynamoDB
 refuses the write because the roster is full, the call prunes the roster, whether it is its turn or not,
 and tries the write once more. So a user whose roster was filled by an older version can sign in again
 without any other step.
