@@ -59,6 +59,8 @@
 //! | [`assert_rotation_preserves_absolute_expiry`] | SR2 (expiry inheritance) |
 //! | [`assert_listing_returns_live_generations_newest_first`] | listing |
 //! | [`assert_unlimited_listing_returns_every_session`] | listing (no limit) |
+//! | [`assert_listing_is_complete_while_sessions_are_refreshed`] | listing (during refreshes) |
+//! | [`assert_revocation_during_a_refresh_leaves_nothing_live`] | SR5 (during a refresh) |
 //! | [`assert_location_round_trips_and_survives_rotation`] | location |
 //! | [`assert_bulk_revocation_returns_session_count`] | SR5 (bulk count) |
 //! | [`assert_multi_audience_fields_round_trip_and_survive_rotation`] | multi-audience binding |
@@ -66,6 +68,7 @@
 //! | [`assert_update_session_scopes_is_compare_and_swap`] | scope narrowing CAS |
 //! | [`assert_rotation_refused_after_scope_narrowing`] | SR2 (scope preservation) |
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use oidc_exchange_core::domain::{
@@ -1018,6 +1021,148 @@ pub async fn assert_unlimited_listing_returns_every_session<S: SessionRepository
     repo.revoke_all_user_sessions(&user).await.expect("cleanup");
 }
 
+/// Sessions refreshed and times each is refreshed by
+/// [`assert_listing_is_complete_while_sessions_are_refreshed`]. A listing that
+/// can lose a session to a refresh loses one within a few rounds.
+pub const REFRESHED_LISTING_SESSIONS: usize = 5;
+pub const REFRESHED_LISTING_ROUNDS: u32 = 40;
+
+/// **Listing during refreshes.** A session that is live for the whole of a
+/// `list_live_sessions` call is in the result, once, however often it is
+/// refreshed meanwhile. Lists in a loop while another task refreshes every
+/// session in turn.
+pub async fn assert_listing_is_complete_while_sessions_are_refreshed<
+    S: SessionRepository + ?Sized,
+>(
+    repo: &S,
+    tag: &str,
+) {
+    let base = capture_base_instant();
+    let user = LISTING_USER.to_string();
+    repo.revoke_all_user_sessions(&user).await.expect("reset");
+
+    let mut live: Vec<Session> = Vec::new();
+    for n in 0..REFRESHED_LISTING_SESSIONS {
+        let session = listing_family(
+            tag,
+            &format!("refreshed-{n}"),
+            &user,
+            base,
+            n as i64,
+            86_400,
+        );
+        repo.store_refresh_token(&session).await.expect("store");
+        live.push(session);
+    }
+    let expected: Vec<String> = live.iter().map(|s| s.family_id.clone()).collect();
+
+    let refreshing = AtomicBool::new(true);
+    let refresh = async {
+        for generation in 1..=REFRESHED_LISTING_ROUNDS {
+            for session in &mut live {
+                let hash = fixture_hash(&format!("{tag}:{}:{generation}", session.family_id));
+                let next = successor_of(session, generation, hash);
+                assert!(
+                    repo.rotate_refresh_token(session.refresh_token_hash.expose(), &next)
+                        .await
+                        .expect("refresh"),
+                    "nothing else refreshes this session"
+                );
+                *session = next;
+                // Lets the listing run on a store that never waits.
+                tokio::task::yield_now().await;
+            }
+        }
+        refreshing.store(false, Ordering::SeqCst);
+    };
+    let list = async {
+        let mut listings = 0_usize;
+        while refreshing.load(Ordering::SeqCst) {
+            let listed = repo
+                .list_live_sessions(&user, base, usize::MAX)
+                .await
+                .expect("list during refreshes");
+            let families: Vec<String> = listed.into_iter().map(|s| s.family_id).collect();
+            assert_eq!(
+                families, expected,
+                "listing {listings}: every session is live throughout, so each must be listed once"
+            );
+            listings += 1;
+            tokio::task::yield_now().await;
+        }
+        listings
+    };
+    let ((), listings) = tokio::join!(refresh, list);
+    assert!(listings > 0, "the listings must overlap the refreshes");
+    repo.revoke_all_user_sessions(&user).await.expect("cleanup");
+}
+
+/// Times [`assert_revocation_during_a_refresh_leaves_nothing_live`] repeats
+/// each of its three revocations.
+pub const REVOKED_DURING_REFRESH_ROUNDS: usize = 20;
+
+/// **SR5 (revocation during a refresh).** When a session is refreshed while it
+/// is being revoked, through any of the three revocation methods, no generation
+/// of it is live once the revocation has returned `Ok`. A revocation may also
+/// fail, and can then be repeated.
+pub async fn assert_revocation_during_a_refresh_leaves_nothing_live<
+    S: SessionRepository + ?Sized,
+>(
+    repo: &S,
+    tag: &str,
+) {
+    let user = LISTING_USER;
+    repo.revoke_all_user_sessions(user).await.expect("reset");
+
+    for round in 0..REVOKED_DURING_REFRESH_ROUNDS {
+        for method in ["family", "all", "kind"] {
+            let chain = family_chain(&format!("{tag}:{method}"), round, user);
+            let gen0 = as_oauth_client(chain.gen0.clone(), &[]);
+            let gen1 = as_oauth_client(chain.gen1.clone(), &[]);
+            repo.store_refresh_token(&gen0).await.expect("store gen0");
+
+            let refresh = repo.rotate_refresh_token(gen0.refresh_token_hash.expose(), &gen1);
+            let revoke = async {
+                match method {
+                    "family" => repo.revoke_family(&chain.family_id).await,
+                    "all" => repo.revoke_all_user_sessions(user).await,
+                    _ => {
+                        repo.revoke_user_sessions_by_kind(user, SessionKind::OauthClient)
+                            .await
+                    }
+                }
+            };
+            // Alternate which of the two starts first.
+            let revoked = if round % 2 == 0 {
+                tokio::join!(revoke, refresh).0
+            } else {
+                tokio::join!(refresh, revoke).1
+            };
+            if revoked.is_err() {
+                repo.revoke_all_user_sessions(user).await.expect("repeat");
+            }
+
+            for session in [&gen0, &gen1] {
+                assert!(
+                    repo.get_session_by_refresh_token(&session.refresh_token_hash)
+                        .await
+                        .expect("read after revoke")
+                        .is_none(),
+                    "{method} round {round}: generation {} survived the revocation",
+                    session.generation
+                );
+            }
+            assert!(
+                repo.list_live_sessions(user, Timestamp::now(), usize::MAX)
+                    .await
+                    .expect("list after revoke")
+                    .is_empty(),
+                "{method} round {round}: the user still lists a live session"
+            );
+        }
+    }
+}
+
 /// **SR5 (bulk count).** `revoke_all_user_sessions` returns the number of
 /// **sessions** removed (families with a live generation), not the number of
 /// records: a rotated
@@ -1220,6 +1365,9 @@ pub async fn assert_full_conformance<S: SessionRepository + Send + Sync + ?Sized
     assert_rotation_preserves_absolute_expiry(repo, &format!("{tag}:expiry")).await;
     assert_listing_returns_live_generations_newest_first(repo, &format!("{tag}:listing")).await;
     assert_unlimited_listing_returns_every_session(repo, &format!("{tag}:listall")).await;
+    assert_listing_is_complete_while_sessions_are_refreshed(repo, &format!("{tag}:listrace")).await;
+    assert_revocation_during_a_refresh_leaves_nothing_live(repo, &format!("{tag}:revokerace"))
+        .await;
     assert_location_round_trips_and_survives_rotation(repo, &format!("{tag}:location")).await;
     assert_bulk_revocation_returns_session_count(repo, &format!("{tag}:bulkcount")).await;
     assert_multi_audience_fields_round_trip_and_survive_rotation(repo, &format!("{tag}:binding"))

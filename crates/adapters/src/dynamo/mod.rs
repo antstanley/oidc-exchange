@@ -7,10 +7,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex as TokioMutex;
 
 use async_trait::async_trait;
+use aws_sdk_dynamodb::operation::transact_get_items::TransactGetItemsError;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
+use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::types::{
-    AttributeValue, Delete, DeleteRequest, KeysAndAttributes, Put, ReturnConsumedCapacity,
-    TransactWriteItem, Update, WriteRequest,
+    AttributeValue, Delete, DeleteRequest, Get, KeysAndAttributes, Put, ReturnConsumedCapacity,
+    TransactGetItem, TransactWriteItem, Update, WriteRequest,
 };
 use oidc_exchange_core::domain::{
     is_valid_family_id, AuthCodeConsumeResult, AuthTransaction, AuthTransactionState,
@@ -288,14 +290,23 @@ const BATCH_WRITE_MAX_ATTEMPTS: u32 = 8;
 /// limit.
 const BATCH_GET_MAX_KEYS: usize = 100;
 
+/// Maximum number of items in one `TransactGetItems` request — the service's
+/// hard limit.
+const TRANSACT_GET_MAX_ITEMS: usize = 100;
+
+/// Maximum number of times a listing reads sessions again because, each time,
+/// one had just been refreshed or the user's roster was being written. After
+/// that it fails, so that it never leaves out a live session.
+const LISTING_MAX_ATTEMPTS: u32 = 5;
+
 /// Maximum number of items in one `BatchWriteItem` request — the service's
 /// hard limit. Every delete fan-out chunks its key list by this constant.
 const BATCH_WRITE_MAX_ITEMS: usize = 25;
 
-/// Maximum number of read-delete-confirm attempts a roster-driven revocation
-/// (`revoke_family`) makes when its confirming re-read shows the roster
-/// changed mid-flight (a concurrent transactional mutation landed). Bounded
-/// so a relentlessly contested family errors instead of looping forever.
+/// Maximum number of read-delete-clear attempts a roster-driven revocation
+/// makes when the condition of its clear shows that the roster changed
+/// mid-flight (a concurrent transactional mutation landed). Bounded so a
+/// relentlessly contested family errors instead of looping forever.
 const REVOCATION_MAX_ATTEMPTS: u32 = 5;
 
 /// Base delay, in milliseconds, for the capped exponential backoff between `BatchWriteItem`
@@ -342,12 +353,6 @@ where
     })
 }
 
-/// Whether two roster member lists name the same hash set, order-insensitively
-/// (string sets in DynamoDB are unordered, so list order carries no meaning).
-fn same_members(a: &[String], b: &[String]) -> bool {
-    a.len() == b.len() && a.iter().all(|hash| b.contains(hash))
-}
-
 /// Maximum number of roster entries (family keys and/or live hashes) one
 /// kind-filtered revocation removes per `UpdateItem`, keeping each update
 /// expression and its placeholder maps well inside DynamoDB's expression
@@ -384,7 +389,6 @@ enum RosterSwap {
 #[derive(Debug)]
 struct KindSelection {
     families: HashMap<String, FamilyRoster>,
-    /// Sorted, so two selections compare independently of set order.
     legacy: Vec<String>,
 }
 
@@ -396,7 +400,7 @@ impl KindSelection {
             .filter(|(_, family)| family.session_kind == session_kind)
             .map(|(id, family)| (id.clone(), family.clone()))
             .collect();
-        let mut legacy: Vec<String> = if session_kind == SessionKind::FirstParty {
+        let legacy: Vec<String> = if session_kind == SessionKind::FirstParty {
             roster
                 .sessions
                 .iter()
@@ -406,25 +410,11 @@ impl KindSelection {
         } else {
             Vec::new()
         };
-        legacy.sort();
         Self { families, legacy }
     }
 
     fn is_empty(&self) -> bool {
         self.families.is_empty() && self.legacy.is_empty()
-    }
-
-    /// Whether `other` names exactly the same matching families (same live
-    /// pointer, same member set) and the same unclaimed legacy hashes.
-    /// Mutations confined to families of the other kind do not register.
-    fn same_as(&self, other: &Self) -> bool {
-        self.legacy == other.legacy
-            && self.families.len() == other.families.len()
-            && self.families.iter().all(|(id, family)| {
-                other.families.get(id).is_some_and(|f| {
-                    f.live == family.live && same_members(&f.members, &family.members)
-                })
-            })
     }
 }
 
@@ -618,6 +608,86 @@ impl DynamoRepository {
             Some(item) => UserRoster::from_item(&item),
             None => Ok(UserRoster::default()),
         }
+    }
+
+    /// Read again the sessions that a listing did not find although the roster
+    /// named them, given as `(live hash, family_id)`, and return those that
+    /// are live after all.
+    ///
+    /// Most have expired: DynamoDB removes the session, and the roster goes on
+    /// naming it. But a refresh may have replaced one while the listing read
+    /// it. `TransactGetItems` reads the roster and the sessions as of one
+    /// moment, so a session that is missing while the roster still names it
+    /// has ended. Repeating the plain reads would not show that, because while
+    /// a refresh commits, they can return only some of its writes.
+    async fn read_missing_sessions(
+        &self,
+        user_id: &str,
+        mut missing: Vec<(String, String)>,
+    ) -> Result<Vec<Session>> {
+        assert!(
+            missing.len() < TRANSACT_GET_MAX_ITEMS,
+            "read_missing_sessions: the roster takes one place in the request"
+        );
+        let mut sessions = Vec::new();
+        for attempt in 1..=LISTING_MAX_ATTEMPTS {
+            let keys = std::iter::once((
+                AttributeValue::S(format!("USER#{user_id}")),
+                Self::user_sk(),
+            ))
+            .chain(
+                missing
+                    .iter()
+                    .map(|(live, _)| (Self::session_pk(live), Self::session_sk())),
+            );
+            let mut request = self.client.transact_get_items();
+            for (pk, sk) in keys {
+                let get = Get::builder()
+                    .table_name(&self.table_name)
+                    .key("pk", pk)
+                    .key("sk", sk)
+                    .build()
+                    .map_err(Self::store_err)?;
+                request = request.transact_items(TransactGetItem::builder().get(get).build());
+            }
+            let items = match request.send().await {
+                Ok(output) => output.responses.unwrap_or_default(),
+                Err(err) if Self::read_contended(&err) => {
+                    Self::oauth21_backoff(attempt + 1).await;
+                    continue;
+                }
+                Err(err) => return Err(Self::store_err(err)),
+            };
+            if items.len() != missing.len() + 1 {
+                return Err(Error::StoreError {
+                    detail: "TransactGetItems must answer for every item it was asked for"
+                        .to_string(),
+                });
+            }
+
+            let mut items = items.into_iter().map(|response| response.item);
+            let roster = match items.next().flatten() {
+                Some(item) => UserRoster::from_item(&item)?,
+                None => UserRoster::default(),
+            };
+            let mut moved = Vec::new();
+            for ((live, family_id), item) in missing.into_iter().zip(items) {
+                if let Some(item) = item {
+                    sessions.push(item_to_session(&item)?);
+                } else if let Some(family) = roster.families.get(&family_id) {
+                    if !family.live.is_empty() && family.live != live {
+                        moved.push((family.live.clone(), family_id));
+                    }
+                }
+            }
+            if moved.is_empty() {
+                return Ok(sessions);
+            }
+            missing = moved;
+        }
+        Err(Error::StoreError {
+            detail: "list_live_sessions: the user's sessions kept changing; retry".to_string(),
+        })
     }
 
     /// Build the roster-maintenance `Update` statement targeting
@@ -910,6 +980,18 @@ impl DynamoRepository {
         }
     }
 
+    /// Whether a `TransactGetItems` call was refused because one of its items
+    /// was being written at that moment.
+    fn read_contended(err: &aws_sdk_dynamodb::error::SdkError<TransactGetItemsError>) -> bool {
+        match err.as_service_error() {
+            Some(TransactGetItemsError::TransactionCanceledException(tce)) => tce
+                .cancellation_reasons()
+                .iter()
+                .any(|reason| reason.code() == Some(TRANSACTION_CONFLICT_CODE)),
+            _ => false,
+        }
+    }
+
     /// Whether a cancelled `TransactWriteItems` call failed specifically on
     /// statement `statement_index`'s condition — and only such a failure is a
     /// compare-and-swap loss. A cancellation whose reasons are absent or name
@@ -1170,8 +1252,30 @@ impl DynamoRepository {
         Ok(user_ids)
     }
 
+    /// Send the update with which a revocation drops what it has deleted from
+    /// the roster. Its condition is that the roster still names the same live
+    /// sessions, and `false` means that it does not: a session was refreshed
+    /// or stored since the revocation read the roster.
+    ///
+    /// The check and the write have to be one step. A session that comes in
+    /// between them would be dropped from the roster while it is live, and no
+    /// listing or revocation would find it again. A plain read can also still
+    /// return the old roster while a refresh commits that has already replaced
+    /// the session.
+    async fn clear_roster(
+        update: aws_sdk_dynamodb::operation::update_item::builders::UpdateItemFluentBuilder,
+    ) -> Result<bool> {
+        match update.send().await {
+            Ok(_) => Ok(true),
+            Err(err) => match err.as_service_error() {
+                Some(UpdateItemError::ConditionalCheckFailedException(_)) => Ok(false),
+                _ => Err(Self::store_err(err)),
+            },
+        }
+    }
+
     /// One user's share of [`SessionRepository::revoke_family`]: the
-    /// converging read-delete-confirm-apply protocol described there, plus
+    /// converging read-delete-clear protocol described there, plus
     /// the exact-removal count for the entries this user's roster named.
     async fn revoke_family_for_user(&self, family_id: &str, user_id: &str) -> Result<u64> {
         // Entries whose deletion has already been counted across attempts, so
@@ -1234,23 +1338,10 @@ impl DynamoRepository {
                 self.batch_write_with_retry(requests).await?;
             }
 
-            // Confirm the roster still names exactly what was deleted before
-            // clearing the family's entry. A mismatch means a transactional
-            // mutation committed between the read and the deletes; retrying
-            // absorbs its effects into the next attempt.
-            let fresh = self.get_user_roster(user_id).await?;
-            let unchanged = match fresh.families.get(family_id) {
-                Some(f) => f.live == family.live && same_members(&f.members, &family.members),
-                None => false,
-            };
-            if !unchanged {
-                continue;
-            }
-
-            // Remove the family's roster entry and its live hash from the
-            // session set — only the confirmed-stale entries, never anything
-            // a concurrent writer may have added.
-            self.client
+            // Remove the family's entry and its live hash, unless a refresh
+            // moved the live pointer. The next attempt then absorbs its effects.
+            let clear = self
+                .client
                 .update_item()
                 .table_name(&self.table_name)
                 .key("pk", AttributeValue::S(format!("USER#{user_id}")))
@@ -1259,12 +1350,11 @@ impl DynamoRepository {
                 .expression_attribute_names("#s", "sessions")
                 .expression_attribute_names("#f", family_id)
                 .expression_attribute_values(":live", AttributeValue::Ss(vec![family.live.clone()]))
-                .condition_expression("attribute_exists(pk)")
-                .send()
-                .await
-                .map_err(Self::store_err)?;
-
-            return Ok(counted.len() as u64);
+                .condition_expression("families.#f.live = :deleted")
+                .expression_attribute_values(":deleted", AttributeValue::S(family.live.clone()));
+            if Self::clear_roster(clear).await? {
+                return Ok(counted.len() as u64);
+            }
         }
 
         Err(Error::StoreError {
@@ -2313,17 +2403,12 @@ impl SessionRepository for DynamoRepository {
     /// well-formed) family id removes nothing and returns `Ok(0)`.
     ///
     /// Each attempt reads the family's roster entry, deletes exactly the
-    /// items it names, then re-reads the roster: only when the entry still
-    /// names exactly what was deleted is the family's roster state removed.
-    /// A roster that changed underneath the deletes means a transactional
-    /// mutation (rotation, store, revoke) landed mid-flight, so the attempt
-    /// retries against the fresh roster — bounded by
-    /// [`REVOCATION_MAX_ATTEMPTS`], erroring rather than reporting partial
-    /// success. Once the live item is deleted, any concurrent rotation loses
-    /// its own CAS (its delete condition needs that item), so the confirming
-    /// re-read plus roster removal cannot be overtaken: the window the
-    /// protocol closes is the one where the mutation committed *before* the
-    /// deletes, and the re-read sees exactly that.
+    /// items it names, then removes the family's roster state on condition
+    /// that its live pointer has not moved. If it has, a rotation committed
+    /// before the deletes, so the attempt retries against the fresh roster —
+    /// bounded by [`REVOCATION_MAX_ATTEMPTS`], erroring rather than reporting
+    /// partial success. Once the live item is deleted, any concurrent rotation
+    /// loses its own CAS (its delete condition needs that item).
     #[instrument(skip(self), fields(family_id))]
     async fn revoke_family(&self, family_id: &str) -> Result<u64> {
         assert!(
@@ -2331,7 +2416,14 @@ impl SessionRepository for DynamoRepository {
             "revoke_family: malformed family id {family_id:?}"
         );
 
-        let user_ids = self.user_ids_for_family(family_id).await?;
+        let mut user_ids = self.user_ids_for_family(family_id).await?;
+        if user_ids.is_empty() {
+            // A refresh during the scan can delete the session before the scan
+            // gets to it, and put its replacement and its retirement record
+            // where the scan has already been. The record stays there, so a
+            // second scan finds it.
+            user_ids = self.user_ids_for_family(family_id).await?;
+        }
 
         let mut removed: u64 = 0;
         for user_id in user_ids {
@@ -2352,13 +2444,17 @@ impl SessionRepository for DynamoRepository {
         // eventually consistent index can omit a session written moments
         // earlier — see `get_user_roster`).
         let roster = self.get_user_roster(user_id).await?;
-        let pending: Vec<HashMap<String, AttributeValue>> = roster
+        let mut missing: HashMap<String, String> = roster
             .families
-            .values()
-            .filter(|family| !family.live.is_empty())
-            .map(|family| {
+            .into_iter()
+            .filter(|(_, family)| !family.live.is_empty())
+            .map(|(family_id, family)| (family.live, family_id))
+            .collect();
+        let pending: Vec<HashMap<String, AttributeValue>> = missing
+            .keys()
+            .map(|live| {
                 HashMap::from([
-                    ("pk".to_string(), Self::session_pk(&family.live)),
+                    ("pk".to_string(), Self::session_pk(live)),
                     ("sk".to_string(), Self::session_sk()),
                 ])
             })
@@ -2389,7 +2485,9 @@ impl SessionRepository for DynamoRepository {
                     .and_then(|mut responses| responses.remove(&self.table_name))
                 {
                     for item in &items {
-                        sessions.push(item_to_session(item)?);
+                        let session = item_to_session(item)?;
+                        missing.remove(session.refresh_token_hash.expose());
+                        sessions.push(session);
                     }
                 }
                 keys = output
@@ -2409,6 +2507,12 @@ impl SessionRepository for DynamoRepository {
                     });
                 }
             }
+        }
+
+        // The roster itself takes one place in each request.
+        let missing: Vec<(String, String)> = missing.into_iter().collect();
+        for chunk in missing.chunks(TRANSACT_GET_MAX_ITEMS - 1) {
+            sessions.extend(self.read_missing_sessions(user_id, chunk.to_vec()).await?);
         }
 
         sessions.retain(|s| s.expires_at > now);
@@ -2565,9 +2669,9 @@ impl SessionRepository for DynamoRepository {
     /// forever (`g3-dynamo-revoke-all-gsi-incompleteness`).
     ///
     /// The same converging protocol as `revoke_family`, scoped to the whole
-    /// roster: read, delete exactly what is named, confirm the roster did not
-    /// change mid-flight, then clear it — retrying bounded times when a
-    /// transactional mutation landed between the reads, erroring once the
+    /// roster: read, delete exactly what is named, then clear the roster on
+    /// condition that it did not change mid-flight — retrying bounded times
+    /// when a transactional mutation landed after the read, erroring once the
     /// budget is exhausted rather than reporting incomplete success.
     #[instrument(skip(self), fields(user_id))]
     async fn revoke_all_user_sessions(&self, user_id: &str) -> Result<u64> {
@@ -2639,42 +2743,33 @@ impl SessionRepository for DynamoRepository {
                 self.batch_write_with_retry(requests).await?;
             }
 
-            // Confirm-then-clear, mirroring revoke_family: only clear the
-            // roster once it still names exactly what was deleted.
-            let fresh = self.get_user_roster(user_id).await?;
-            let unchanged = fresh.sessions.len() == roster.sessions.len()
-                && fresh
-                    .sessions
-                    .iter()
-                    .all(|hash| roster.sessions.contains(hash))
-                && fresh.families.len() == roster.families.len()
-                && roster.families.iter().all(|(id, family)| {
-                    fresh.families.get(id).is_some_and(|f| {
-                        f.live == family.live && same_members(&f.members, &family.members)
-                    })
-                });
-            if !unchanged {
-                continue;
-            }
-
+            // Every sign-in and every refresh changes `sessions`, so comparing
+            // that set is enough.
+            //
             // `families` is reset to an empty map rather than removed: the
             // nested `SET families.#f = …` that `store_refresh_token` and a
             // legacy rotation issue needs the parent map to exist, so removing
             // it would leave the user unable to sign in again.
-            self.client
+            let clear = self
+                .client
                 .update_item()
                 .table_name(&self.table_name)
                 .key("pk", AttributeValue::S(format!("USER#{user_id}")))
                 .key("sk", Self::user_sk())
                 .update_expression("REMOVE #s SET families = :empty")
                 .expression_attribute_names("#s", "sessions")
-                .expression_attribute_values(":empty", AttributeValue::M(HashMap::new()))
-                .condition_expression("attribute_exists(pk)")
-                .send()
-                .await
-                .map_err(Self::store_err)?;
-
-            return Ok(sessions_removed);
+                .expression_attribute_values(":empty", AttributeValue::M(HashMap::new()));
+            // DynamoDB stores no empty set.
+            let clear = if roster.sessions.is_empty() {
+                clear.condition_expression("attribute_exists(pk) AND attribute_not_exists(#s)")
+            } else {
+                clear
+                    .condition_expression("#s = :deleted")
+                    .expression_attribute_values(":deleted", AttributeValue::Ss(roster.sessions))
+            };
+            if Self::clear_roster(clear).await? {
+                return Ok(sessions_removed);
+            }
         }
 
         Err(Error::StoreError {
@@ -2687,16 +2782,15 @@ impl SessionRepository for DynamoRepository {
 
     /// Revoke every family of one kind the user holds (SR5 scoped to that
     /// kind), leaving families of the other kind and their retirement records
-    /// untouched. The same converging read-delete-confirm-clear protocol as
+    /// untouched. The same converging read-delete-clear protocol as
     /// `revoke_all_user_sessions`, driven by the strongly consistent roster:
     /// each attempt selects the matching families (by their roster
     /// `session_kind`) plus — for `FirstParty` only — any pre-rotation live
     /// hash no family claims, deletes exactly the `SESSION#`/`RETIRED#` items
-    /// they name, and re-reads the roster. Only when the matching selection
-    /// is unchanged are its family keys and live hashes removed from the
-    /// roster; a mutation touching a matching family retries (bounded by
-    /// [`REVOCATION_MAX_ATTEMPTS`]), while mutations confined to the other
-    /// kind are ignored.
+    /// they name, and removes their family keys and live hashes from the
+    /// roster on condition that those hashes are still live there. A refresh
+    /// of a matching session retries (bounded by [`REVOCATION_MAX_ATTEMPTS`]),
+    /// while everything else that happens to the roster is ignored.
     ///
     /// The count is deduplicated across attempts by family id (and legacy
     /// hash), so a retry that re-names an already-deleted family cannot
@@ -2768,18 +2862,11 @@ impl SessionRepository for DynamoRepository {
                 self.batch_write_with_retry(requests).await?;
             }
 
-            // Confirm the matching selection did not change mid-flight before
-            // clearing its roster state; unrelated other-kind mutations are
-            // invisible to this comparison by construction.
-            let fresh = self.get_user_roster(user_id).await?;
-            if !KindSelection::of(&fresh, session_kind).same_as(&selection) {
-                continue;
-            }
-
-            // Remove only the confirmed matching roster state: each matching
-            // family's key and every non-empty live hash (a `DELETE` operand
-            // must be a non-empty string set). Chunked so the expression stays
-            // bounded however many families match.
+            // Remove only the matching roster state: each matching family's
+            // key and every non-empty live hash (a `DELETE` operand must be a
+            // non-empty string set). Chunked so the expression stays bounded
+            // however many families match. If one of them was refreshed, the
+            // next attempt takes care of what is left.
             let mut removals: Vec<(Option<&str>, Option<&str>)> = selection
                 .families
                 .iter()
@@ -2797,14 +2884,15 @@ impl SessionRepository for DynamoRepository {
                     .map(|hash| (None, Some(hash.as_str()))),
             );
 
+            let mut cleared = true;
             for chunk in removals.chunks(ROSTER_REMOVAL_CHUNK) {
+                let mut condition = "attribute_exists(pk)".to_string();
                 let mut update = self
                     .client
                     .update_item()
                     .table_name(&self.table_name)
                     .key("pk", AttributeValue::S(format!("USER#{user_id}")))
-                    .key("sk", Self::user_sk())
-                    .condition_expression("attribute_exists(pk)");
+                    .key("sk", Self::user_sk());
                 let mut family_paths: Vec<String> = Vec::new();
                 let mut live_hashes: Vec<String> = Vec::new();
                 for (index, (family_id, live)) in chunk.iter().enumerate() {
@@ -2814,6 +2902,13 @@ impl SessionRepository for DynamoRepository {
                         update = update.expression_attribute_names(placeholder, *family_id);
                     }
                     if let Some(live) = live {
+                        // A refresh takes the hash out of `sessions`.
+                        let placeholder = format!(":deleted{index}");
+                        condition.push_str(&format!(" AND contains(#s, {placeholder})"));
+                        update = update.expression_attribute_values(
+                            placeholder,
+                            AttributeValue::S(live.to_string()),
+                        );
                         live_hashes.push(live.to_string());
                     }
                 }
@@ -2833,14 +2928,17 @@ impl SessionRepository for DynamoRepository {
                     "every roster removal names a family key or a live hash"
                 );
 
-                update
+                let clear = update
                     .update_expression(clauses.join(" "))
-                    .send()
-                    .await
-                    .map_err(Self::store_err)?;
+                    .condition_expression(condition);
+                if !Self::clear_roster(clear).await? {
+                    cleared = false;
+                    break;
+                }
             }
-
-            return Ok(counted.len() as u64);
+            if cleared {
+                return Ok(counted.len() as u64);
+            }
         }
 
         Err(Error::StoreError {
@@ -6224,63 +6322,326 @@ mod tests {
         let _ = client.delete_table().table_name(table_name).send().await;
     }
 
-    /// A revocation racing one rotation of the same family either removes
-    /// the replacement too or errors — it never reports success with the
-    /// family alive (SR5).
+    /// Calls `before` ahead of each request with the operation's name and how
+    /// many requests for it came earlier, so that a test can change the table
+    /// in the middle of a repository call.
+    struct BeforeRequest<F> {
+        seen: Mutex<HashMap<String, usize>>,
+        before: F,
+    }
+
+    impl<F> std::fmt::Debug for BeforeRequest<F> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("BeforeRequest")
+        }
+    }
+
+    impl<F: Fn(&str, usize) + Send + Sync> aws_sdk_dynamodb::config::Intercept for BeforeRequest<F> {
+        fn name(&self) -> &'static str {
+            "before_request"
+        }
+
+        fn read_before_transmit(
+            &self,
+            context: &aws_smithy_runtime_api::client::interceptors::context::BeforeTransmitInterceptorContextRef<
+                '_,
+            >,
+            _runtime_components: &aws_sdk_dynamodb::config::RuntimeComponents,
+            _cfg: &mut aws_smithy_types::config_bag::ConfigBag,
+        ) -> std::result::Result<(), aws_smithy_runtime_api::box_error::BoxError> {
+            let target = context
+                .request()
+                .headers()
+                .get("x-amz-target")
+                .expect("every DynamoDB request names its operation");
+            let operation = target.rsplit('.').next().unwrap_or(target).to_string();
+            let earlier = {
+                let mut seen = self.seen.lock().expect("seen mutex");
+                let count = seen.entry(operation.clone()).or_default();
+                *count += 1;
+                *count - 1
+            };
+            (self.before)(&operation, earlier);
+            Ok(())
+        }
+    }
+
+    /// A repository on `table_name` whose requests first go through `before`.
+    async fn repo_with_hook(
+        table_name: &str,
+        before: impl Fn(&str, usize) + Send + Sync + 'static,
+    ) -> DynamoRepository {
+        let config = create_test_client()
+            .await
+            .config()
+            .to_builder()
+            .interceptor(BeforeRequest {
+                seen: Mutex::default(),
+                before,
+            })
+            .build();
+        DynamoRepository::new(
+            aws_sdk_dynamodb::Client::from_conf(config),
+            table_name.to_string(),
+            TEST_REUSE_RETENTION_SECS,
+        )
+    }
+
+    /// Run `work` against `table_name` to completion on a thread of its own,
+    /// which a hook of [`repo_with_hook`] can wait for.
+    fn run_on_table<Fut: Future<Output = ()>>(
+        table_name: &'static str,
+        work: impl FnOnce(DynamoRepository) -> Fut + Send + 'static,
+    ) {
+        std::thread::spawn(move || {
+            tokio::runtime::Runtime::new()
+                .expect("runtime")
+                .block_on(async {
+                    work(DynamoRepository::new(
+                        create_test_client().await,
+                        table_name.to_string(),
+                        TEST_REUSE_RETENTION_SECS,
+                    ))
+                    .await;
+                });
+        })
+        .join()
+        .expect("the work of a hook must succeed");
+    }
+
+    /// The next generation of `live`, whose hash starts with `prefix`.
+    fn refreshed(live: &Session, prefix: &str) -> Session {
+        let generation = live.generation + 1;
+        let mut next = live.clone();
+        next.generation = generation;
+        next.rotated_at = Some(Timestamp::now());
+        next.refresh_token_hash = Secret::new(format!(
+            "{prefix}{}",
+            session_contract::fixture_hash(&format!("{}:{generation}", live.family_id))
+        ));
+        next
+    }
+
+    /// A session is listed even if it is refreshed before each read of it,
+    /// and a listing that cannot catch up with the refreshes fails. It must
+    /// not answer that the session is not there.
     #[tokio::test]
     #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
-    async fn revocation_racing_a_rotation_never_leaves_the_replacement_live() {
-        let table_name = "oidc-exchange-test-dynamo-revoke-rotate-race";
+    async fn a_listing_follows_a_session_that_keeps_being_refreshed() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-list-refresh";
         let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let user = "usr_list_refresh";
+        seed_fixture_users(&client, TABLE, &[user]).await;
+        let repo =
+            DynamoRepository::new(client.clone(), TABLE.to_string(), TEST_REUSE_RETENTION_SECS);
+        let chain = session_contract::family_chain("dynamo:list-refresh", 0, user);
+        repo.store_refresh_token(&chain.gen0).await.expect("store");
+        let live = Arc::new(Mutex::new(chain.gen0.clone()));
+
+        for (refreshed_reads, expect_found) in [
+            (LISTING_MAX_ATTEMPTS as usize - 1, true),
+            (LISTING_MAX_ATTEMPTS as usize, false),
+        ] {
+            let hook_live = live.clone();
+            let listing = repo_with_hook(TABLE, move |operation, earlier| {
+                let refresh = operation == "BatchGetItem"
+                    || (operation == "TransactGetItems" && earlier < refreshed_reads);
+                if refresh {
+                    let mut live = hook_live.lock().expect("live mutex");
+                    let next = refreshed(&live, "");
+                    let (old, new) = (live.clone(), next.clone());
+                    run_on_table(TABLE, |repo| async move {
+                        assert!(repo
+                            .rotate_refresh_token(old.refresh_token_hash.expose(), &new)
+                            .await
+                            .expect("refresh"));
+                    });
+                    *live = next;
+                }
+            })
+            .await;
+
+            let listed = listing
+                .list_live_sessions(user, Timestamp::now(), usize::MAX)
+                .await;
+            if expect_found {
+                assert_eq!(
+                    listed.expect("list"),
+                    vec![live.lock().expect("live mutex").clone()]
+                );
+            } else {
+                assert!(matches!(listed, Err(Error::StoreError { .. })));
+            }
+        }
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
+    /// The roster goes on naming sessions that DynamoDB has removed. They cost
+    /// a listing one request for every 99 of them, and a listing that finds
+    /// every session costs no more than it did.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn expired_roster_entries_cost_a_listing_few_requests() {
+        const EXPIRED: usize = 120;
+        let table_name = "oidc-exchange-test-dynamo-list-expired";
+        let (client, probe) = create_probed_client().await;
         create_test_table(&client, table_name).await;
-        let user = "usr_revoke_rotate_race";
+        let user = "usr_list_expired";
         seed_fixture_users(&client, table_name, &[user]).await;
         let repo = DynamoRepository::new(
             client.clone(),
             table_name.to_string(),
             TEST_REUSE_RETENTION_SECS,
         );
+        let live = session_contract::family_chain("dynamo:list-expired", EXPIRED, user).gen0;
+        repo.store_refresh_token(&live).await.expect("store live");
 
-        let mut index = 0;
-        for round in 0..10_usize {
-            for method in ["family", "all", "kind"] {
-                index += 1;
-                let chain = session_contract::family_chain("dynamo:revoke-race", index, user);
-                let gen0 = session_contract::as_oauth_client(chain.gen0.clone(), &[]);
-                let gen1 = session_contract::as_oauth_client(chain.gen1.clone(), &[]);
-                repo.store_refresh_token(&gen0).await.expect("store gen0");
+        probe.reset();
+        let listed = repo
+            .list_live_sessions(user, Timestamp::now(), usize::MAX)
+            .await
+            .expect("list");
+        assert_eq!(listed, vec![live.clone()]);
+        assert_eq!(
+            probe.request_count(),
+            2,
+            "GetItem for the roster and BatchGetItem for the sessions"
+        );
 
-                let rotate = repo.rotate_refresh_token(gen0.refresh_token_hash.expose(), &gen1);
-                let revoked = match method {
-                    "family" => tokio::join!(repo.revoke_family(&chain.family_id), rotate).0,
-                    "all" => tokio::join!(repo.revoke_all_user_sessions(user), rotate).0,
-                    _ => {
-                        tokio::join!(
-                            repo.revoke_user_sessions_by_kind(user, SessionKind::OauthClient),
-                            rotate
-                        )
-                        .0
-                    }
-                };
-                if revoked.is_err() {
-                    // A contested revocation may error; it must then be
-                    // repeatable to completion.
-                    repo.revoke_all_user_sessions(user).await.expect("retry");
-                }
-                for session in [&gen0, &gen1] {
-                    assert!(
-                        repo.get_session_by_refresh_token(&session.refresh_token_hash)
-                            .await
-                            .expect("read after revoke")
-                            .is_none(),
-                        "{method} round {round}: generation {} survived the revocation",
-                        session.generation
-                    );
-                }
-            }
+        for index in 0..EXPIRED {
+            let chain = session_contract::family_chain("dynamo:list-expired", index, user);
+            repo.store_refresh_token(&chain.gen0).await.expect("store");
+            // What DynamoDB's own expiry does: the roster stays as it is.
+            client
+                .delete_item()
+                .table_name(table_name)
+                .key(
+                    "pk",
+                    DynamoRepository::session_pk(chain.gen0.refresh_token_hash.expose()),
+                )
+                .key("sk", DynamoRepository::session_sk())
+                .send()
+                .await
+                .expect("expire");
         }
 
+        probe.reset();
+        let listed = repo
+            .list_live_sessions(user, Timestamp::now(), usize::MAX)
+            .await
+            .expect("list");
+        assert_eq!(listed, vec![live]);
+        assert_eq!(
+            probe.request_count(),
+            5,
+            "GetItem, two BatchGetItem for 121 sessions, two TransactGetItems for 120 missing ones"
+        );
+
         let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    /// `revoke_family` scans the table for the family's owner. The scan reads
+    /// page by page, so a refresh can move the session from a page that is
+    /// still to come to one that has been read. The session must still be
+    /// found and revoked.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn revoke_family_finds_a_session_refreshed_during_its_scan() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-revoke-scan";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let user = "usr_revoke_scan";
+        seed_fixture_users(&client, TABLE, &[user]).await;
+
+        // Floci scans in key order and returns 1 MB at a time. These items
+        // put `SESSION#0…` and `RETIRED#…` on the first page and `SESSION#f…`
+        // on the last.
+        for n in 0..5 {
+            client
+                .put_item()
+                .table_name(TABLE)
+                .item("pk", AttributeValue::S(format!("SESSION#7{n}")))
+                .item("sk", AttributeValue::S("FILLER".to_string()))
+                .item("filler", AttributeValue::S("x".repeat(300_000)))
+                .send()
+                .await
+                .expect("put filler");
+        }
+        let chain = session_contract::family_chain("dynamo:revoke-scan", 0, user);
+        let mut before = chain.gen0.clone();
+        before.refresh_token_hash = Secret::new(format!("f{}", "0".repeat(63)));
+        let after = refreshed(&before, "0");
+
+        let (old, new) = (before.clone(), after.clone());
+        let repo = repo_with_hook(TABLE, move |operation, earlier| {
+            if (operation, earlier) == ("Scan", 1) {
+                let (old, new) = (old.clone(), new.clone());
+                run_on_table(TABLE, |repo| async move {
+                    assert!(repo
+                        .rotate_refresh_token(old.refresh_token_hash.expose(), &new)
+                        .await
+                        .expect("refresh"));
+                });
+            }
+        })
+        .await;
+        repo.store_refresh_token(&before).await.expect("store");
+
+        assert_eq!(
+            repo.revoke_family(&chain.family_id).await.expect("revoke"),
+            2,
+            "the live generation and the retirement record of the one before"
+        );
+        assert!(repo
+            .get_session_by_refresh_token(&after.refresh_token_hash)
+            .await
+            .expect("read")
+            .is_none());
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
+    /// A sign-in that lands just before `revoke_all_user_sessions` empties the
+    /// roster must not leave a live session that the roster does not name.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn revoke_all_user_sessions_keeps_the_roster_complete_during_a_sign_in() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-revoke-all-sign-in";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let user = "usr_revoke_all_sign_in";
+        seed_fixture_users(&client, TABLE, &[user]).await;
+
+        let old = session_contract::family_chain("dynamo:revoke-all-sign-in", 0, user).gen0;
+        let new = session_contract::family_chain("dynamo:revoke-all-sign-in", 1, user).gen0;
+        let signing_in = new.clone();
+        let repo = repo_with_hook(TABLE, move |operation, earlier| {
+            if (operation, earlier) == ("UpdateItem", 0) {
+                let session = signing_in.clone();
+                run_on_table(TABLE, |repo| async move {
+                    repo.store_refresh_token(&session).await.expect("sign in");
+                });
+            }
+        })
+        .await;
+        repo.store_refresh_token(&old).await.expect("store");
+
+        assert_eq!(
+            repo.revoke_all_user_sessions(user).await.expect("revoke"),
+            2,
+            "both sessions were there before the call returned"
+        );
+        for session in [&old, &new] {
+            assert!(repo
+                .get_session_by_refresh_token(&session.refresh_token_hash)
+                .await
+                .expect("read")
+                .is_none());
+        }
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
     }
 
     /// The sweep's scan is a stale candidate list: a code it saw past
