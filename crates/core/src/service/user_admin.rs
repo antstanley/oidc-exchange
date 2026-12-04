@@ -6,8 +6,8 @@ use serde_json::Value;
 use crate::domain::{
     clamp_admin_page_limit, normalize_scope_tokens, scopes_subset, session_id_for_family,
     AdminMutationKind, AuditEvent, AuditOutcome, ClientAddr, NarrowSessionScopesRequest, NewUser,
-    OperatorPrincipal, ScopeError, SecurityEvent, SessionKind, SessionSummary, User, UserPage,
-    UserPatch, UserStatus, DEFAULT_ADMIN_PAGE_SIZE, MAX_ADMIN_PAGE_SIZE,
+    OperatorPrincipal, ScopeError, SecurityEvent, Session, SessionKind, SessionSummary, User,
+    UserPage, UserPatch, UserStatus, DEFAULT_ADMIN_PAGE_SIZE, MAX_ADMIN_PAGE_SIZE,
 };
 use crate::error::{Error, Result};
 use crate::service::{claims::find_reserved_claim_key, AppService};
@@ -158,12 +158,33 @@ impl AppService {
         }
     }
 
+    /// Find the live session of `user_id` whose opaque id is `session_id`.
+    ///
+    /// Searches all of the user's live sessions, including those
+    /// [`Self::admin_list_user_sessions`] leaves out. The id is a one-way
+    /// digest of the family id, so no store can look it up directly. Another
+    /// user's id and a malformed id are `None`. Pre-rotation rows (empty
+    /// family id) have no stable id and never match.
+    pub(crate) async fn find_live_session(
+        &self,
+        user_id: &str,
+        session_id: &str,
+    ) -> Result<Option<Session>> {
+        let sessions = self
+            .session_repo
+            .list_live_sessions(user_id, Timestamp::now(), usize::MAX)
+            .await?;
+        Ok(sessions
+            .into_iter()
+            .filter(|s| !s.family_id.is_empty())
+            .find(|s| session_id_for_family(&s.family_id) == session_id))
+    }
+
     /// Revoke the one live session of `user_id` whose opaque id is
     /// `session_id` (a refresh-token family, retirement records included).
     ///
-    /// The id is resolved among the user's own listed sessions (the same
-    /// window as [`Self::admin_list_user_sessions`]), so another user's id and
-    /// a malformed id are both `NotFound`. A concurrent revocation that wins
+    /// The id is resolved by `find_live_session`, so another user's id and a
+    /// malformed id are both `NotFound`. A concurrent revocation that wins
     /// the race (`revoke_family` removes nothing) is also `NotFound`, and
     /// emits nothing. On success emits the operator-attributed `SessionRevoked`
     /// event with `detail.session_id`.
@@ -177,18 +198,12 @@ impl AppService {
         let not_found = || Error::NotFound {
             detail: format!("session not found: {}", session_id),
         };
-        let sessions = self
-            .session_repo
-            .list_live_sessions(user_id, Timestamp::now(), MAX_LISTED_SESSIONS)
-            .await?;
-        let family_id = sessions
-            .iter()
-            .filter(|s| !s.family_id.is_empty())
-            .find(|s| session_id_for_family(&s.family_id) == session_id)
-            .map(|s| s.family_id.clone())
+        let session = self
+            .find_live_session(user_id, session_id)
+            .await?
             .ok_or_else(not_found)?;
 
-        let removed = self.session_repo.revoke_family(&family_id).await?;
+        let removed = self.session_repo.revoke_family(&session.family_id).await?;
         if removed == 0 {
             return Err(not_found());
         }
@@ -267,7 +282,7 @@ impl AppService {
     ///
     /// The requested scopes are validated (RFC 6749 §3.3, at most 64),
     /// deduplicated, and sorted before any store read. The session id is
-    /// resolved among the user's listed sessions (`NotFound` when absent or
+    /// resolved by `find_live_session` (`NotFound` when absent or
     /// another user's); a `first_party` session or a scope not already
     /// granted is `InvalidRequest`. A request equal to the current scopes is
     /// an accepted no-op that writes and audits nothing. Otherwise the write
@@ -300,14 +315,9 @@ impl AppService {
         };
 
         for _ in 0..MAX_SCOPE_NARROWING_ATTEMPTS {
-            let sessions = self
-                .session_repo
-                .list_live_sessions(user_id, Timestamp::now(), MAX_LISTED_SESSIONS)
-                .await?;
-            let live = sessions
-                .into_iter()
-                .filter(|s| !s.family_id.is_empty())
-                .find(|s| session_id_for_family(&s.family_id) == session_id)
+            let live = self
+                .find_live_session(user_id, session_id)
+                .await?
                 .ok_or_else(not_found)?;
             if live.session_kind != SessionKind::OauthClient {
                 return Err(Error::InvalidRequest {

@@ -94,9 +94,11 @@ either meets them or it does not ship.
 | **SR5** | **Revocation completeness.** `revoke_family` removes the family's live generation and every retained retirement record, and returns the count removed, or it errors. `revoke_all_user_sessions` gives the same removal guarantee across all of a user's families and returns the number of live sessions (families with a live generation) removed. `revoke_user_sessions_by_kind` gives the same removal guarantee across every family of a user matching the given `SessionKind`, leaves families of the other kind and their retirement records untouched, and returns the number of matching live sessions removed. None reports success for work it did not do. |
 
 `list_live_sessions` returns the live generation of each of the user's families whose `expires_at`
-is after `now`, ordered by `created_at` descending, at most `limit` entries. Retired generations are
-never returned, so a rotated family appears once. The result is strongly consistent with the most
-recent write. Adapters do not mint ids; core maps results to `SessionSummary` (see
+is after `now`, ordered by `created_at` descending, at most `limit` entries. A `limit` of
+`usize::MAX` returns them all; core uses it to find a session by its opaque id, which is a one-way
+digest no store can look up. Retired generations are never returned, so a rotated family appears
+once. The result is strongly consistent with the most recent write. Adapters do not mint ids; core
+maps results to `SessionSummary` (see
 [01-domain-model.md](01-domain-model.md) → SessionLocation and SessionSummary).
 
 `revoke_all_user_sessions` removes every live generation and retained retirement record across all
@@ -208,7 +210,9 @@ suite covers, at minimum:
 - `resolve_refresh_token` immediately after `revoke_session` returns `Unknown` (SR1);
 - the replacement's `expires_at` equals the retired generation's;
 - `list_live_sessions`: a rotated family lists once with its live generation; expired families are
-  omitted; ordering is newest first and the limit is honoured;
+  omitted; ordering is newest first and the limit is honoured; a limit of `usize::MAX` returns every
+  live session, tested with 120 (more than the 50 the list API returns and the 100 keys DynamoDB reads
+  in one batch);
 - `revoke_all_user_sessions` returns the number of live families removed and not the number of
   records; a repeated call returns `0`; it counts only the named user's families; a rotated family
   counts once; a family whose live generation was already revoked (retirement records only) counts zero; the pre-rotation row with no `family_id` (one session) is covered by adapter-local tests, since DynamoDB refuses to store a row without a family id;

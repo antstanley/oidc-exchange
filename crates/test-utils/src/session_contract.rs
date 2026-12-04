@@ -58,6 +58,7 @@
 //! | [`assert_resolution_unknown_immediately_after_revoke`] | SR1 (negative space) |
 //! | [`assert_rotation_preserves_absolute_expiry`] | SR2 (expiry inheritance) |
 //! | [`assert_listing_returns_live_generations_newest_first`] | listing |
+//! | [`assert_unlimited_listing_returns_every_session`] | listing (no limit) |
 //! | [`assert_location_round_trips_and_survives_rotation`] | location |
 //! | [`assert_bulk_revocation_returns_session_count`] | SR5 (bulk count) |
 //! | [`assert_multi_audience_fields_round_trip_and_survive_rotation`] | multi-audience binding |
@@ -979,6 +980,44 @@ pub async fn assert_listing_returns_live_generations_newest_first<S: SessionRepo
     assert_eq!(after.len(), 2, "a revoked family must leave the listing");
 }
 
+/// Sessions stored by [`assert_unlimited_listing_returns_every_session`]: more
+/// than the 50 the session list API returns, and more than the 100 keys
+/// DynamoDB reads in one batch.
+pub const UNLIMITED_LISTING_SESSIONS: usize = 120;
+
+/// **Listing without a limit.** `list_live_sessions` with a limit of
+/// `usize::MAX` returns every live session of the user, newest first, however
+/// many there are. Revoking or narrowing a session by id depends on this to
+/// find the oldest ones.
+pub async fn assert_unlimited_listing_returns_every_session<S: SessionRepository + ?Sized>(
+    repo: &S,
+    tag: &str,
+) {
+    let base = capture_base_instant();
+    let user = LISTING_USER.to_string();
+    repo.revoke_all_user_sessions(&user).await.expect("reset");
+
+    // Oldest first, so the listing must reverse the order they were stored in.
+    let mut expected: Vec<String> = Vec::new();
+    for n in 0..UNLIMITED_LISTING_SESSIONS {
+        let age_secs = (UNLIMITED_LISTING_SESSIONS - n) as i64;
+        let session = listing_family(tag, &format!("all-{n}"), &user, base, age_secs, 86_400);
+        repo.store_refresh_token(&session).await.expect("store");
+        expected.insert(0, session.family_id);
+    }
+
+    let listed = repo
+        .list_live_sessions(&user, base, usize::MAX)
+        .await
+        .expect("list without a limit");
+    let families: Vec<String> = listed.into_iter().map(|s| s.family_id).collect();
+    assert_eq!(
+        families, expected,
+        "an unlimited listing must return every live session, newest first"
+    );
+    repo.revoke_all_user_sessions(&user).await.expect("cleanup");
+}
+
 /// **SR5 (bulk count).** `revoke_all_user_sessions` returns the number of
 /// **sessions** removed (families with a live generation), not the number of
 /// records: a rotated
@@ -1180,6 +1219,7 @@ pub async fn assert_full_conformance<S: SessionRepository + Send + Sync + ?Sized
     assert_resolution_unknown_immediately_after_revoke(repo, &format!("{tag}:unknown")).await;
     assert_rotation_preserves_absolute_expiry(repo, &format!("{tag}:expiry")).await;
     assert_listing_returns_live_generations_newest_first(repo, &format!("{tag}:listing")).await;
+    assert_unlimited_listing_returns_every_session(repo, &format!("{tag}:listall")).await;
     assert_location_round_trips_and_survives_rotation(repo, &format!("{tag}:location")).await;
     assert_bulk_revocation_returns_session_count(repo, &format!("{tag}:bulkcount")).await;
     assert_multi_audience_fields_round_trip_and_survive_rotation(repo, &format!("{tag}:binding"))

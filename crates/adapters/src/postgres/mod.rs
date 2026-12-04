@@ -1295,7 +1295,7 @@ impl SessionRepository for PostgresRepository {
         )
         .bind(user_id)
         .bind(now.to_sqlx())
-        .bind(limit as i64)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await
         .map_err(Self::store_err)?;
