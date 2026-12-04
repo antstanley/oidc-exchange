@@ -4,11 +4,75 @@ provider:
   name: aws
   runtime: nodejs24.x
   region: us-east-1
+  # Must match the --cpu option used to install the packages.
+  architecture: x86_64
+  memorySize: 512
+  # API Gateway gives up after 30 seconds.
+  timeout: 29
+  environment:
+    ISSUER_URL: !Join ["", [!GetAtt HttpApi.ApiEndpoint, /auth]]
+    # The "aud" claim in access tokens. Replace it with the URL of your own API.
+    AUDIENCE_URL: !GetAtt HttpApi.ApiEndpoint
+    GOOGLE_CLIENT_ID: ${env:GOOGLE_CLIENT_ID, 'YOUR_GOOGLE_CLIENT_ID'}
+    KMS_KEY_ID: !GetAtt SigningKey.Arn
+    TABLE_NAME: !Ref Table
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - dynamodb:GetItem
+            - dynamodb:BatchGetItem
+            - dynamodb:PutItem
+            - dynamodb:UpdateItem
+            - dynamodb:DeleteItem
+            - dynamodb:BatchWriteItem
+            - dynamodb:Query
+            - dynamodb:Scan
+          Resource:
+            - !GetAtt Table.Arn
+            - !Join ["", [!GetAtt Table.Arn, /index/*]]
+        - Effect: Allow
+          Action:
+            - kms:Sign
+            - kms:GetPublicKey
+          Resource: !GetAtt SigningKey.Arn
 
 functions:
   oidcExchange:
     handler: handler.oidcExchange
     events:
-      - http:
+      # An HTTP API has no stage in its URL, so the service sees /auth/...
+      - httpApi:
           path: /auth/{proxy+}
-          method: any
+          method: "*"
+
+resources:
+  Resources:
+    Table:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - { AttributeName: pk, AttributeType: S }
+          - { AttributeName: sk, AttributeType: S }
+          - { AttributeName: GSI1pk, AttributeType: S }
+          - { AttributeName: GSI1sk, AttributeType: S }
+        KeySchema:
+          - { AttributeName: pk, KeyType: HASH }
+          - { AttributeName: sk, KeyType: RANGE }
+        GlobalSecondaryIndexes:
+          - IndexName: GSI1
+            KeySchema:
+              - { AttributeName: GSI1pk, KeyType: HASH }
+              - { AttributeName: GSI1sk, KeyType: RANGE }
+            Projection: { ProjectionType: ALL }
+        # Delete expired sessions.
+        TimeToLiveSpecification: { AttributeName: ttl, Enabled: true }
+
+    SigningKey:
+      Type: AWS::KMS::Key
+      Properties:
+        Description: Signs oidc-exchange tokens
+        KeySpec: ECC_NIST_P384
+        KeyUsage: SIGN_VERIFY
