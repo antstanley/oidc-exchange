@@ -6,12 +6,13 @@
     "cdk": "cdk"
   },
   "dependencies": {
-    "aws-cdk-lib": "^2.260.0",
-    "constructs": "^10.6.0"
+    "aws-cdk-lib": "^2.278.0",
+    "constructs": "^10.8.1"
   },
   "devDependencies": {
-    "aws-cdk": "^2.1128.1",
-    "tsx": "^4.22.4",
+    "@types/node": "^24.0.0",
+    "aws-cdk": "^2.1149.0",
+    "tsx": "^4.23.15",
     "typescript": "^6.0.3"
   }
 }

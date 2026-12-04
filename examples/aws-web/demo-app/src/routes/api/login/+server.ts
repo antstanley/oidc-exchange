@@ -1,4 +1,4 @@
-import { AUTH_ENDPOINT } from '$lib/server/auth';
+import { AUTH_ENDPOINT } from '$app/env/private';
 import type { RequestHandler } from './$types';
 
 export const POST: RequestHandler = async ({ request, cookies }) => {
