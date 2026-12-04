@@ -2462,7 +2462,10 @@ impl SessionRepository for DynamoRepository {
                 keys.push((Self::session_pk(successor_hash), Self::session_sk()));
             }
             let Some(items) = self.read_as_of_one_moment(keys).await? else {
-                Self::oauth21_backoff(attempt + 1).await;
+                // No request follows the last one, so there is nothing to wait for.
+                if attempt < LOOKUP_MAX_ATTEMPTS {
+                    Self::oauth21_backoff(attempt + 1).await;
+                }
                 continue;
             };
 
