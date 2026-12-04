@@ -507,23 +507,24 @@ User 1 ──────< AuthorizationCode   (AuthorizationCode.user_id → Us
 ```
 
 - **Active** — may obtain and refresh tokens.
-- **Suspended** — exchange and refresh are rejected (`UserSuspended`); entering `Suspended`
-  revokes all the user's sessions, so reactivation does not restore existing refresh
-  tokens — the user signs in again. Already-issued access JWTs remain valid until they
-  expire (JWTs are not individually revocable).
+- **Suspended** — exchange, refresh and the approval of an OAuth client are rejected
+  (`UserSuspended`); entering `Suspended` revokes all the user's sessions and cancels their
+  unredeemed authorization codes, so reactivation does not restore existing refresh
+  tokens or approvals — the user signs in again. Already-issued access JWTs remain valid until
+  they expire (JWTs are not individually revocable).
 - **Deleted** — soft delete via `UserPatch { status: Deleted }` or `admin_delete_user`,
   permitted from any non-`Deleted` status (`Active` or `Suspended`); the service revokes all
-  the user's sessions on delete. `Deleted` is strictly terminal: any status patch on a deleted
-  user — to any status, including `Deleted` itself — and any other transition not drawn above
-  are rejected with `InvalidRequest`. The row is kept, but the identity is freed:
-  `get_user_by_external_id` no longer returns the deleted user, and a later first login
-  for the same `(provider, external_id)` re-registers as a brand-new user with no claims
-  or sessions carried over.
+  the user's sessions and cancels their unredeemed authorization codes on delete. `Deleted` is
+  strictly terminal: any status patch on a deleted user — to any status, including `Deleted`
+  itself — and any other transition not drawn above are rejected with `InvalidRequest`. The row
+  is kept, but the identity is freed: `get_user_by_external_id` no longer returns the deleted
+  user, and a later first login for the same `(provider, external_id)` re-registers as a
+  brand-new user with no claims or sessions carried over.
 
 A status patch equal to the user's current status is not a transition: it is accepted as a
 no-op with no side effects — in particular, a `Suspended → Suspended` patch does not
-re-trigger session revocation. The one exception is `Deleted`, which admits no status
-patch at all (see above): `Deleted → Deleted` is rejected, not a no-op.
+re-trigger session revocation or code cancellation. The one exception is `Deleted`, which
+admits no status patch at all (see above): `Deleted → Deleted` is rejected, not a no-op.
 
 ### Session
 
@@ -582,7 +583,7 @@ on reuse detection. A rotated generation also inherits the family's `session_kin
 
 Every state transition is a strongly consistent compare-and-swap conditioned on the expected state, digest match, and `expires_at > now`. A nonce mismatch on `/approve` or `/deny` leaves the `AwaitingConsent` transaction intact so a forged submission cannot cancel a victim's legitimate consent flow. A transaction abandoned in any state — including one left in `Exchanging` by a process that died mid-callback, and an `AwaitingConsent` transaction the user never decides — is unreachable once `expires_at` passes and is removed by the reaper; no state has an unbounded lifetime. An unredeemed `AuthorizationCode` likewise becomes unredeemable at `expires_at` and is reaped at `retain_until`.
 
-An operator who revokes the session named by an unredeemed code deletes the code, and one who narrows that session's scopes changes the code's `scopes` (each a compare-and-swap on `consumed_at` being `None`). A consumed code is never changed or deleted before `retain_until`. See [03-service-flows.md](03-service-flows.md) → Revoking or narrowing a session before its code is redeemed.
+An operator who revokes the session named by an unredeemed code, or suspends or deletes its user, deletes the code, and one who narrows that session's scopes changes the code's `scopes` (each a compare-and-swap on `consumed_at` being `None`). A consumed code is never changed or deleted before `retain_until`. See [03-service-flows.md](03-service-flows.md) → Revoking or narrowing a session before its code is redeemed.
 
 
 ## Required query patterns

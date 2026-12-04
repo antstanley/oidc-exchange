@@ -465,6 +465,8 @@ that time:
 - `DELETE /internal/users/{id}/sessions` cancels all of the user's unredeemed codes and counts each
   one in `sessions_revoked`. So does `?session_kind=oauth_client`. `?session_kind=first_party` leaves
   them alone.
+- [Suspending](#patch-internalusersid) or deleting the user cancels all of the user's unredeemed
+  codes too.
 - `PATCH /internal/users/{id}/sessions/{sessionId}/scopes` narrows what the code grants, so the
   session and its access tokens have only the narrowed scopes from the start. The session entry in
   the response has no `location`, and `null` for `user_agent` and `ip_address`. Its `created_at` is
@@ -527,7 +529,7 @@ Returns `404` unless the transaction exists, has not expired, and is awaiting co
 }
 ```
 
-`session_id` is the id the resulting session will have in `GET /internal/users/{id}/sessions`. You can revoke or narrow the session with it at once, even [before the client has redeemed its code](#sessions-that-the-client-has-not-opened-yet). Errors: `400 invalid_request` for an unknown scope or more than 64; `403 access_denied` when `nonce` does not match (the transaction stays pending); `404` when the transaction is unknown, expired, or not awaiting consent.
+`session_id` is the id the resulting session will have in `GET /internal/users/{id}/sessions`. You can revoke or narrow the session with it at once, even [before the client has redeemed its code](#sessions-that-the-client-has-not-opened-yet). Errors: `400 invalid_request` for an unknown scope or more than 64; `403 access_denied` when `nonce` does not match (the transaction stays pending) or when the user is suspended (the transaction is used up, and the user has to start again from the client once they are active); `404` when the transaction is unknown, expired, or not awaiting consent, or the user has been deleted.
 
 #### POST /internal/oauth/transactions/{txId}/deny
 
@@ -535,7 +537,7 @@ Returns `404` unless the transaction exists, has not expired, and is awaiting co
 { "nonce": "<consent cookie value>", "error": "access_denied", "error_description": "User declined" }
 ```
 
-`error` is optional (default `access_denied`) and may be `access_denied`, `invalid_scope`, `server_error`, or `temporarily_unavailable`. `error_description` is optional: at most 256 printable ASCII characters, excluding `"` and `\`. On success the transaction is consumed and the response is `{ "redirect_to": "<redirect_uri>?error=access_denied&error_description=…&state=…&iss=…" }`. Errors match `/approve`.
+`error` is optional (default `access_denied`) and may be `access_denied`, `invalid_scope`, `server_error`, or `temporarily_unavailable`. `error_description` is optional: at most 256 printable ASCII characters, excluding `"` and `\`. On success the transaction is consumed and the response is `{ "redirect_to": "<redirect_uri>?error=access_denied&error_description=…&state=…&iss=…" }`. Errors match `/approve`, except that a suspended or deleted user does not stop you from denying.
 
 Both decision routes respond with `Cache-Control: no-store` and `Pragma: no-cache`, and record operator-attributed `oauth_consent_approved` / `oauth_consent_denied` audit events. With `audit.durability = "enforce"`, an approval whose audit event cannot be written returns an error and its code is never released.
 
@@ -574,9 +576,23 @@ Update user fields. Only provided fields are modified.
 }
 ```
 
+Set `status` to `suspended` to suspend a user, and to `active` to reactivate them. Suspending revokes
+all of the user's sessions and cancels
+[authorization codes that a client has not redeemed yet](#sessions-that-the-client-has-not-opened-yet).
+The user cannot sign in, refresh, or approve an OAuth client until they are active again. Reactivating
+does not bring back the old sessions or approvals, so the user has to sign in again. Access tokens
+that were already issued stay valid until they expire.
+
+If suspending a user fails with a `5xx` error or a `408` timeout, or you get no answer, the user may
+be suspended while some sessions or codes are left. Sending the same request again returns `200` but
+does not remove them. Call
+[`DELETE /internal/users/{id}/sessions`](#delete-internalusersidsessions) before you reactivate the
+user.
+
 ### DELETE /internal/users/{id}
 
-Soft-deletes the user (sets status to `Deleted`) and revokes all active sessions.
+Soft-deletes the user (sets status to `Deleted`), revokes all active sessions, and cancels
+authorization codes that a client has not redeemed yet. A deleted user cannot be reactivated.
 
 ### Claims endpoints
 

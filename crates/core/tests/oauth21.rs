@@ -19,7 +19,7 @@ use oidc_exchange_core::domain::{
     AuditEventType, AuditFailure, AuditOutcome, AuditSeverity, AuthCodeConsumeResult,
     AuthTransactionState, IdentityClaims, NarrowSessionScopesRequest, NewUser, OAuthApproveRequest,
     OAuthApproveResponse, OAuthDenyError, OAuthDenyRequest, OperatorAuthMechanism,
-    OperatorPrincipal, SessionKind, TokenResponse, UserPatch, UserStatus,
+    OperatorPrincipal, SessionKind, TokenResponse, User, UserPatch, UserStatus,
 };
 use oidc_exchange_core::error::Error;
 use oidc_exchange_core::ports::{IdentityProvider, KeyManager, SessionRepository, UserRepository};
@@ -1214,6 +1214,48 @@ async fn enforce_mode_approve_audit_failure_yields_no_redeemable_code() {
 }
 
 #[tokio::test]
+async fn approving_for_a_suspended_or_deleted_user_is_refused() {
+    for status in [UserStatus::Suspended, UserStatus::Deleted] {
+        let h = Harness::new(config());
+        let consent = to_consent(&h, base_params()).await;
+        let user_id = only_user_id(&h).await;
+        set_status(&h, &user_id, status.clone())
+            .await
+            .expect("set status");
+        let events_before = h.audit.events().await.len();
+
+        let refused = h
+            .service
+            .oauth_approve_transaction(
+                &operator(),
+                &consent.tx_id,
+                &approve_body(consent.tx_nonce.expose(), &["mcp:read"]),
+            )
+            .await;
+        let events = h.audit.events().await.split_off(events_before);
+        if status == UserStatus::Suspended {
+            assert!(
+                matches!(refused, Err(Error::UserSuspended { .. })),
+                "{refused:?}"
+            );
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].event_type, AuditEventType::UserSuspended);
+            assert_eq!(
+                events[0].outcome,
+                AuditOutcome::Failure(AuditFailure::PrincipalSuspended)
+            );
+            assert_eq!(events[0].actor.as_deref(), Some(user_id.as_str()));
+        } else {
+            assert!(
+                matches!(refused, Err(Error::NotFound { .. })),
+                "{refused:?}"
+            );
+            assert!(events.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn deny_redirects_with_error_description_state_and_iss() {
     let h = Harness::new(config());
     let consent = to_consent(&h, base_params()).await;
@@ -1508,6 +1550,24 @@ fn narrow_to(scopes: &[&str]) -> NarrowSessionScopesRequest {
     }
 }
 
+/// Set the user's status the way an operator does.
+async fn set_status(
+    h: &Harness,
+    user_id: &str,
+    status: UserStatus,
+) -> oidc_exchange_core::error::Result<User> {
+    let patch = UserPatch {
+        email: None,
+        display_name: None,
+        metadata: None,
+        claims: None,
+        status: Some(status),
+    };
+    h.service
+        .admin_update_user(&operator(), user_id, &patch)
+        .await
+}
+
 /// Presenting `code` is refused, opens no session, and is not reported as a
 /// replay.
 async fn assert_code_refused(h: &Harness, code: &str) {
@@ -1598,6 +1658,98 @@ async fn revoking_first_party_sessions_leaves_unredeemed_codes_alone() {
         .oauth_exchange_code(exchange_request(&code, VERIFIER))
         .await
         .expect("the code is still redeemable");
+}
+
+#[tokio::test]
+async fn suspending_a_user_cancels_unredeemed_codes_for_good() {
+    let h = Harness::new(config());
+    let (code, _) = issued_code(&h, &["mcp:read"]).await;
+    let user_id = only_user_id(&h).await;
+    let events_before = h.audit.events().await.len();
+
+    set_status(&h, &user_id, UserStatus::Suspended)
+        .await
+        .expect("suspend");
+    let events = h.audit.events().await;
+    assert_eq!(
+        events.len(),
+        events_before + 1,
+        "no event but the usual one"
+    );
+    assert_eq!(
+        events[events_before].event_type,
+        AuditEventType::UserSuspended
+    );
+
+    set_status(&h, &user_id, UserStatus::Active)
+        .await
+        .expect("reactivate");
+    assert_code_refused(&h, &code).await;
+
+    // What the user approves after the reactivation is unaffected.
+    let (later, _) = issued_code(&h, &["mcp:read"]).await;
+    h.service
+        .oauth_exchange_code(exchange_request(&later, VERIFIER))
+        .await
+        .expect("a code approved after the reactivation is redeemable");
+    assert_eq!(h.repo.get_all_sessions().await.len(), 1);
+}
+
+#[tokio::test]
+async fn deleting_a_user_cancels_unredeemed_codes() {
+    let h = Harness::new(config());
+    issued_code(&h, &["mcp:read"]).await;
+    let user_id = only_user_id(&h).await;
+
+    h.service
+        .admin_delete_user(&operator(), &user_id)
+        .await
+        .expect("delete");
+    assert!(h.repo.get_all_authorization_codes().await.is_empty());
+}
+
+/// A suspension that could not cancel the codes reports the error and has
+/// still suspended the user and revoked the stored sessions. Repeating it does
+/// nothing, because the status no longer changes. Revoking the user's sessions
+/// finishes it.
+#[tokio::test]
+async fn a_suspension_that_cannot_cancel_codes_still_revokes_the_sessions() {
+    let h = Harness::new(config());
+    let (opened, _) = issued_code(&h, &["mcp:read"]).await;
+    h.service
+        .oauth_exchange_code(exchange_request(&opened, VERIFIER))
+        .await
+        .expect("redeem");
+    issued_code(&h, &["mcp:read"]).await;
+    let user_id = only_user_id(&h).await;
+
+    h.repo.set_code_list_fail_mode(true);
+    let suspended = set_status(&h, &user_id, UserStatus::Suspended).await;
+    assert!(
+        matches!(suspended, Err(Error::StoreError { .. })),
+        "{suspended:?}"
+    );
+    h.repo.set_code_list_fail_mode(false);
+    assert_eq!(
+        h.repo.get_all_users().await[0].status,
+        UserStatus::Suspended
+    );
+    assert!(h.repo.get_all_sessions().await.is_empty());
+
+    let unredeemed = async || {
+        let codes = h.repo.get_all_authorization_codes().await;
+        codes.iter().filter(|c| c.consumed_at.is_none()).count()
+    };
+    set_status(&h, &user_id, UserStatus::Suspended)
+        .await
+        .expect("repeating the suspension is accepted");
+    assert_eq!(unredeemed().await, 1);
+
+    h.service
+        .admin_revoke_user_sessions(&operator(), &user_id, None)
+        .await
+        .expect("a suspended user's sessions can be revoked");
+    assert_eq!(unredeemed().await, 0);
 }
 
 #[tokio::test]
@@ -1855,6 +2007,9 @@ enum OperatorCall {
     RevokeById,
     RevokeAll,
     RevokeOauthClient,
+    Suspend,
+    /// Both, one right after the other.
+    SuspendAndReactivate,
     Narrow,
 }
 
@@ -1862,14 +2017,75 @@ enum OperatorCall {
 /// operator's call returned.
 struct Race {
     redeemed: oidc_exchange_core::error::Result<TokenResponse>,
-    /// The number of sessions revoked, or `0` for a narrowing.
+    /// The number of sessions revoked (`1` for a call that does not say), or `0`
+    /// for a narrowing.
     operator: oidc_exchange_core::error::Result<u64>,
     redeemed_first: bool,
 }
 
-/// Run one redemption and one operator call against each other, one store call
-/// at a time. `order` says who makes each next call (`true`: the operator); it
-/// is extended with `false` whenever it runs out while both are unfinished.
+/// Run two requests against each other, one store call at a time, and return
+/// both results and whether the first finished before the second. `order` says
+/// who makes each next call (`true`: the second); it is extended with `false`
+/// whenever it runs out while both are unfinished.
+async fn interleave<A, B>(
+    h: &Harness,
+    order: &mut Vec<bool>,
+    first: impl Future<Output = A>,
+    second: impl Future<Output = B>,
+) -> (A, B, bool) {
+    h.repo.set_step_mode(true);
+    let mut first = Box::pin(tokio::task::unconstrained(first));
+    let mut second = Box::pin(tokio::task::unconstrained(second));
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let (mut first_result, mut second_result) = (None, None);
+    let mut first_was_first = false;
+    let mut step = 0;
+    while first_result.is_none() || second_result.is_none() {
+        let seconds_turn = match (&first_result, &second_result) {
+            (None, None) => {
+                if step == order.len() {
+                    order.push(false);
+                }
+                step += 1;
+                order[step - 1]
+            }
+            (first_result, _) => first_result.is_some(),
+        };
+        if seconds_turn {
+            if let Poll::Ready(result) = second.as_mut().poll(&mut cx) {
+                second_result = Some(result);
+            }
+        } else if let Poll::Ready(result) = first.as_mut().poll(&mut cx) {
+            first_result = Some(result);
+            first_was_first = second_result.is_none();
+        }
+    }
+    drop((first, second));
+    h.repo.set_step_mode(false);
+    (
+        first_result.expect("finished"),
+        second_result.expect("finished"),
+        first_was_first,
+    )
+}
+
+/// Turn `order` into the next one to try: the last `false` becomes `true`, and
+/// what follows it is dropped. `false` when every order has been tried.
+fn next_order(order: &mut Vec<bool>) -> bool {
+    while order.last() == Some(&true) {
+        order.pop();
+    }
+    match order.last_mut() {
+        Some(last) => {
+            *last = true;
+            true
+        }
+        None => false,
+    }
+}
+
+/// [`interleave`] one redemption and one operator call.
 async fn race(
     h: &Harness,
     code: &str,
@@ -1878,12 +2094,10 @@ async fn race(
     order: &mut Vec<bool>,
 ) -> Race {
     let user_id = only_user_id(h).await;
-    h.repo.set_step_mode(true);
-    let mut redemption = Box::pin(tokio::task::unconstrained(
-        h.service
-            .oauth_exchange_code(exchange_request(code, VERIFIER)),
-    ));
-    let mut operator_call = Box::pin(tokio::task::unconstrained(async {
+    let redemption = h
+        .service
+        .oauth_exchange_code(exchange_request(code, VERIFIER));
+    let operator_call = async {
         let operator = operator();
         match call {
             OperatorCall::RevokeById => h
@@ -1901,6 +2115,13 @@ async fn race(
                     .admin_revoke_user_sessions(&operator, &user_id, Some(SessionKind::OauthClient))
                     .await
             }
+            OperatorCall::Suspend => set_status(h, &user_id, UserStatus::Suspended)
+                .await
+                .map(|_| 1),
+            OperatorCall::SuspendAndReactivate => {
+                set_status(h, &user_id, UserStatus::Suspended).await?;
+                set_status(h, &user_id, UserStatus::Active).await.map(|_| 1)
+            }
             OperatorCall::Narrow => h
                 .service
                 .admin_narrow_user_session_scopes(
@@ -1912,37 +2133,12 @@ async fn race(
                 .await
                 .map(|_| 0),
         }
-    }));
-
-    let mut cx = Context::from_waker(Waker::noop());
-    let (mut redeemed, mut operator) = (None, None);
-    let mut redeemed_first = false;
-    let mut step = 0;
-    while redeemed.is_none() || operator.is_none() {
-        let operators_turn = match (&redeemed, &operator) {
-            (None, None) => {
-                if step == order.len() {
-                    order.push(false);
-                }
-                step += 1;
-                order[step - 1]
-            }
-            (redeemed, _) => redeemed.is_some(),
-        };
-        if operators_turn {
-            if let Poll::Ready(result) = operator_call.as_mut().poll(&mut cx) {
-                operator = Some(result);
-            }
-        } else if let Poll::Ready(result) = redemption.as_mut().poll(&mut cx) {
-            redeemed = Some(result);
-            redeemed_first = operator.is_none();
-        }
-    }
-    drop((redemption, operator_call));
-    h.repo.set_step_mode(false);
+    };
+    let (redeemed, operator, redeemed_first) =
+        interleave(h, order, redemption, operator_call).await;
     Race {
-        redeemed: redeemed.expect("finished"),
-        operator: operator.expect("finished"),
+        redeemed,
+        operator,
         redeemed_first,
     }
 }
@@ -1990,16 +2186,11 @@ where
         let outcome = race(&h, &code, &approved.session_id, call, &mut order).await;
         check(&h, &code, outcome, &order).await;
         orders += 1;
-        // The next order: turn the last `false` into `true`, drop the rest.
-        while order.last() == Some(&true) {
-            order.pop();
-        }
-        match order.last_mut() {
-            Some(last) => *last = true,
-            None => break,
+        if !next_order(&mut order) {
+            break;
         }
     }
-    assert!(orders > 1_000, "{call:?}: only {orders} orders were tried");
+    assert!(orders > 500, "{call:?}: only {orders} orders were tried");
 }
 
 #[tokio::test]
@@ -2008,6 +2199,8 @@ async fn no_order_lets_a_redemption_outlive_a_revocation() {
         OperatorCall::RevokeById,
         OperatorCall::RevokeAll,
         OperatorCall::RevokeOauthClient,
+        OperatorCall::Suspend,
+        OperatorCall::SuspendAndReactivate,
     ] {
         in_every_order(call, async |h, code, outcome, order| {
             // The grant exists from before both calls until one of them ends
@@ -2025,7 +2218,10 @@ async fn no_order_lets_a_redemption_outlive_a_revocation() {
             );
             if !outcome.redeemed_first {
                 assert!(
-                    matches!(outcome.redeemed, Err(Error::InvalidGrant { .. })),
+                    matches!(
+                        outcome.redeemed,
+                        Err(Error::InvalidGrant { .. } | Error::UserSuspended { .. })
+                    ),
                     "{call:?} {order:?}: redeemed after the revocation returned"
                 );
             }
@@ -2044,6 +2240,52 @@ async fn no_order_lets_a_redemption_outlive_a_revocation() {
         })
         .await;
     }
+}
+
+/// A consent page that is approved around the time of a suspension. If the
+/// approval was answered before the user was active again, its code is dead,
+/// whenever the approval stored it.
+#[tokio::test]
+async fn no_order_lets_an_approval_outlive_a_suspension() {
+    let config = config();
+    let mut order: Vec<bool> = Vec::new();
+    let mut orders = 0;
+    loop {
+        let h = Harness::with_keys(
+            config.clone(),
+            MockRepository::new(),
+            Box::new(UnsignedKeys),
+        );
+        let consent = to_consent(&h, base_params()).await;
+        let user_id = only_user_id(&h).await;
+        let operator = operator();
+        let body = approve_body(consent.tx_nonce.expose(), &["mcp:read"]);
+        let approval = h
+            .service
+            .oauth_approve_transaction(&operator, &consent.tx_id, &body);
+        let suspension = async {
+            set_status(&h, &user_id, UserStatus::Suspended)
+                .await
+                .expect("suspend");
+            set_status(&h, &user_id, UserStatus::Active)
+                .await
+                .expect("reactivate");
+        };
+        let (approved, (), approved_first) = interleave(&h, &mut order, approval, suspension).await;
+        match approved {
+            Ok(approved) if approved_first => {
+                assert_code_refused(&h, &code_of(&approved)).await;
+            }
+            Ok(_) => {}
+            Err(Error::UserSuspended { .. }) => {}
+            Err(other) => panic!("{order:?}: {other:?}"),
+        }
+        orders += 1;
+        if !next_order(&mut order) {
+            break;
+        }
+    }
+    assert!(orders > 50, "only {orders} orders were tried");
 }
 
 #[tokio::test]

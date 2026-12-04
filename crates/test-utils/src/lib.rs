@@ -69,6 +69,8 @@ pub struct MockRepository {
     /// unreachable during the `/revoke` presence-check read, distinct from
     /// `session_fail_mode` which only fires on the mutating revoke calls.
     session_lookup_fail_mode: Arc<Mutex<bool>>,
+    /// See [`Self::set_code_list_fail_mode`].
+    code_list_fail_mode: Arc<AtomicBool>,
     /// See [`Self::set_step_mode`].
     step_mode: Arc<AtomicBool>,
     /// How long a retirement record stays readable after its rotation:
@@ -92,6 +94,7 @@ impl MockRepository {
             })),
             session_fail_mode: Arc::new(Mutex::new(false)),
             session_lookup_fail_mode: Arc::new(Mutex::new(false)),
+            code_list_fail_mode: Arc::new(AtomicBool::new(false)),
             step_mode: Arc::new(AtomicBool::new(false)),
             reuse_retention_secs: Self::default_reuse_retention_secs(),
         }
@@ -218,6 +221,13 @@ impl MockRepository {
     /// the `/revoke` presence-check read.
     pub async fn set_session_lookup_fail_mode(&self, fail: bool) {
         *self.session_lookup_fail_mode.lock().await = fail;
+    }
+
+    /// Toggle whether `list_authorization_codes` fails with
+    /// `Error::StoreError`, so that cancelling a user's codes fails before it
+    /// has changed anything.
+    pub fn set_code_list_fail_mode(&self, fail: bool) {
+        self.code_list_fail_mode.store(fail, Ordering::SeqCst);
     }
 }
 
@@ -972,6 +982,11 @@ impl SessionRepository for MockRepository {
         user_id: &str,
         since: Timestamp,
     ) -> Result<Vec<AuthorizationCode>> {
+        if self.code_list_fail_mode.load(Ordering::SeqCst) {
+            return Err(Error::StoreError {
+                detail: "mock session store failure".into(),
+            });
+        }
         let state = self.locked().await;
         Ok(state
             .auth_codes

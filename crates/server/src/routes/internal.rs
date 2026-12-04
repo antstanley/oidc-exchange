@@ -100,7 +100,8 @@ pub async fn get_oauth_transaction(
 
 /// `POST /internal/oauth/transactions/{txId}/approve`: `200`
 /// `OAuthApproveResponse`; `403` on a consent-nonce mismatch (transaction
-/// preserved); `404` when unknown, expired, or in any other state.
+/// preserved) or for a suspended user (transaction consumed); `404` when
+/// unknown, expired, or in any other state, or for a deleted user.
 pub async fn approve_oauth_transaction(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
