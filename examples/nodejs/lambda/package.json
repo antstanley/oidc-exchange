@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@oidc-exchange/lambda": "^0.7.0",
-    "@oidc-exchange/node": "^0.7.0"
+    "@oidc-exchange/lambda": "^0.8.0",
+    "@oidc-exchange/node": "^0.8.0"
   }
 }
