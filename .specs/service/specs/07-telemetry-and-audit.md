@@ -1,6 +1,6 @@
 # Telemetry and Audit
 
-**Status:** Implemented · **Date:** 2026-12-01 · **Owner:** Ant Stanley · **Scope:** crates/server/src/telemetry.rs, crates/core audit
+**Status:** Implemented · **Date:** 2026-12-04 · **Owner:** Ant Stanley · **Scope:** crates/server/src/telemetry.rs, crates/core audit
 
 Two independent observability systems with different purposes.
 
@@ -96,6 +96,9 @@ An approval that is refused because the user is
 suspended emits `PrincipalSuspended`, as a refused sign-in does, and no `OauthConsentApproved`.
 A `/token` sign-in that is overtaken by a suspension emits the same event and no `TokenExchange`. One
 that is overtaken by a deletion emits `RegistrationDenied`, naming the deleted user.
+With `token.refresh_rotation = false`, a refresh that is overtaken by the end of its session, a
+suspension or a deletion emits what a later one emits, and no `TokenRefresh`: `ValidationFailed`
+(debug) if the session is gone, otherwise `PrincipalSuspended`.
 CIMD fetch and validation refusals emit `SecurityEvent::CimdFetchRejected { reason }` (`AuditEventType::CimdFetchRejected`, `AuditSeverity::Warning`, `AuditOutcome::Failure(AuditFailure::CimdFetchRejected)`) on the mandatory channel with `detail.reason` carrying the fixed `CimdRejectionReason` value and `detail.client_id` carrying the sanitised, 256-character-bounded `client_id`. Response bodies and resolved internal IP addresses are never written to `detail`. As with `ThrottleExceeded`, an enforce-mode audit-sink failure is recorded through the durability contract without replacing the terminal `400 invalid_client` response or allowing the blocked client.
 
 The OAuth 2.1 flows emit five mandatory-channel security events (`audit.durability`-governed, never threshold-filtered):
