@@ -60,6 +60,7 @@
 //! | [`assert_listing_returns_live_generations_newest_first`] | listing |
 //! | [`assert_unlimited_listing_returns_every_session`] | listing (no limit) |
 //! | [`assert_listing_is_complete_while_sessions_are_refreshed`] | listing (during refreshes) |
+//! | [`assert_lookup_during_a_refresh_finds_the_session`] | SR1 (during a refresh) |
 //! | [`assert_revocation_during_a_refresh_leaves_nothing_live`] | SR5 (during a refresh) |
 //! | [`assert_revoke_session_says_whether_it_won`] | `revoke_session` (during a refresh) |
 //! | [`assert_location_round_trips_and_survives_rotation`] | location |
@@ -1110,6 +1111,58 @@ pub async fn assert_listing_is_complete_while_sessions_are_refreshed<
     repo.revoke_all_user_sessions(&user).await.expect("cleanup");
 }
 
+/// Sessions that [`assert_lookup_during_a_refresh_finds_the_session`] refreshes.
+pub const LOOKED_UP_DURING_REFRESH_ROUNDS: usize = 40;
+
+/// **SR1 (lookup during a refresh).** A token that is looked up while it is
+/// refreshed is live, or superseded by the session that replaces it. It is
+/// never unknown or retired. Looks the token up in a loop until the refresh is
+/// done.
+pub async fn assert_lookup_during_a_refresh_finds_the_session<S: SessionRepository + ?Sized>(
+    repo: &S,
+    tag: &str,
+) {
+    let user = LISTING_USER;
+    repo.revoke_all_user_sessions(user).await.expect("reset");
+
+    for round in 0..LOOKED_UP_DURING_REFRESH_ROUNDS {
+        let chain = family_chain(tag, round, user);
+        let presented = chain.gen0.refresh_token_hash.expose();
+        repo.store_refresh_token(&chain.gen0).await.expect("store");
+
+        let refreshing = AtomicBool::new(true);
+        let refresh = async {
+            assert!(repo
+                .rotate_refresh_token(presented, &chain.gen1)
+                .await
+                .expect("refresh"));
+            refreshing.store(false, Ordering::SeqCst);
+        };
+        let look_up = async {
+            while refreshing.load(Ordering::SeqCst) {
+                match repo
+                    .resolve_refresh_token(presented)
+                    .await
+                    .expect("look up")
+                {
+                    RefreshResolution::Live(session) => assert_eq!(session, chain.gen0),
+                    RefreshResolution::Superseded { live, .. } => assert_eq!(live, chain.gen1),
+                    other => panic!("round {round}: a lookup during a refresh answered {other:?}"),
+                }
+                // Lets the refresh run on a store that never waits.
+                tokio::task::yield_now().await;
+            }
+        };
+        // Alternate which of the two starts first.
+        if round % 2 == 0 {
+            tokio::join!(look_up, refresh);
+        } else {
+            tokio::join!(refresh, look_up);
+        }
+    }
+    repo.revoke_all_user_sessions(user).await.expect("cleanup");
+}
+
 /// Times [`assert_revocation_during_a_refresh_leaves_nothing_live`] repeats
 /// each of its three revocations, and [`assert_revoke_session_says_whether_it_won`]
 /// its one.
@@ -1418,6 +1471,7 @@ pub async fn assert_full_conformance<S: SessionRepository + Send + Sync + ?Sized
     assert_listing_returns_live_generations_newest_first(repo, &format!("{tag}:listing")).await;
     assert_unlimited_listing_returns_every_session(repo, &format!("{tag}:listall")).await;
     assert_listing_is_complete_while_sessions_are_refreshed(repo, &format!("{tag}:listrace")).await;
+    assert_lookup_during_a_refresh_finds_the_session(repo, &format!("{tag}:lookuprace")).await;
     assert_revocation_during_a_refresh_leaves_nothing_live(repo, &format!("{tag}:revokerace"))
         .await;
     assert_revoke_session_says_whether_it_won(repo, &format!("{tag}:revokeone")).await;

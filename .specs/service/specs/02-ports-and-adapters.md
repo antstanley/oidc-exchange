@@ -96,7 +96,7 @@ either meets them or it does not ship.
 
 | | Obligation |
 |---|---|
-| **SR1** | **Consistency.** `resolve_refresh_token` is strongly consistent with the most recent write. Its negative and retired answers *are* security outcomes — an eventually consistent read turns a revoked token into a live one and a reuse alarm into a silent rejection. |
+| **SR1** | **Consistency.** `resolve_refresh_token` is strongly consistent with the most recent write. Its negative and retired answers *are* security outcomes — an eventually consistent read turns a revoked token into a live one and a reuse alarm into a silent rejection. A lookup that overlaps a refresh answers as if it had come just before or just after it, or fails: an answer put together from both would end the session of an honest client as reuse. |
 | **SR2** | **Atomicity.** `rotate_refresh_token` applies its three effects — delete the live session, write the retirement record, install the replacement — as one atomic unit conditioned on `live_hash` still being live **and** its stored `scopes` still matching `replacement.scopes`, or applies none of them. A partial application either strands the old generation as still-valid or locks the holder out of a session they legitimately hold; conditioning on `scopes` prevents a concurrent refresh from overwriting a scope narrowing applied by `update_session_scopes`. |
 | **SR3** | **Single live generation.** At most one generation of a family is live at any instant, under concurrent redemption. Two callers redeeming the same hash produce exactly one `true` return. |
 | **SR4** | **Retirement durability.** By the time a rotation is observable, the retirement record it wrote is readable. A rotation whose replacement is visible before its retirement record leaves a window in which reuse reads as `Unknown`. |
@@ -245,6 +245,8 @@ suite covers, at minimum:
 - `revoke_family` removes the live generation and every retirement record, and its count
   matches (SR5);
 - `resolve_refresh_token` immediately after `revoke_session` returns `Unknown` (SR1);
+- `resolve_refresh_token`, repeated while the token is refreshed, returns `Live` or `Superseded` with
+  the replacement each time (SR1);
 - `revoke_session` returns `true` for a live hash and `false` for one that was replaced, has ended or was
   never stored; of a `revoke_session` and a `rotate_refresh_token` of the same hash that overlap, exactly
   one returns `true`, and the new session is live only if that was the refresh;

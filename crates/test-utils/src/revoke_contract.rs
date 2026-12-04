@@ -34,6 +34,8 @@ struct Overlap<S> {
 struct Meanwhile {
     tab: Option<Tab>,
     refreshes: VecDeque<usize>,
+    /// The store cannot list sessions during the sign-out.
+    listing_fails: bool,
 }
 
 impl<S: SessionRepository> Overlap<S> {
@@ -153,9 +155,11 @@ impl<S: SessionRepository + 'static> Fixture<S> {
         for _ in 0..earlier {
             tab.refresh().await;
         }
+        let listing_fails = self.meanwhile.lock().await.listing_fails;
         *self.meanwhile.lock().await = Meanwhile {
             tab: Some(tab),
             refreshes: during.iter().copied().collect(),
+            listing_fails,
         };
         let before = self.audit.events().await.len();
         let answer = self
@@ -262,6 +266,21 @@ pub async fn assert_sign_out_ends_a_session_that_is_being_refreshed(
     answer.expect("repeat");
     f.assert_ended(&tab, "repeated").await;
     assert_success_event(&events, "repeated");
+
+    // The session was refreshed, and the store fails when the service looks for
+    // it again. That is an error too, and never a `200`.
+    let tab = f.sign_in().await;
+    f.meanwhile.lock().await.listing_fails = true;
+    let (answer, tab, events) = f.sign_out(tab, 0, &[1]).await;
+    assert!(
+        matches!(answer, Err(Error::StoreError { .. })),
+        "{answer:?}"
+    );
+    assert!(events.is_empty(), "{events:?}");
+    let (answer, tab, events) = f.sign_out(tab, 0, &[]).await;
+    answer.expect("repeat");
+    f.assert_ended(&tab, "after a failed listing").await;
+    assert_success_event(&events, "after a failed listing");
 
     other.refresh().await;
 }
@@ -389,6 +408,11 @@ impl<S: SessionRepository> SessionRepository for Overlap<S> {
         now: Timestamp,
         limit: usize,
     ) -> Result<Vec<Session>> {
+        if self.meanwhile.lock().await.listing_fails {
+            return Err(Error::StoreError {
+                detail: "the listing fails".to_string(),
+            });
+        }
         self.sessions.list_live_sessions(user_id, now, limit).await
     }
     async fn count_active_sessions(&self) -> Result<u64> {

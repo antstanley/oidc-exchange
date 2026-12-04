@@ -310,6 +310,23 @@ more, whatever refreshes were running.
 None of these calls scans a table. Retirement records stay, so `/token` still reports the reuse of a
 token of that family that was replaced before.
 
+A `TokenRevocation` success means that this request removed a session. The reverse does not always hold.
+If the store deletes the session and its answer is lost, `revoke_session` fails or returns `false`, and
+the request answers 503 or records the rejection. The session has ended in both cases, and a repeated
+request records the rejection.
+
+On DynamoDB a sign-out makes these requests. Read units are for items of up to 4 KB, a
+`TransactGetItems` costs two per item, and each `TransactWriteItems` writes the session and the user's
+roster:
+
+| Presented token | Requests | Read units |
+|---|---|---|
+| live | 2 `GetItem`, 1 `TransactWriteItems` | 2 |
+| unknown, or replaced before the grace period | 1 `GetItem`, 1 or 2 `TransactGetItems` | 5 or 11 |
+| replaced once, within the grace period | 2 `GetItem`, 2 `TransactGetItems`, 1 `TransactWriteItems` | 12 |
+| replaced twice, within the grace period | 3 `GetItem`, 2 `TransactGetItems`, 1 `BatchGetItem`, 1 `TransactWriteItems` | 13, and one for each of the user's sessions |
+| live, and refreshed between steps 1 and 2 | 4 `GetItem`, 1 `BatchGetItem`, 2 `TransactWriteItems` | 4, and one for each of the user's sessions |
+
 **Sessions from before refresh rotation** have no family until their first refresh, and that refresh
 leaves no record of the old token. If it comes between steps 1 and 2, step 3 recognizes the session by its
 `created_at` and `expires_at`, which a refresh keeps. If it comes before step 1, nothing connects the

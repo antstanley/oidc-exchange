@@ -33,6 +33,10 @@
       "pk": "SESSION#<refresh_token_hash>",
       "sk": "SESSION"
     },
+    "resolve_refresh_token": {
+      "operation": "GetItem (consistent) + TransactGetItems (only if the session is not there)",
+      "description": "Read the session (pk SESSION#<hash>, sk SESSION). If it is not there, read it in one transaction with the retirement record (pk RETIRED#<hash>, sk RETIRED), and if there is a record, read both again with the session of the successor it names. While a refresh is being written, separate reads could return the record without the successor, which would look like reuse. Bounded retries, then an error."
+    },
     "store_refresh_token": {
       "operation": "TransactWriteItems (Put + Update)",
       "description": "Put of the session, conditioned on attribute_not_exists(pk), and Update of the user roster (pk USER#<user_id>, sk USER), which adds the session to sessions and its family to families. See prune_session_roster for what comes first in about 1 of 8 calls."

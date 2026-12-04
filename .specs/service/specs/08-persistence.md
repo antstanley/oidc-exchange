@@ -65,7 +65,7 @@ Access patterns:
 | `get_user_by_id` | strongly consistent `GetItem` on `USER#<id>` / `PROFILE` |
 | `get_user_by_external_id` | two strongly consistent `GetItem`s: the guard (`EXT#<provider>#<external_id>` / `UNIQUE`) to resolve `user_id`, then `USER#<user_id>` / `PROFILE` |
 | `get_session_by_refresh_token` | `GetItem` on `SESSION#<hash>` |
-| `resolve_refresh_token` | strongly consistent `GetItem`s on both `SESSION#<hash>` and `RETIRED#<hash>` |
+| `resolve_refresh_token` | strongly consistent `GetItem` on `SESSION#<hash>`; if it is not there, `TransactGetItems` of `SESSION#<hash>` and `RETIRED#<hash>`, and if the second is there, another one that adds `SESSION#<successor_hash>` (below) |
 | `revoke_session` | strongly consistent `GetItem` on `SESSION#<hash>`, then one `TransactWriteItems`: conditioned delete of the session and roster update |
 | `store_refresh_token` | one `TransactWriteItems`: conditioned put of the session and roster update; in about 1 of 8 calls, and when the roster is full, a pruning of the roster first (below) |
 | `rotate_refresh_token` | in about 1 of 8 calls, and when the roster is full, a pruning of the roster first (below); then one `TransactWriteItems`: conditioned delete of the live session (`attribute_exists(pk)` and `scopes` matching `replacement.scopes`), put of the retirement item, conditioned put of the replacement, and roster update conditioned on the roster's `sessions` set still equalling the strongly consistent read the new set was computed from (a failure of that condition alone writes nothing and re-reads, bounded by `ROSTER_CAS_ATTEMPTS`, so a session of another family stored or revoked for the same user in between is never dropped from or resurrected in the roster); a `TransactionConflict` cancellation on any statement (another in-flight write on one of the items, e.g. a second family of the same user rotating at the same instant) likewise writes nothing and is retried with backoff inside the same bound instead of surfacing as a store error |
@@ -97,19 +97,54 @@ it since the roster was read. `list_live_sessions` therefore reads the missing s
 roster still names it has ended. If the roster now names another one for that family, the listing reads
 that one in the same way. Plain reads could not settle this, because while a refresh commits they can
 return the new state of one item and the old state of another. A `TransactionConflict` (the user's roster
-or one of the sessions is being written) is retried with backoff. After 5 attempts in all
-(`LISTING_MAX_ATTEMPTS`) the listing fails with `Error::StoreError`, because an incomplete list would
-report a live session as ended. A listing that finds every session makes no extra request, and expired
-entries cost one for every 99 of them. `TransactGetItems` needs only the `dynamodb:GetItem` permission.
+or one of the sessions is being written) is retried with backoff, and so is a transaction that is
+cancelled because of throttling. After 5 attempts in all (`LISTING_MAX_ATTEMPTS`) the listing fails with
+`Error::StoreError`, because an incomplete list would report a live session as ended. A listing that finds
+every session makes no extra request, and expired entries cost one for every 99 of them.
+`TransactGetItems` needs only the `dynamodb:GetItem` permission.
 
 Session items also carry `session_kind` (`S`: `"first_party"` or `"oauth_client"`), `audience` (`S`), optional `client_id` (`S`), optional `client_name` (`S`), and `scopes` (`L` of `S`). Retirement items (`RETIRED#<hash>` / `RETIRED`) carry `session_kind` (`S`). Items written before these attributes existed omit them and read back as `session_kind = FirstParty`, `audience = ""` (resolved in core to `[token].audience`), `client_id = None`, `client_name = None`, and `scopes = []`; a present attribute with a wrong DynamoDB type or unknown `session_kind` surfaces as `Error::StoreError`.
 
-`resolve_refresh_token` issues strongly consistent `GetItem`s — `consistent_read(true)` on
-both the `SESSION#` and the `RETIRED#` lookup, matching what `get_user_by_external_id`
-already does on the identity path. Both answers carry a security decision: an eventually
-consistent `SESSION#` read lets a revoked token mint an access token for the width of the
-replication window, and an eventually consistent `RETIRED#` read reports reuse as an unknown
-token, which is refused but raises no alarm.
+`resolve_refresh_token` first reads `SESSION#<hash>` with a strongly consistent `GetItem`. The token
+of a live session costs nothing more. An eventually consistent read here would let a revoked token
+mint an access token for the width of the replication window.
+
+Every other answer comes from `TransactGetItems`, which returns all its items as of one moment. A
+refresh deletes the session and puts the retirement record and the successor in one
+`TransactWriteItems`, but AWS documents that separate reads made while it is in flight can return the
+new state of some of these items and the old state of the others. A lookup with separate reads could
+find the session gone and the record not there yet, and answer `Unknown`. Or it could find the record
+and not yet the successor, and answer `Retired`, for which core ends the session and raises a reuse
+alarm. An honest client gets there by sending the same token twice. So the items that an answer
+depends on are read together:
+
+| Session | Retirement record | Successor | Answer |
+|---|---|---|---|
+| there | | | `Live` |
+| gone | not there, or past its retention | | `Unknown` |
+| gone | there | there | `Superseded` |
+| gone | there | gone | `Retired` |
+
+The successor's hash is in the record, so one `TransactGetItems` reads the session and the record, and
+a second one reads them again with the successor. The record of the successor is not needed to tell
+"has been replaced" from "is not visible yet": the record and the successor were written by the same
+refresh, so a read as of one moment that has the record and not the successor comes after the successor
+was replaced or revoked.
+
+Reuse is therefore always detected. Once the successor of a token has been replaced, or revoked by
+`revoke_session`, a lookup that starts later answers `Retired` as long as the record is retained,
+whatever other writes overlap it, or it fails. It never answers `Live`, `Superseded` or `Unknown`.
+
+DynamoDB cancels a `TransactGetItems` while one of its items is being written (`TransactionConflict`).
+The lookup tries again after 50 ms, and waits 50 ms longer each time. It does the same if the
+transaction is cancelled because of throttling (`ProvisionedThroughputExceeded`, `ThrottlingError`),
+which the SDK does not repeat by itself. After 5 requests in all (`LOOKUP_MAX_ATTEMPTS`) it fails with
+`Error::StoreError`, which `POST /token` returns as `500 server_error`. The token is unchanged, and the
+client can send it again.
+
+`get_session_by_refresh_token`, and the read with which `rotate_refresh_token` and `revoke_session`
+begin, stay single `GetItem`s. Each of them decides only whether one item is there, and AWS documents that
+a single `GetItem` sees a transaction either completely or not at all.
 
 `revoke_session` needs the session's user and family for the roster update, so it reads the item first. A
 missing item means `false`, and so does `ConditionalCheckFailed` on the `Delete`: a refresh or another
