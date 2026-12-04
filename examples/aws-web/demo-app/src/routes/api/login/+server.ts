@@ -1,6 +1,5 @@
+import { AUTH_ENDPOINT } from '$lib/server/auth';
 import type { RequestHandler } from './$types';
-
-const AUTH_ENDPOINT = process.env.AUTH_ENDPOINT || 'http://localhost:8080/auth';
 
 export const POST: RequestHandler = async ({ request, cookies }) => {
   const { credential } = await request.json();

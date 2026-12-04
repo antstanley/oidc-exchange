@@ -1,5 +1,7 @@
 [server]
 issuer = "${ISSUER_URL}"
+# API Gateway forwards the full path, so strip the prefix before routing.
+base_path = "/auth"
 
 [registration]
 mode = "open"
@@ -8,6 +10,10 @@ mode = "open"
 access_token_ttl = "15m"
 refresh_token_ttl = "30d"
 audience = "${AUDIENCE_URL}"
+
+# The demo app signs in with Google's ID token. This also enables POST /nonce.
+[grants]
+id_token = true
 
 [key_manager]
 adapter = "kms"

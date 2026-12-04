@@ -66,23 +66,9 @@ All Fargate tasks share the same DynamoDB table and ElastiCache cluster.
 
 ## Deployment
 
-### 1. Build and push the container image
+### 1. Configure Terraform variables
 
 From the repository root:
-
-```bash
-# Build the image
-docker build -t oidc-exchange -f examples/ecs-fargate/Dockerfile .
-
-# The Terraform config creates an ECR repository. If deploying for the first time,
-# run terraform apply first (step 3), then push:
-ECR_URL=$(terraform -chdir=examples/ecs-fargate/infra output -raw ecr_repository_url)
-aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin $ECR_URL
-docker tag oidc-exchange:latest $ECR_URL:latest
-docker push $ECR_URL:latest
-```
-
-### 2. Configure Terraform variables
 
 ```bash
 cd examples/ecs-fargate/infra
@@ -100,17 +86,34 @@ issuer_url           = "https://auth.example.com"
 # certificate_arn    = "arn:aws:acm:us-east-1:123456789012:certificate/xxx"
 ```
 
-### 3. Deploy
+In `container_image`, replace `123456789012` with your AWS account ID, and use the same region as `aws_region`.
+
+### 2. Build and push the container image
+
+Create the ECR repository first, because the image has to exist before the service starts. Then build and push, still from `examples/ecs-fargate/infra`. The tasks run on x86-64, so build for `linux/amd64` even on an ARM machine:
 
 ```bash
 terraform init
+terraform apply -target=aws_ecr_repository.main
+
+ECR_URL=$(terraform output -raw ecr_repository_url)
+docker build --pull --platform linux/amd64 -t "${ECR_URL}:latest" ..
+aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin "${ECR_URL%%/*}"
+docker push "${ECR_URL}:latest"
+```
+
+Replace `us-east-1` if you changed `aws_region`.
+
+### 3. Deploy
+
+```bash
 terraform plan
 terraform apply
 ```
 
 Terraform creates the resources listed in the infrastructure table. It also creates network subnets, a network address translation (NAT) gateway, access roles, security groups, and scaling policies.
 
-Because the ALB is the client-facing hop, configure `server.trusted_proxies` with the task-visible ALB/VPC CIDRs and set `trusted_proxy_hops = 1`. When rate limiting is enabled without trusted proxies, startup warns that all clients behind the ALB would otherwise share one proxy-address budget.
+Because the ALB is the client-facing hop, the example sets `server.trusted_proxies` to the public subnets where the ALB runs and `trusted_proxy_hops = 1`. If you change the VPC's address ranges, update `trusted_proxies` to match. Without it, all clients behind the ALB share one rate-limit budget.
 
 ### 4. Verify
 
@@ -193,4 +196,4 @@ ElastiCache Valkey access is controlled via security groups (VPC networking), no
 terraform destroy
 ```
 
-This removes all AWS resources created by the example.
+This removes the example's AWS resources, with two delays. Secrets Manager keeps the two Google secrets for 30 days, and deploying the example again within that time fails because their names are still taken. KMS deletes the signing key after a 30-day waiting period. To free the secret names sooner, see [Cleanup in the example's README](https://github.com/antstanley/oidc-exchange/blob/main/examples/ecs-fargate/README.md#cleanup).
