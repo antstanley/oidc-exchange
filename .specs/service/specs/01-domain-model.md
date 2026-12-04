@@ -510,8 +510,9 @@ User 1 ──────< AuthorizationCode   (AuthorizationCode.user_id → Us
 - **Suspended** — exchange, refresh and the approval of an OAuth client are rejected
   (`UserSuspended`); entering `Suspended` revokes all the user's sessions and cancels their
   unredeemed authorization codes, so reactivation does not restore existing refresh
-  tokens or approvals — the user signs in again. Already-issued access JWTs remain valid until
-  they expire (JWTs are not individually revocable).
+  tokens or approvals — the user signs in again. An exchange that is running at that moment is
+  rejected too. Already-issued access JWTs remain valid until they expire (JWTs are not
+  individually revocable).
 - **Deleted** — soft delete via `UserPatch { status: Deleted }` or `admin_delete_user`,
   permitted from any non-`Deleted` status (`Active` or `Suspended`); the service revokes all
   the user's sessions and cancels their unredeemed authorization codes on delete. `Deleted` is

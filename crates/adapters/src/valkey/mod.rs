@@ -2957,6 +2957,21 @@ mod tests {
     // -----------------------------------------------------------------------
 
     use oidc_exchange_test_utils::session_contract::{self, family_chain, fixture_family_id};
+    use oidc_exchange_test_utils::user_status_contract;
+
+    /// Users in SQLite, sessions in Valkey.
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn overlapped_sign_in_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("users.sqlite3");
+        let pool = crate::sqlite::create_pool(path.to_str().expect("utf8 path"))
+            .await
+            .expect("open SQLite");
+        let users = crate::sqlite::SqliteRepository::new(pool, TEST_REUSE_RETENTION_SECS);
+        user_status_contract::assert_overlapped_sign_in_is_refused(users, create_test_repo().await)
+            .await;
+    }
 
     /// The full SR1–SR5 shared suite against the Valkey store. One tag
     /// namespaces every fixture under one key prefix.

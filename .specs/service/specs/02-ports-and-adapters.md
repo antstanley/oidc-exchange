@@ -24,6 +24,10 @@ async fn count_by_status(&self) -> Result<HashMap<String, u64>>;
 async fn list_users(&self, offset: u64, limit: u64) -> Result<Vec<User>>;
 ```
 
+`get_user_by_id` returns the user as of the most recent write, by any instance. The service looks at
+the user after it has stored a session or an authorization code, so a stale answer would let either
+outlive a suspension, and refuse a user who has just registered.
+
 `create_user` fails with `Error::Conflict` when a live user with the same
 `(provider, external_id)` already exists — every adapter maps its native uniqueness
 violation (SQL unique index, DynamoDB transaction cancellation) to this variant so callers

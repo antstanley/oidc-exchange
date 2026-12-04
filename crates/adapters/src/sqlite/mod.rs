@@ -2672,6 +2672,13 @@ mod tests {
         user_status_contract::assert_overlapped_suspension_revokes_sessions(repo, sessions).await;
     }
 
+    #[tokio::test]
+    async fn overlapped_sign_in_is_refused() {
+        let (repo, _dir) = create_racing_test_repo().await;
+        let sessions = SqliteRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
+        user_status_contract::assert_overlapped_sign_in_is_refused(repo, sessions).await;
+    }
+
     /// Negative-space: when every attempt's version-conditioned write loses the race (the
     /// row's `version` "keeps changing" out from under it), `retry_on_version_conflict`
     /// must exhaust `UPDATE_MAX_ATTEMPTS` and return `Error::Conflict` — not loop unbounded
