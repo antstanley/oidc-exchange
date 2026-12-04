@@ -412,11 +412,14 @@ today. A2 has a hard internal ordering that must not be inverted.
      does not exist for Lambda, and `resolve_placeholders_in_str`
      (`crates/server/src/bootstrap.rs:164-197`) resolves `${GOOGLE_CLIENT_SECRET}` through
      `std::env::var` at `:186` — the process environment only. Something must put the value
-     there before the binary starts. `provided.al2023` honours `AWS_LAMBDA_EXEC_WRAPPER`, and
-     this stack already uses that mechanism for the demo-app function
-     (`stack.ts:89`), so a short wrapper that fetches the secret, exports it, and `exec`s
-     `bootstrap` satisfies the existing config contract with no change to the service. Pair it
-     with the AWS Parameters and Secrets Lambda Extension if the per-cold-start call matters.
+     there before the binary starts. `AWS_LAMBDA_EXEC_WRAPPER` cannot: Lambda does not support
+     wrapper scripts on the `provided` runtimes. It works for the demo-app function only because
+     that one runs on a managed Node.js runtime. Instead, package the binary as `oidc-exchange`
+     and make `bootstrap` a short startup script that fetches the secret, exports it, and `exec`s
+     the binary. That satisfies the existing config contract with no change to the service. The
+     manual Lambda guide (`apps/website/src/content/docs/deployment/aws-lambda.md`, step 7) has a
+     working script that signs the Secrets Manager call with the `curl` in `provided.al2023` and
+     stops on a secret it cannot read; reuse it rather than writing a second one.
    The alternative — teaching config loading to resolve a secret-store reference directly — is
    larger, benefits every deployment shape, and is recorded as an Open question rather than
    proposed here.
@@ -677,9 +680,10 @@ change. Its own copy still trusts an unverified token.
   then `rediss://`.** The reverse order produces a template that reports encryption and
   connects in cleartext, which is worse than today's honest cleartext because nobody
   re-checks it.
-- *The Lambda secret is fetched at runtime, not injected by reference.* **An exec wrapper
-  exports the value into the process environment before `bootstrap` runs.** Lambda has no
-  ECS-style `secrets` block, and `resolve_placeholders_in_str` reads only
+- *The Lambda secret is fetched at runtime, not injected by reference.* **A startup
+  script packaged as `bootstrap` exports the value into the process environment, then starts the
+  binary.** Lambda has no ECS-style `secrets` block, its `provided` runtimes do not run
+  `AWS_LAMBDA_EXEC_WRAPPER` scripts, and `resolve_placeholders_in_str` reads only
   `std::env::var` — an ARN in the environment resolves to nothing without something to
   dereference it.
 - *The adapter self-repairs the example's index rather than trusting the corrected
@@ -705,8 +709,8 @@ change. Its own copy still trusts an unverified token.
   generated from `MIGRATIONS` rather than maintained by hand. The adapter self-repair is
   required under either answer.
 - Should config loading learn to resolve a secret-store reference directly, rather than the
-  Lambda template shipping an exec wrapper? It is the more invasive change and it benefits
-  every deployment shape, removing the environment variable as a carrier entirely. The wrapper
+  Lambda template shipping a startup script? It is the more invasive change and it benefits
+  every deployment shape, removing the environment variable as a carrier entirely. The script
   is proposed because it needs no service change; the broader design is a better answer if
   someone is willing to own it.
 - Should the compose-based examples be stood up and probed per PR? They are fast, need no
