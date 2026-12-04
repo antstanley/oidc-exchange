@@ -62,6 +62,7 @@
 //! | [`assert_listing_is_complete_while_sessions_are_refreshed`] | listing (during refreshes) |
 //! | [`assert_lookup_during_a_refresh_finds_the_session`] | SR1 (during a refresh) |
 //! | [`assert_revocation_during_a_refresh_leaves_nothing_live`] | SR5 (during a refresh) |
+//! | [`assert_revoke_session_says_whether_it_won`] | `revoke_session` (during a refresh) |
 //! | [`assert_location_round_trips_and_survives_rotation`] | location |
 //! | [`assert_bulk_revocation_returns_session_count`] | SR5 (bulk count) |
 //! | [`assert_multi_audience_fields_round_trip_and_survive_rotation`] | multi-audience binding |
@@ -780,9 +781,21 @@ pub async fn assert_resolution_unknown_immediately_after_revoke<S: SessionReposi
         "the rotation must win"
     );
 
-    repo.revoke_session(&chain.gen1.refresh_token_hash)
-        .await
-        .expect("revoke the live generation");
+    for (session, revoked) in [
+        (&chain.gen0, false), // replaced
+        (&chain.gen1, true),
+        (&chain.gen1, false), // has ended
+        (&chain.gen2, false), // never stored
+    ] {
+        assert_eq!(
+            repo.revoke_session(&session.refresh_token_hash)
+                .await
+                .expect("revoke_session"),
+            revoked,
+            "revoke_session must say whether it deleted generation {}",
+            session.generation
+        );
+    }
 
     assert_eq!(
         repo.resolve_refresh_token(chain.gen1.refresh_token_hash.expose())
@@ -1151,7 +1164,8 @@ pub async fn assert_lookup_during_a_refresh_finds_the_session<S: SessionReposito
 }
 
 /// Times [`assert_revocation_during_a_refresh_leaves_nothing_live`] repeats
-/// each of its three revocations.
+/// each of its three revocations, and [`assert_revoke_session_says_whether_it_won`]
+/// its one.
 pub const REVOKED_DURING_REFRESH_ROUNDS: usize = 20;
 
 /// **SR5 (revocation during a refresh).** When a session is refreshed while it
@@ -1213,6 +1227,44 @@ pub async fn assert_revocation_during_a_refresh_leaves_nothing_live<
                 "{method} round {round}: the user still lists a live session"
             );
         }
+    }
+}
+
+/// **`revoke_session` during a refresh.** When a session is refreshed while
+/// `revoke_session` deletes it, exactly one of the two wins, and both say so:
+/// the session has ended, or it is live under the new hash.
+pub async fn assert_revoke_session_says_whether_it_won<S: SessionRepository + ?Sized>(
+    repo: &S,
+    tag: &str,
+) {
+    for round in 0..REVOKED_DURING_REFRESH_ROUNDS {
+        let chain = family_chain(tag, round, LISTING_USER);
+        let [old, new] = [&chain.gen0, &chain.gen1].map(|s| &s.refresh_token_hash);
+        repo.store_refresh_token(&chain.gen0).await.expect("store");
+
+        let refresh = repo.rotate_refresh_token(old.expose(), &chain.gen1);
+        let revoke = repo.revoke_session(old);
+        // Alternate which of the two starts first.
+        let (revoked, refreshed) = if round % 2 == 0 {
+            tokio::join!(revoke, refresh)
+        } else {
+            let (refreshed, revoked) = tokio::join!(refresh, revoke);
+            (revoked, refreshed)
+        };
+        let (revoked, refreshed) = (revoked.expect("revoke"), refreshed.expect("refresh"));
+        assert_ne!(revoked, refreshed, "round {round}: exactly one must win");
+
+        for (hash, live) in [(old, false), (new, refreshed)] {
+            let stored = repo.get_session_by_refresh_token(hash).await;
+            assert_eq!(stored.expect("read").is_some(), live, "round {round}");
+        }
+        assert_eq!(
+            repo.revoke_session(new)
+                .await
+                .expect("revoke the refreshed"),
+            refreshed,
+            "round {round}"
+        );
     }
 }
 
@@ -1422,6 +1474,7 @@ pub async fn assert_full_conformance<S: SessionRepository + Send + Sync + ?Sized
     assert_lookup_during_a_refresh_finds_the_session(repo, &format!("{tag}:lookuprace")).await;
     assert_revocation_during_a_refresh_leaves_nothing_live(repo, &format!("{tag}:revokerace"))
         .await;
+    assert_revoke_session_says_whether_it_won(repo, &format!("{tag}:revokeone")).await;
     assert_location_round_trips_and_survives_rotation(repo, &format!("{tag}:location")).await;
     assert_bulk_revocation_returns_session_count(repo, &format!("{tag}:bulkcount")).await;
     assert_multi_audience_fields_round_trip_and_survive_rotation(repo, &format!("{tag}:binding"))

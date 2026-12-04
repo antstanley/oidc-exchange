@@ -1408,7 +1408,7 @@ impl SessionRepository for ValkeySessionRepository {
     }
 
     #[instrument(skip(self, token_hash), fields(token_hash))]
-    async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<()> {
+    async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<bool> {
         let token_hash = token_hash.expose().as_str();
         let key = self.session_key(token_hash);
 
@@ -1449,7 +1449,7 @@ impl SessionRepository for ValkeySessionRepository {
                 })?;
         }
 
-        Ok(())
+        Ok(deleted_count == 1)
     }
 
     /// Remove the family's live generation and every retained retirement
@@ -2958,6 +2958,7 @@ mod tests {
 
     use oidc_exchange_test_utils::session_contract::{self, family_chain, fixture_family_id};
     use oidc_exchange_test_utils::user_status_contract;
+    use oidc_exchange_test_utils::{revoke_contract, MockRepository};
 
     /// Users in SQLite, sessions in Valkey.
     #[tokio::test]
@@ -2997,6 +2998,45 @@ mod tests {
                 .await
                 .expect("delete own prefix");
         }
+    }
+
+    /// A second connection to the keys of `repo`, for what outlives it.
+    async fn same_prefix(repo: &ValkeySessionRepository) -> ValkeySessionRepository {
+        ValkeySessionRepository::new(
+            &valkey_test_url(),
+            repo.key_prefix.clone(),
+            TEST_REUSE_RETENTION_SECS,
+        )
+        .await
+        .expect("connect again")
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn sign_out_ends_a_session_that_is_being_refreshed() {
+        let repo = create_test_repo().await;
+        let users = MockRepository::new();
+        revoke_contract::assert_sign_out_ends_a_session_that_is_being_refreshed(
+            users,
+            same_prefix(&repo).await,
+        )
+        .await;
+        cleanup_prefix(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn sign_out_ends_a_session_from_before_rotation() {
+        let repo = create_test_repo().await;
+        let users = MockRepository::new();
+        let user = revoke_contract::create_user(&users).await;
+        revoke_contract::store_pre_rotation_sessions(&repo, &user).await;
+        revoke_contract::assert_sign_out_ends_a_session_from_before_rotation(
+            users,
+            same_prefix(&repo).await,
+        )
+        .await;
+        cleanup_prefix(&repo).await;
     }
 
     /// The full OAuth 2.1 persistence suite (OA1–OA8) against the Valkey
