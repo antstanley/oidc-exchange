@@ -1,6 +1,6 @@
 pub mod schema;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,7 +21,7 @@ use oidc_exchange_core::domain::{
     MAX_ADMIN_PAGE_SIZE,
 };
 use oidc_exchange_core::time::{saturating_add, Rfc3339, SignedDuration, Timestamp};
-use tracing::instrument;
+use tracing::{instrument, warn};
 
 use oidc_exchange_core::error::{Error, Result};
 use oidc_exchange_core::ports::repository::AUTH_CODE_LOOKBACK_MAX;
@@ -30,11 +30,11 @@ use oidc_exchange_core::secret::Secret;
 
 use schema::{
     auth_code_pk, auth_code_to_item, auth_tx_pk, auth_tx_to_item, epoch_precise_attribute,
-    epoch_ttl_attribute, guard_pk, guard_to_item, item_single_use_expiry, item_to_auth_code,
-    item_to_auth_code_index, item_to_auth_tx, item_to_retired, item_to_session, item_to_user,
-    retired_to_item, scopes_attribute, session_to_item, single_use_pk, single_use_to_item,
-    user_to_item, FamilyRoster, UserRoster, AUTH_CODE_INDEX_SK, AUTH_CODE_SK, AUTH_TX_SK, GUARD_SK,
-    RETIRED_SK,
+    epoch_ttl_attribute, guard_pk, guard_to_item, item_expires_at, item_single_use_expiry,
+    item_to_auth_code, item_to_auth_code_index, item_to_auth_tx, item_to_retired, item_to_session,
+    item_to_user, retired_to_item, scopes_attribute, session_to_item, single_use_pk,
+    single_use_to_item, user_to_item, FamilyRoster, UserRoster, AUTH_CODE_INDEX_SK, AUTH_CODE_SK,
+    AUTH_TX_SK, GUARD_SK, RETIRED_SK,
 };
 
 /// DynamoDB cancellation-reason code reported for a failed `attribute_not_exists(pk)`
@@ -364,6 +364,25 @@ const ROSTER_REMOVAL_CHUNK: usize = 25;
 /// so exhaustion needs that many interleaved writers in a row.
 const ROSTER_CAS_ATTEMPTS: u32 = 5;
 
+/// Most hashes that one pruning of a user's roster checks. The longest update
+/// expression this can lead to has about 3,100 bytes, and DynamoDB allows 4,096.
+const ROSTER_PRUNE_MAX: usize = 50;
+
+/// How long ago a session or retirement record must have expired before a
+/// pruning removes it. An instance whose clock is behind may still accept it
+/// until then.
+const ROSTER_PRUNE_MARGIN: SignedDuration = SignedDuration::from_hours(1);
+
+/// How long one pruning may take before the sign-in or refresh goes on without
+/// it. A pruning makes up to 6 requests and normally takes well under a second.
+/// But while DynamoDB throttles the table, the retries of its deletes alone can
+/// take 12 seconds, which is too much of `server.request_timeout`.
+const ROSTER_PRUNE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// DynamoDB cancellation-reason code for an update that it cannot apply, such
+/// as one that makes an item larger than 400 KB.
+const VALIDATION_ERROR_CODE: &str = "ValidationError";
+
 /// Outcome of one `rotate_against_roster` attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RosterSwap {
@@ -380,6 +399,8 @@ enum RosterSwap {
     /// rotating at the same instant). Nothing was written; back off, re-read,
     /// and retry — the re-read then settles it as one of the outcomes above.
     Contended,
+    /// The user's roster has no room for another hash. Nothing was written.
+    RosterFull,
 }
 
 /// The slice of a user's roster that one `SessionKind` selects: every family
@@ -610,6 +631,47 @@ impl DynamoRepository {
         }
     }
 
+    /// Read the user's roster and the items under `keys` as of one moment.
+    /// `None` means that one of them was being written just then.
+    async fn read_with_roster(
+        &self,
+        user_id: &str,
+        keys: Vec<(AttributeValue, AttributeValue)>,
+    ) -> Result<Option<(UserRoster, Vec<Option<HashMap<String, AttributeValue>>>)>> {
+        let expected = keys.len() + 1;
+        let roster_key = (
+            AttributeValue::S(format!("USER#{user_id}")),
+            Self::user_sk(),
+        );
+        let mut request = self.client.transact_get_items();
+        for (pk, sk) in std::iter::once(roster_key).chain(keys) {
+            let get = Get::builder()
+                .table_name(&self.table_name)
+                .key("pk", pk)
+                .key("sk", sk)
+                .build()
+                .map_err(Self::store_err)?;
+            request = request.transact_items(TransactGetItem::builder().get(get).build());
+        }
+        let items = match request.send().await {
+            Ok(output) => output.responses.unwrap_or_default(),
+            Err(err) if Self::read_contended(&err) => return Ok(None),
+            Err(err) => return Err(Self::store_err(err)),
+        };
+        if items.len() != expected {
+            return Err(Error::StoreError {
+                detail: "TransactGetItems must answer for every item it was asked for".to_string(),
+            });
+        }
+
+        let mut items = items.into_iter().map(|response| response.item);
+        let roster = match items.next().flatten() {
+            Some(item) => UserRoster::from_item(&item)?,
+            None => UserRoster::default(),
+        };
+        Ok(Some((roster, items.collect())))
+    }
+
     /// Read again the sessions that a listing did not find although the roster
     /// named them, given as `(live hash, family_id)`, and return those that
     /// are live after all.
@@ -631,44 +693,13 @@ impl DynamoRepository {
         );
         let mut sessions = Vec::new();
         for attempt in 1..=LISTING_MAX_ATTEMPTS {
-            let keys = std::iter::once((
-                AttributeValue::S(format!("USER#{user_id}")),
-                Self::user_sk(),
-            ))
-            .chain(
-                missing
-                    .iter()
-                    .map(|(live, _)| (Self::session_pk(live), Self::session_sk())),
-            );
-            let mut request = self.client.transact_get_items();
-            for (pk, sk) in keys {
-                let get = Get::builder()
-                    .table_name(&self.table_name)
-                    .key("pk", pk)
-                    .key("sk", sk)
-                    .build()
-                    .map_err(Self::store_err)?;
-                request = request.transact_items(TransactGetItem::builder().get(get).build());
-            }
-            let items = match request.send().await {
-                Ok(output) => output.responses.unwrap_or_default(),
-                Err(err) if Self::read_contended(&err) => {
-                    Self::oauth21_backoff(attempt + 1).await;
-                    continue;
-                }
-                Err(err) => return Err(Self::store_err(err)),
-            };
-            if items.len() != missing.len() + 1 {
-                return Err(Error::StoreError {
-                    detail: "TransactGetItems must answer for every item it was asked for"
-                        .to_string(),
-                });
-            }
-
-            let mut items = items.into_iter().map(|response| response.item);
-            let roster = match items.next().flatten() {
-                Some(item) => UserRoster::from_item(&item)?,
-                None => UserRoster::default(),
+            let keys = missing
+                .iter()
+                .map(|(live, _)| (Self::session_pk(live), Self::session_sk()))
+                .collect();
+            let Some((roster, items)) = self.read_with_roster(user_id, keys).await? else {
+                Self::oauth21_backoff(attempt + 1).await;
+                continue;
             };
             let mut moved = Vec::new();
             for ((live, family_id), item) in missing.into_iter().zip(items) {
@@ -915,6 +946,9 @@ impl DynamoRepository {
                 if Self::transaction_contended(&err) {
                     return Ok(RosterSwap::Contended);
                 }
+                if Self::roster_full(&err, roster_statement) {
+                    return Ok(RosterSwap::RosterFull);
+                }
                 return Err(Self::store_err(err));
             }
         }
@@ -1008,6 +1042,192 @@ impl DynamoRepository {
                 .is_some_and(|reason| reason.code() == Some(CONDITIONAL_CHECK_FAILED_CODE)),
             _ => false,
         }
+    }
+
+    /// Whether a `TransactWriteItems` call was refused because its roster
+    /// update, the statement `roster_statement`, would make the user item
+    /// larger than DynamoDB allows.
+    fn roster_full(
+        err: &aws_sdk_dynamodb::error::SdkError<TransactWriteItemsError>,
+        roster_statement: usize,
+    ) -> bool {
+        match err.as_service_error() {
+            Some(TransactWriteItemsError::TransactionCanceledException(tce)) => tce
+                .cancellation_reasons()
+                .get(roster_statement)
+                .is_some_and(|reason| {
+                    reason.code() == Some(VALIDATION_ERROR_CODE)
+                        && reason
+                            .message()
+                            .is_some_and(|message| message.contains("Item size"))
+                }),
+            _ => false,
+        }
+    }
+
+    /// Prune the user's roster in about one in 8 sign-ins and refreshes, so
+    /// that the others cost no more than before. Each of them adds one hash,
+    /// and a pruning can remove [`ROSTER_PRUNE_MAX`]. The hash of a new token
+    /// is random, so its last digit decides.
+    async fn prune_roster_in_turn(&self, new: &Session) {
+        if new.refresh_token_hash.expose().ends_with(['0', '1']) {
+            self.prune_roster(&new.user_id).await;
+        }
+    }
+
+    /// Remove what has ended from the user's roster ([`Self::try_prune_roster`]).
+    /// A failure is only logged: the sign-in or refresh can do without it. So
+    /// is a pruning that takes longer than [`ROSTER_PRUNE_TIMEOUT`], which is
+    /// abandoned. It can be abandoned after any of its requests, because the
+    /// roster then still names everything that is in the table.
+    async fn prune_roster(&self, user_id: &str) {
+        match tokio::time::timeout(ROSTER_PRUNE_TIMEOUT, self.try_prune_roster(user_id)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(%error, "pruning a user's session roster failed"),
+            Err(_) => warn!("pruning a user's session roster took too long and was abandoned"),
+        }
+    }
+
+    /// Check up to [`ROSTER_PRUNE_MAX`] hashes in the user's roster and remove
+    /// those whose session or retirement record is gone or has expired. The
+    /// roster holds no expiry times, so the items themselves are read. That
+    /// works for every entry, whichever version wrote it.
+    ///
+    /// The items are read together with the roster, as of one moment. While a
+    /// sign-in or refresh commits, plain reads can return the new roster and
+    /// not yet the new item, and a live session would seem to have ended. The
+    /// update then requires that no refresh or revocation has changed the same
+    /// families since. If one has, this pruning removes nothing.
+    async fn try_prune_roster(&self, user_id: &str) -> Result<()> {
+        let roster = self.get_user_roster(user_id).await?;
+        let live: HashSet<&str> = roster.sessions.iter().map(String::as_str).collect();
+        // Every hash with the family that holds it. A pre-rotation session has
+        // none. The order of a `HashMap` is random, so each pruning checks others.
+        let mut held: HashMap<&str, Option<&str>> = live.iter().map(|hash| (*hash, None)).collect();
+        for (family_id, family) in &roster.families {
+            for hash in &family.members {
+                held.insert(hash, Some(family_id));
+            }
+        }
+        let checked: Vec<(&str, Option<&str>)> = held.into_iter().take(ROSTER_PRUNE_MAX).collect();
+        if checked.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<(AttributeValue, AttributeValue)> = checked
+            .iter()
+            .map(|(hash, _)| {
+                if live.contains(hash) {
+                    (Self::session_pk(hash), Self::session_sk())
+                } else {
+                    let sk = AttributeValue::S(RETIRED_SK.to_string());
+                    (Self::retired_pk(hash), sk)
+                }
+            })
+            .collect();
+        let Some((current, items)) = self.read_with_roster(user_id, keys.clone()).await? else {
+            return Ok(());
+        };
+
+        let cutoff = saturating_add(Timestamp::now(), -ROSTER_PRUNE_MARGIN);
+        let mut expired: Vec<WriteRequest> = Vec::new();
+        let mut ended: HashMap<Option<&str>, Vec<String>> = HashMap::new();
+        for (((hash, family_id), (pk, sk)), item) in checked.into_iter().zip(keys).zip(items) {
+            if let Some(item) = item {
+                if item_expires_at(&item)? > cutoff {
+                    continue;
+                }
+                let delete = DeleteRequest::builder()
+                    .key("pk", pk)
+                    .key("sk", sk)
+                    .build()
+                    .map_err(Self::store_err)?;
+                expired.push(WriteRequest::builder().delete_request(delete).build());
+            }
+            ended.entry(family_id).or_default().push(hash.to_string());
+        }
+        // The roster goes on naming every item that is still in the table:
+        // revocations find them only there.
+        for chunk in expired.chunks(BATCH_WRITE_MAX_ITEMS) {
+            self.batch_write_with_retry(chunk.to_vec()).await?;
+        }
+
+        let mut update = self
+            .client
+            .update_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(format!("USER#{user_id}")))
+            .key("sk", Self::user_sk());
+        let mut condition = "attribute_exists(pk)".to_string();
+        let mut ended_sessions: Vec<String> = Vec::new();
+        let mut sets: Vec<String> = Vec::new();
+        let mut removes: Vec<String> = Vec::new();
+        for (index, (family_id, hashes)) in ended.into_iter().enumerate() {
+            let Some(family_id) = family_id else {
+                ended_sessions.extend(hashes);
+                continue;
+            };
+            // If the session has been refreshed or revoked since the first
+            // read, the items that were read are not the ones that matter now.
+            let Some(family) = current
+                .families
+                .get(family_id)
+                .filter(|family| family.live == roster.families[family_id].live)
+            else {
+                continue;
+            };
+            let path = format!("families.#f{index}");
+            condition.push_str(&format!(" AND {path}.live = :live{index}"));
+            update = update
+                .expression_attribute_names(format!("#f{index}"), family_id)
+                .expression_attribute_values(
+                    format!(":live{index}"),
+                    AttributeValue::S(family.live.clone()),
+                );
+            let kept: Vec<String> = family
+                .members
+                .iter()
+                .filter(|hash| !hashes.contains(hash))
+                .cloned()
+                .collect();
+            let live_ended = hashes.contains(&family.live);
+            if live_ended {
+                ended_sessions.push(family.live.clone());
+            }
+            if kept.is_empty() {
+                removes.push(path);
+                continue;
+            }
+            // Like `revoke_session`, keep the family for the records it has left.
+            if live_ended {
+                sets.push(format!("{path}.live = :none"));
+                update =
+                    update.expression_attribute_values(":none", AttributeValue::S(String::new()));
+            }
+            sets.push(format!("{path}.members = :kept{index}"));
+            update = update
+                .expression_attribute_values(format!(":kept{index}"), AttributeValue::Ss(kept));
+        }
+        let mut clauses: Vec<String> = Vec::new();
+        if !sets.is_empty() {
+            clauses.push(format!("SET {}", sets.join(", ")));
+        }
+        if !removes.is_empty() {
+            clauses.push(format!("REMOVE {}", removes.join(", ")));
+        }
+        if !ended_sessions.is_empty() {
+            clauses.push("DELETE #s :ended".to_string());
+            update = update
+                .expression_attribute_names("#s", "sessions")
+                .expression_attribute_values(":ended", AttributeValue::Ss(ended_sessions));
+        }
+        if clauses.is_empty() {
+            return Ok(());
+        }
+        let update = update
+            .update_expression(clauses.join(" "))
+            .condition_expression(condition);
+        Self::clear_roster(update).await?;
+        Ok(())
     }
 
     /// One-off migration step: scans every `PROFILE` item in the table and writes the
@@ -1253,9 +1473,9 @@ impl DynamoRepository {
     }
 
     /// Send the update with which a revocation drops what it has deleted from
-    /// the roster. Its condition is that the roster still names the same live
-    /// sessions, and `false` means that it does not: a session was refreshed
-    /// or stored since the revocation read the roster.
+    /// the roster, or a pruning what has ended. Its condition is that the
+    /// roster still names the same live sessions, and `false` means that it
+    /// does not: a session was refreshed or stored since the roster was read.
     ///
     /// The check and the write have to be one step. A session that comes in
     /// between them would be dropped from the roster while it is live, and no
@@ -2165,13 +2385,18 @@ impl SessionRepository for DynamoRepository {
             values,
         )?;
 
-        self.client
+        let store = self
+            .client
             .transact_write_items()
             .transact_items(TransactWriteItem::builder().put(session_put).build())
-            .transact_items(roster_arm)
-            .send()
-            .await
-            .map_err(Self::store_err)?;
+            .transact_items(roster_arm);
+        self.prune_roster_in_turn(session).await;
+        let mut stored = store.clone().send().await;
+        if stored.as_ref().is_err_and(|err| Self::roster_full(err, 1)) {
+            self.prune_roster(&session.user_id).await;
+            stored = store.send().await;
+        }
+        stored.map_err(Self::store_err)?;
         Ok(())
     }
 
@@ -2285,10 +2510,13 @@ impl SessionRepository for DynamoRepository {
             )
         });
 
+        self.prune_roster_in_turn(replacement).await;
+
         // The roster arm is optimistic (see `rotate_against_roster`): when
         // another session of this user was stored, rotated, or revoked
         // between the roster read and the transaction, nothing is written
         // and the read is repeated.
+        let mut roster_full = false;
         for attempt in 1..=ROSTER_CAS_ATTEMPTS {
             let roster = self.get_user_roster(&replacement.user_id).await?;
             match self
@@ -2305,6 +2533,17 @@ impl SessionRepository for DynamoRepository {
                 RosterSwap::LostRace => return Ok(false),
                 RosterSwap::RosterMoved => {}
                 RosterSwap::Contended => Self::oauth21_backoff(attempt + 1).await,
+                RosterSwap::RosterFull if roster_full => {
+                    return Err(Error::StoreError {
+                        detail: "rotate_refresh_token: the user's session roster is full; revoke \
+                                 some of the user's sessions"
+                            .to_string(),
+                    });
+                }
+                RosterSwap::RosterFull => {
+                    roster_full = true;
+                    self.prune_roster(&replacement.user_id).await;
+                }
             }
         }
         Err(Error::StoreError {
@@ -2674,12 +2913,20 @@ impl SessionRepository for DynamoRepository {
             "revoke_all_user_sessions: user_id must not be empty"
         );
 
+        // Sessions whose deletion has been counted, by family id, or by hash if
+        // they have none. They count even if a pruning drops them from the
+        // roster before the clear below, which then starts the next attempt.
+        // A session without a family that is refreshed between two attempts is
+        // counted twice, under its hash and under its new family, as in
+        // `revoke_user_sessions_by_kind`.
+        let mut counted: HashSet<String> = HashSet::new();
+
         for _attempt in 1..=REVOCATION_MAX_ATTEMPTS {
             let roster = self.get_user_roster(user_id).await?;
             if roster.sessions.is_empty() && roster.families.is_empty() {
                 // Nothing to revoke; also the post-clear steady state, so a
                 // repeated call is a cheap no-op.
-                return Ok(0);
+                return Ok(counted.len() as u64);
             }
 
             // Every live generation the roster names, plus a retirement record
@@ -2708,16 +2955,20 @@ impl SessionRepository for DynamoRepository {
             // (a live-less family, `live` empty, kept only retirement records),
             // plus each live hash no family claims (a pre-rotation row). Hashes
             // deleted and retirement records are not counted.
-            let sessions_removed = roster
-                .families
-                .values()
-                .filter(|family| !family.live.is_empty())
-                .count() as u64
-                + roster
+            counted.extend(
+                roster
+                    .families
+                    .iter()
+                    .filter(|(_, family)| !family.live.is_empty())
+                    .map(|(family_id, _)| family_id.clone()),
+            );
+            counted.extend(
+                roster
                     .sessions
                     .iter()
                     .filter(|hash| !live_hashes.contains(hash))
-                    .count() as u64;
+                    .cloned(),
+            );
 
             for chunk in delete_keys.chunks(BATCH_WRITE_MAX_ITEMS) {
                 let requests = chunk
@@ -2762,7 +3013,7 @@ impl SessionRepository for DynamoRepository {
                     .expression_attribute_values(":deleted", AttributeValue::Ss(roster.sessions))
             };
             if Self::clear_roster(clear).await? {
-                return Ok(sessions_removed);
+                return Ok(counted.len() as u64);
             }
         }
 
@@ -6636,20 +6887,16 @@ mod tests {
         );
 
         for index in 0..EXPIRED {
-            let chain = session_contract::family_chain("dynamo:list-expired", index, user);
-            repo.store_refresh_token(&chain.gen0).await.expect("store");
-            // What DynamoDB's own expiry does: the roster stays as it is.
-            client
-                .delete_item()
-                .table_name(table_name)
-                .key(
-                    "pk",
-                    DynamoRepository::session_pk(chain.gen0.refresh_token_hash.expose()),
-                )
-                .key("sk", DynamoRepository::session_sk())
-                .send()
-                .await
-                .expect("expire");
+            let session = session_contract::family_chain("dynamo:list-expired", index, user).gen0;
+            let session = with_last_digit(session, 'f');
+            repo.store_refresh_token(&session).await.expect("store");
+            expire(
+                &client,
+                table_name,
+                DynamoRepository::session_pk(session.refresh_token_hash.expose()),
+                DynamoRepository::session_sk(),
+            )
+            .await;
         }
 
         probe.reset();
@@ -6665,6 +6912,782 @@ mod tests {
         );
 
         let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    /// `session` with the last digit of its hash replaced. A sign-in or refresh
+    /// that stores a hash ending in `0` or `1` prunes the roster first.
+    fn with_last_digit(mut session: Session, digit: char) -> Session {
+        let mut hash = session.refresh_token_hash.expose().clone();
+        hash.pop();
+        hash.push(digit);
+        session.refresh_token_hash = Secret::new(hash);
+        session
+    }
+
+    /// Delete an item the way DynamoDB's own expiry does, which leaves the
+    /// roster as it is.
+    async fn expire(
+        client: &aws_sdk_dynamodb::Client,
+        table: &str,
+        pk: AttributeValue,
+        sk: AttributeValue,
+    ) {
+        client
+            .delete_item()
+            .table_name(table)
+            .key("pk", pk)
+            .key("sk", sk)
+            .send()
+            .await
+            .expect("expire");
+    }
+
+    async fn expire_record(client: &aws_sdk_dynamodb::Client, table: &str, retired: &Session) {
+        let pk = DynamoRepository::retired_pk(retired.refresh_token_hash.expose());
+        let sk = AttributeValue::S(RETIRED_SK.to_string());
+        expire(client, table, pk, sk).await;
+    }
+
+    /// Put `expires_at` on the stored session or retirement record under `pk`.
+    async fn set_expiry(
+        client: &aws_sdk_dynamodb::Client,
+        table: &str,
+        pk: AttributeValue,
+        sk: &str,
+        expires_at: &str,
+    ) {
+        client
+            .update_item()
+            .table_name(table)
+            .key("pk", pk)
+            .key("sk", AttributeValue::S(sk.to_string()))
+            .update_expression("SET expires_at = :e")
+            .condition_expression("attribute_exists(pk)")
+            .expression_attribute_values(":e", AttributeValue::S(expires_at.to_string()))
+            .send()
+            .await
+            .expect("set expiry");
+    }
+
+    async fn store_and_refresh(repo: &DynamoRepository, from: &Session, to: &Session) {
+        repo.store_refresh_token(from).await.expect("store");
+        refresh(repo, from, to).await;
+    }
+
+    async fn refresh(repo: &DynamoRepository, from: &Session, to: &Session) {
+        assert!(repo
+            .rotate_refresh_token(from.refresh_token_hash.expose(), to)
+            .await
+            .expect("refresh"));
+    }
+
+    fn sorted(mut hashes: Vec<String>) -> Vec<String> {
+        hashes.sort();
+        hashes
+    }
+
+    fn hash_of(session: &Session) -> String {
+        session.refresh_token_hash.expose().clone()
+    }
+
+    /// Give the user a roster that has no room for another hash, the way older
+    /// versions left it: nothing but sessions that expired long ago, besides
+    /// what is there already.
+    async fn fill_roster(client: &aws_sdk_dynamodb::Client, table: &str, user: &str, tag: &str) {
+        let key = [
+            ("pk", AttributeValue::S(format!("USER#{user}"))),
+            ("sk", DynamoRepository::user_sk()),
+        ];
+        let mut item = client
+            .get_item()
+            .table_name(table)
+            .set_key(Some(key.clone().map(|(k, v)| (k.to_string(), v)).into()))
+            .consistent_read(true)
+            .send()
+            .await
+            .expect("get roster")
+            .item
+            .expect("roster item");
+        let mut roster = UserRoster::from_item(&item).expect("roster");
+        let ended = |n: usize| session_contract::family_chain(tag, n, user).gen0;
+        // An entry takes 263 bytes, and DynamoDB allows 409,600.
+        for n in 0..1555 - roster.families.len() {
+            let session = ended(n);
+            roster.sessions.push(hash_of(&session));
+            roster.families.insert(
+                session.family_id.clone(),
+                FamilyRoster::new(
+                    hash_of(&session),
+                    vec![hash_of(&session)],
+                    session.session_kind,
+                ),
+            );
+        }
+        let families = roster
+            .families
+            .iter()
+            .map(|(id, family)| (id.clone(), family.to_attribute()))
+            .collect();
+        item.insert("sessions".to_string(), AttributeValue::Ss(roster.sessions));
+        item.insert("families".to_string(), AttributeValue::M(families));
+        client
+            .put_item()
+            .table_name(table)
+            .set_item(Some(item))
+            .send()
+            .await
+            .expect("put roster");
+
+        for n in 0.. {
+            let added = client
+                .update_item()
+                .table_name(table)
+                .set_key(Some(key.clone().map(|(k, v)| (k.to_string(), v)).into()))
+                .update_expression("ADD families.#f.members :h")
+                .expression_attribute_names("#f", ended(0).family_id)
+                .expression_attribute_values(
+                    ":h",
+                    AttributeValue::Ss(vec![session_contract::fixture_hash(&format!(
+                        "{tag}:member:{n}"
+                    ))]),
+                )
+                .send()
+                .await;
+            if added.is_err() {
+                break;
+            }
+            assert!(n < 20, "the roster should be full by now");
+        }
+    }
+
+    /// The roster must name the sessions that are live, nothing else, and every
+    /// retirement record that is still in the table.
+    async fn assert_roster_is_exact(
+        client: &aws_sdk_dynamodb::Client,
+        table: &str,
+        user: &str,
+        live: &[&Session],
+    ) {
+        let repo =
+            DynamoRepository::new(client.clone(), table.to_string(), TEST_REUSE_RETENTION_SECS);
+        let roster = repo.get_user_roster(user).await.expect("roster");
+        let expected = sorted(live.iter().map(|session| hash_of(session)).collect());
+        assert_eq!(sorted(roster.sessions.clone()), expected);
+        assert_eq!(
+            sorted(
+                roster
+                    .families
+                    .values()
+                    .map(|family| family.live.clone())
+                    .filter(|live| !live.is_empty())
+                    .collect()
+            ),
+            expected
+        );
+        let listed = repo
+            .list_live_sessions(user, Timestamp::now(), usize::MAX)
+            .await
+            .expect("list");
+        assert_eq!(sorted(listed.iter().map(hash_of).collect()), expected);
+
+        let records = client
+            .scan()
+            .table_name(table)
+            .filter_expression("sk = :retired AND user_id = :user")
+            .expression_attribute_values(":retired", AttributeValue::S(RETIRED_SK.to_string()))
+            .expression_attribute_values(":user", AttributeValue::S(user.to_string()))
+            .send()
+            .await
+            .expect("scan records")
+            .items
+            .unwrap_or_default();
+        for record in records {
+            let record = item_to_retired(&record).expect("record");
+            assert!(
+                roster
+                    .families
+                    .get(&record.family_id)
+                    .is_some_and(|family| family.members.contains(&record.refresh_token_hash)),
+                "a revocation finds a retirement record only through the roster"
+            );
+        }
+    }
+
+    /// However a session ends, its entry leaves the roster when the user signs
+    /// in again, and sessions that are live stay.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn ended_sessions_leave_the_roster() {
+        const SIGN_INS: usize = 150;
+        let table = "oidc-exchange-test-dynamo-prune-sign-ins";
+        let client = create_test_client().await;
+        create_test_table(&client, table).await;
+        let user = "usr_prune_sign_ins";
+        seed_fixture_users(&client, table, &[user]).await;
+        let repo =
+            DynamoRepository::new(client.clone(), table.to_string(), TEST_REUSE_RETENTION_SECS);
+        let live = session_contract::family_chain("dynamo:prune-sign-ins", SIGN_INS, user).gen0;
+        repo.store_refresh_token(&live).await.expect("store live");
+
+        for n in 0..SIGN_INS {
+            let mut session = session_contract::family_chain("dynamo:prune-sign-ins", n, user).gen0;
+            if n % 3 == 0 {
+                // It has expired, and DynamoDB has not removed it yet.
+                session.expires_at = Timestamp::now() - SignedDuration::from_hours(2);
+            }
+            repo.store_refresh_token(&session).await.expect("sign in");
+            if n % 3 == 1 {
+                let pk = DynamoRepository::session_pk(session.refresh_token_hash.expose());
+                expire(&client, table, pk, DynamoRepository::session_sk()).await;
+            }
+            if n % 3 == 2 {
+                repo.revoke_session(&session.refresh_token_hash)
+                    .await
+                    .expect("sign out");
+            }
+        }
+
+        let roster = repo.get_user_roster(user).await.expect("roster");
+        assert!(
+            roster.families.len() < 50,
+            "{} entries are left of {SIGN_INS} sessions that have ended",
+            roster.families.len()
+        );
+        let listed = repo
+            .list_live_sessions(user, Timestamp::now(), usize::MAX)
+            .await
+            .expect("list");
+        assert_eq!(listed, vec![live]);
+
+        let _ = client.delete_table().table_name(table).send().await;
+    }
+
+    /// A session that keeps being refreshed forgets its old hashes once their
+    /// retirement records are gone, and not before: revoking the session has to
+    /// delete the records that are left.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn replaced_hashes_leave_the_roster() {
+        const REFRESHES: usize = 150;
+        const RETAINED: usize = 5;
+        let table = "oidc-exchange-test-dynamo-prune-refreshes";
+        let client = create_test_client().await;
+        create_test_table(&client, table).await;
+        let user = "usr_prune_refreshes";
+        seed_fixture_users(&client, table, &[user]).await;
+        let repo =
+            DynamoRepository::new(client.clone(), table.to_string(), TEST_REUSE_RETENTION_SECS);
+
+        let first = session_contract::family_chain("dynamo:prune-refreshes", 0, user).gen0;
+        repo.store_refresh_token(&first).await.expect("store");
+        let mut generations = vec![first];
+        for n in 0..REFRESHES {
+            let next = refreshed(&generations[n], "");
+            refresh(&repo, &generations[n], &next).await;
+            generations.push(next);
+            if n >= RETAINED {
+                expire_record(&client, table, &generations[n - RETAINED]).await;
+            }
+        }
+
+        let roster = repo.get_user_roster(user).await.expect("roster");
+        let family = &roster.families[&generations[0].family_id];
+        assert!(
+            family.members.len() < 50,
+            "{} hashes are left of {REFRESHES} refreshes",
+            family.members.len()
+        );
+        let live = &generations[REFRESHES];
+        assert_roster_is_exact(&client, table, user, &[live]).await;
+
+        repo.revoke_family(&live.family_id).await.expect("revoke");
+        assert_eq!(retired_item_count(&client, table).await, 0);
+
+        let _ = client.delete_table().table_name(table).send().await;
+    }
+
+    /// A user whose roster was already full can sign in and refresh again
+    /// straight away.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_full_roster_makes_room() {
+        let table = "oidc-exchange-test-dynamo-prune-full";
+        let client = create_test_client().await;
+        create_test_table(&client, table).await;
+        let user = "usr_prune_full";
+        seed_fixture_users(&client, table, &[user]).await;
+        let repo =
+            DynamoRepository::new(client.clone(), table.to_string(), TEST_REUSE_RETENTION_SECS);
+        // None of them is due to prune the roster, so they must notice that it
+        // is full.
+        let session = |n| {
+            let session = session_contract::family_chain("dynamo:prune-full", n, user).gen0;
+            with_last_digit(session, 'f')
+        };
+        let first = session(0);
+        repo.store_refresh_token(&first).await.expect("store");
+
+        fill_roster(&client, table, user, "dynamo:prune-full-a").await;
+        let second = session(1);
+        repo.store_refresh_token(&second).await.expect("sign in");
+        let roster = repo.get_user_roster(user).await.expect("roster");
+        assert!(roster.families.len() <= 1507, "{}", roster.families.len());
+
+        fill_roster(&client, table, user, "dynamo:prune-full-b").await;
+        let third = with_last_digit(refreshed(&first, ""), 'f');
+        refresh(&repo, &first, &third).await;
+
+        for session in [&second, &third] {
+            let found = repo
+                .get_session_by_refresh_token(&session.refresh_token_hash)
+                .await
+                .expect("read");
+            assert_eq!(found.as_ref(), Some(session));
+        }
+        let listed = repo
+            .list_live_sessions(user, Timestamp::now(), usize::MAX)
+            .await
+            .expect("list");
+        assert_eq!(
+            sorted(listed.iter().map(hash_of).collect()),
+            sorted(vec![hash_of(&second), hash_of(&third)])
+        );
+
+        let _ = client.delete_table().table_name(table).send().await;
+    }
+
+    /// Which entries a pruning removes, for everything that can be in a roster.
+    /// Entries of older versions look the same, apart from the sessions from
+    /// before refresh rotation, which no family holds.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn pruning_removes_only_what_has_ended() {
+        let table = "oidc-exchange-test-dynamo-prune-rules";
+        let client = create_test_client().await;
+        create_test_table(&client, table).await;
+        let user = "usr_prune_rules";
+        seed_fixture_users(&client, table, &[user]).await;
+        let repo =
+            DynamoRepository::new(client.clone(), table.to_string(), TEST_REUSE_RETENTION_SECS);
+        let session = |label: &str, n| {
+            let mut session = session_contract::family_chain("dynamo:prune-rules", n, user).gen0;
+            session.refresh_token_hash =
+                Secret::new(session_contract::fixture_hash(&format!("prune:{label}")));
+            with_last_digit(session, 'f')
+        };
+        let next = |session: &Session| with_last_digit(refreshed(session, ""), 'f');
+        let now = Timestamp::now();
+        let past = (now - SignedDuration::from_mins(70)).to_rfc3339();
+        let recent = (now - SignedDuration::from_mins(50)).to_rfc3339();
+        let session_key = |s: &Session| DynamoRepository::session_pk(s.refresh_token_hash.expose());
+        let record_key = |s: &Session| DynamoRepository::retired_pk(s.refresh_token_hash.expose());
+
+        // A live session with one record of each sort.
+        let gone = session("live", 0);
+        let expired = next(&gone);
+        let just_expired = next(&expired);
+        let kept = next(&just_expired);
+        let live = next(&kept);
+        store_and_refresh(&repo, &gone, &expired).await;
+        refresh(&repo, &expired, &just_expired).await;
+        refresh(&repo, &just_expired, &kept).await;
+        refresh(&repo, &kept, &live).await;
+        expire_record(&client, table, &gone).await;
+        set_expiry(&client, table, record_key(&expired), RETIRED_SK, &past).await;
+        set_expiry(
+            &client,
+            table,
+            record_key(&just_expired),
+            RETIRED_SK,
+            &recent,
+        )
+        .await;
+
+        // Sessions that are gone. The second still has a record, which happens
+        // if a revocation was cut short.
+        let expired_before = session("expired", 1);
+        let expired_live = next(&expired_before);
+        let cut_short_before = session("cut-short", 8);
+        let cut_short = next(&cut_short_before);
+        for (before, live) in [
+            (&expired_before, &expired_live),
+            (&cut_short_before, &cut_short),
+        ] {
+            store_and_refresh(&repo, before, live).await;
+            let sk = DynamoRepository::session_sk();
+            expire(&client, table, session_key(live), sk).await;
+        }
+        expire_record(&client, table, &expired_before).await;
+
+        // Expired sessions that DynamoDB has not removed yet.
+        let still_there = session("still-there", 2);
+        repo.store_refresh_token(&still_there).await.expect("store");
+        set_expiry(&client, table, session_key(&still_there), "SESSION", &past).await;
+        let within_margin = session("within-margin", 3);
+        repo.store_refresh_token(&within_margin)
+            .await
+            .expect("store");
+        set_expiry(
+            &client,
+            table,
+            session_key(&within_margin),
+            "SESSION",
+            &recent,
+        )
+        .await;
+
+        // Sessions that were revoked, with and without a record left.
+        let revoked_before = session("revoked", 4);
+        let revoked = next(&revoked_before);
+        store_and_refresh(&repo, &revoked_before, &revoked).await;
+        let signed_out = session("signed-out", 5);
+        repo.store_refresh_token(&signed_out).await.expect("store");
+        for session in [&revoked, &signed_out] {
+            repo.revoke_session(&session.refresh_token_hash)
+                .await
+                .expect("revoke");
+        }
+
+        // Sessions from before refresh rotation.
+        let mut old_live = session("old-live", 6);
+        old_live.family_id = String::new();
+        client
+            .put_item()
+            .table_name(table)
+            .set_item(Some(session_to_item(&old_live)))
+            .send()
+            .await
+            .expect("put");
+        let old_ended = session("old-ended", 7);
+        for session in [&old_live, &old_ended] {
+            add_unclaimed_roster_hash(&client, table, user, &hash_of(session)).await;
+        }
+
+        repo.try_prune_roster(user).await.expect("prune");
+
+        let roster = repo.get_user_roster(user).await.expect("roster");
+        assert_eq!(
+            sorted(roster.sessions),
+            sorted(vec![
+                hash_of(&live),
+                hash_of(&within_margin),
+                hash_of(&old_live)
+            ])
+        );
+        let mut families: Vec<(String, String, Vec<String>)> = roster
+            .families
+            .into_iter()
+            .map(|(id, family)| (id, family.live, sorted(family.members)))
+            .collect();
+        families.sort();
+        let mut expected = vec![
+            (
+                live.family_id.clone(),
+                hash_of(&live),
+                sorted(vec![hash_of(&just_expired), hash_of(&kept), hash_of(&live)]),
+            ),
+            (
+                within_margin.family_id.clone(),
+                hash_of(&within_margin),
+                vec![hash_of(&within_margin)],
+            ),
+            (
+                revoked.family_id.clone(),
+                String::new(),
+                vec![hash_of(&revoked_before)],
+            ),
+            (
+                cut_short.family_id.clone(),
+                String::new(),
+                vec![hash_of(&cut_short_before)],
+            ),
+        ];
+        expected.sort();
+        assert_eq!(families, expected);
+
+        // What has left the roster has left the table too.
+        assert!(repo
+            .get_session_by_refresh_token(&still_there.refresh_token_hash)
+            .await
+            .expect("read")
+            .is_none());
+        assert!(repo
+            .get_retired_record(expired.refresh_token_hash.expose())
+            .await
+            .expect("read")
+            .is_none());
+
+        // The records that are left can still be found and deleted.
+        for session in [&revoked, &cut_short] {
+            assert_eq!(
+                repo.revoke_family(&session.family_id)
+                    .await
+                    .expect("revoke"),
+                1
+            );
+        }
+
+        let _ = client.delete_table().table_name(table).send().await;
+    }
+
+    /// A sign-in, refresh, revocation or second pruning that comes between the
+    /// reads of a pruning, or between its reads and its write, must find the
+    /// roster exact afterwards.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn the_roster_stays_exact_if_it_changes_during_a_pruning() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-prune-races";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+
+        let mut round = 0;
+        for moment in ["TransactGetItems", "UpdateItem"] {
+            for change in [
+                "sign in",
+                "refresh",
+                "revoke session",
+                "revoke family",
+                "revoke all",
+                "prune",
+            ] {
+                round += 1;
+                let user = format!("usr_prune_races_{round}");
+                seed_fixture_users(&client, TABLE, &[&user]).await;
+                let repo = DynamoRepository::new(
+                    client.clone(),
+                    TABLE.to_string(),
+                    TEST_REUSE_RETENTION_SECS,
+                );
+                let session = |n| {
+                    let tag = format!("dynamo:prune-races:{round}");
+                    with_last_digit(session_contract::family_chain(&tag, n, &user).gen0, 'f')
+                };
+                let next = |session: &Session| with_last_digit(refreshed(session, ""), 'f');
+
+                // Two live sessions, of which one has an old hash to forget and
+                // one to keep, and a session that has expired.
+                let old = session(0);
+                let kept = next(&old);
+                let changing = next(&kept);
+                store_and_refresh(&repo, &old, &kept).await;
+                refresh(&repo, &kept, &changing).await;
+                expire_record(&client, TABLE, &old).await;
+                let other = session(1);
+                repo.store_refresh_token(&other).await.expect("store");
+                let expired = session(2);
+                repo.store_refresh_token(&expired).await.expect("store");
+                let pk = DynamoRepository::session_pk(expired.refresh_token_hash.expose());
+                expire(&client, TABLE, pk, DynamoRepository::session_sk()).await;
+
+                let (replacement, new) = (next(&changing), session(3));
+                let live: Vec<&Session> = match change {
+                    "sign in" => vec![&changing, &other, &new],
+                    "refresh" => vec![&replacement, &other],
+                    "revoke session" | "revoke family" => vec![&other],
+                    "revoke all" => vec![],
+                    _ => vec![&changing, &other],
+                };
+                let (changing, replacement, new) =
+                    (changing.clone(), replacement.clone(), new.clone());
+                let pruning = repo_with_hook(TABLE, move |operation, earlier| {
+                    if (operation, earlier) != (moment, 0) {
+                        return;
+                    }
+                    let (changing, replacement, new) =
+                        (changing.clone(), replacement.clone(), new.clone());
+                    run_on_table(TABLE, move |repo| async move {
+                        match change {
+                            "sign in" => repo.store_refresh_token(&new).await.expect(change),
+                            "refresh" => refresh(&repo, &changing, &replacement).await,
+                            "revoke session" => repo
+                                .revoke_session(&changing.refresh_token_hash)
+                                .await
+                                .expect(change),
+                            "revoke family" => {
+                                repo.revoke_family(&changing.family_id).await.expect(change);
+                            }
+                            "revoke all" => {
+                                repo.revoke_all_user_sessions(&changing.user_id)
+                                    .await
+                                    .expect(change);
+                            }
+                            _ => repo
+                                .try_prune_roster(&changing.user_id)
+                                .await
+                                .expect(change),
+                        }
+                    });
+                })
+                .await;
+                pruning.try_prune_roster(&user).await.expect("prune");
+
+                // Whatever this pruning left behind, the next one removes.
+                repo.try_prune_roster(&user).await.expect("prune again");
+                assert_roster_is_exact(&client, TABLE, &user, &live).await;
+            }
+        }
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
+    /// A pruning can remove sessions from the roster that
+    /// `revoke_all_user_sessions` has just deleted. They still count, whether or
+    /// not the user has signed in again by then.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn revoke_all_user_sessions_counts_sessions_that_a_pruning_removes() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-prune-revoke-all";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+
+        for (user, signs_in, count) in [
+            ("usr_prune_revoke_all_1", false, 3),
+            ("usr_prune_revoke_all_2", true, 4),
+        ] {
+            seed_fixture_users(&client, TABLE, &[user]).await;
+            let session = move |n| {
+                let chain = session_contract::family_chain("dynamo:prune-revoke-all", n, user);
+                with_last_digit(chain.gen0, 'f')
+            };
+            let repo = repo_with_hook(TABLE, move |operation, earlier| {
+                if (operation, earlier) == ("UpdateItem", 0) {
+                    run_on_table(TABLE, move |repo| async move {
+                        repo.try_prune_roster(user).await.expect("prune");
+                        if signs_in {
+                            let new = session(3);
+                            repo.store_refresh_token(&new).await.expect("sign in");
+                        }
+                    });
+                }
+            })
+            .await;
+            for n in 0..3 {
+                repo.store_refresh_token(&session(n)).await.expect("store");
+            }
+
+            assert_eq!(
+                repo.revoke_all_user_sessions(user).await.expect("revoke"),
+                count
+            );
+            assert_roster_is_exact(&client, TABLE, user, &[]).await;
+        }
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
+    /// Sign-ins and refreshes work even if the pruning before them fails.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_failed_pruning_stops_neither_sign_ins_nor_refreshes() {
+        let table = "oidc-exchange-test-dynamo-prune-fails";
+        let client = create_test_client().await;
+        create_test_table(&client, table).await;
+        let user = "usr_prune_fails";
+        seed_fixture_users(&client, table, &[user]).await;
+        let repo =
+            DynamoRepository::new(client.clone(), table.to_string(), TEST_REUSE_RETENTION_SECS);
+        let chain = session_contract::family_chain("dynamo:prune-fails", 0, user);
+        store_and_refresh(&repo, &chain.gen0, &chain.gen1).await;
+        set_expiry(
+            &client,
+            table,
+            DynamoRepository::retired_pk(chain.gen0.refresh_token_hash.expose()),
+            RETIRED_SK,
+            "not a time",
+        )
+        .await;
+        repo.try_prune_roster(user)
+            .await
+            .expect_err("the record cannot be read");
+
+        let other = session_contract::family_chain("dynamo:prune-fails", 1, user).gen0;
+        let other = with_last_digit(other, '0');
+        repo.store_refresh_token(&other).await.expect("sign in");
+        let gen2 = with_last_digit(chain.gen2.clone(), '0');
+        refresh(&repo, &chain.gen1, &gen2).await;
+
+        let _ = client.delete_table().table_name(table).send().await;
+    }
+
+    /// A pruning that takes too long is abandoned, and the sign-in goes on.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_slow_pruning_is_abandoned() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-prune-slow";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let user = "usr_prune_slow";
+        seed_fixture_users(&client, TABLE, &[user]).await;
+        // The pruning's second request is held back for longer than a pruning
+        // may take.
+        let repo = repo_with_hook(TABLE, |operation, earlier| {
+            if (operation, earlier) == ("TransactGetItems", 0) {
+                std::thread::sleep(ROSTER_PRUNE_TIMEOUT + Duration::from_millis(100));
+            }
+        })
+        .await;
+        let session = |n| session_contract::family_chain("dynamo:prune-slow", n, user).gen0;
+        // An expired session that is still in the table. The pruning has to
+        // delete it before it updates the roster, so it cannot get that far.
+        let mut expired = with_last_digit(session(0), 'f');
+        expired.expires_at = Timestamp::now() - SignedDuration::from_hours(2);
+        repo.store_refresh_token(&expired).await.expect("store");
+
+        let new = with_last_digit(session(1), '0');
+        repo.store_refresh_token(&new).await.expect("sign in");
+
+        let roster = repo.get_user_roster(user).await.expect("roster");
+        assert_eq!(
+            sorted(roster.sessions),
+            sorted(vec![hash_of(&expired), hash_of(&new)])
+        );
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
+    /// What sign-ins and refreshes cost, with and without a pruning.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn one_sign_in_or_refresh_in_eight_pays_for_a_pruning() {
+        let table = "oidc-exchange-test-dynamo-prune-cost";
+        let (client, probe) = create_probed_client().await;
+        create_test_table(&client, table).await;
+        let user = "usr_prune_cost";
+        seed_fixture_users(&client, table, &[user]).await;
+        let repo =
+            DynamoRepository::new(client.clone(), table.to_string(), TEST_REUSE_RETENTION_SECS);
+        let session = |n| session_contract::family_chain("dynamo:prune-cost", n, user).gen0;
+        let mut live = with_last_digit(session(0), 'f');
+        repo.store_refresh_token(&live).await.expect("store");
+
+        for (n, digit, something_ended, extra) in [
+            (1, 'f', false, 0),
+            // GetItem and TransactGetItems, and UpdateItem if anything goes.
+            (2, '0', false, 2),
+            (3, '1', true, 3),
+        ] {
+            for (what, plain) in [("sign-in", 1), ("refresh", 3)] {
+                if something_ended {
+                    let ended = with_last_digit(session(10 + plain), 'f');
+                    repo.store_refresh_token(&ended).await.expect("store");
+                    repo.revoke_session(&ended.refresh_token_hash)
+                        .await
+                        .expect("sign out");
+                }
+                probe.reset();
+                if what == "sign-in" {
+                    let session = with_last_digit(session(n), digit);
+                    repo.store_refresh_token(&session).await.expect("sign in");
+                } else {
+                    let next = with_last_digit(refreshed(&live, ""), digit);
+                    refresh(&repo, &live, &next).await;
+                    live = next;
+                }
+                assert_eq!(probe.request_count(), plain + extra, "{what} with {digit}");
+            }
+        }
+
+        let _ = client.delete_table().table_name(table).send().await;
     }
 
     /// `revoke_family` scans the table for the family's owner. The scan reads

@@ -66,7 +66,8 @@ Access patterns:
 | `get_user_by_external_id` | two strongly consistent `GetItem`s: the guard (`EXT#<provider>#<external_id>` / `UNIQUE`) to resolve `user_id`, then `USER#<user_id>` / `PROFILE` |
 | `get_session_by_refresh_token` | `GetItem` on `SESSION#<hash>` |
 | `resolve_refresh_token` | strongly consistent `GetItem`s on both `SESSION#<hash>` and `RETIRED#<hash>` |
-| `rotate_refresh_token` | one `TransactWriteItems`: conditioned delete of the live session (`attribute_exists(pk)` and `scopes` matching `replacement.scopes`), put of the retirement item, conditioned put of the replacement, and roster update conditioned on the roster's `sessions` set still equalling the strongly consistent read the new set was computed from (a failure of that condition alone writes nothing and re-reads, bounded by `ROSTER_CAS_ATTEMPTS`, so a session of another family stored or revoked for the same user in between is never dropped from or resurrected in the roster); a `TransactionConflict` cancellation on any statement (another in-flight write on one of the items, e.g. a second family of the same user rotating at the same instant) likewise writes nothing and is retried with backoff inside the same bound instead of surfacing as a store error |
+| `store_refresh_token` | one `TransactWriteItems`: conditioned put of the session and roster update; in about 1 of 8 calls, and when the roster is full, a pruning of the roster first (below) |
+| `rotate_refresh_token` | in about 1 of 8 calls, and when the roster is full, a pruning of the roster first (below); then one `TransactWriteItems`: conditioned delete of the live session (`attribute_exists(pk)` and `scopes` matching `replacement.scopes`), put of the retirement item, conditioned put of the replacement, and roster update conditioned on the roster's `sessions` set still equalling the strongly consistent read the new set was computed from (a failure of that condition alone writes nothing and re-reads, bounded by `ROSTER_CAS_ATTEMPTS`, so a session of another family stored or revoked for the same user in between is never dropped from or resurrected in the roster); a `TransactionConflict` cancellation on any statement (another in-flight write on one of the items, e.g. a second family of the same user rotating at the same instant) likewise writes nothing and is retried with backoff inside the same bound instead of surfacing as a store error |
 | `revoke_family` / `revoke_all_user_sessions` / `revoke_user_sessions_by_kind` | strongly consistent `GetItem` of the user item's roster, `BatchWrite` deletes (unprocessed items retried), and roster `UpdateItem` conditioned on the deleted sessions still being the live ones there (for `revoke_user_sessions_by_kind`, removing only matching families and their live hashes); a failed condition starts again, bounded by `REVOCATION_MAX_ATTEMPTS`. `revoke_family` first finds the family's owner with a strongly consistent `Scan`, repeated once if it finds nothing |
 | `update_session_scopes` | one `UpdateItem` on `SESSION#<hash>` / `SESSION` setting `scopes`, conditioned on `attribute_exists(pk) AND family_id = :family_id AND scopes = :expected` |
 | `list_live_sessions` | strongly consistent `GetItem` of the user item's `families` roster, then `BatchGetItem` of the live generations; if any are missing, `TransactGetItems` of the user item and the missing ones, at most 99 at a time; GSI1 is never queried |
@@ -89,8 +90,8 @@ same reason the revocation paths do, drops families whose live generation is exp
 `created_at` descending up to `limit`.
 
 A session that the roster names and `BatchGetItem` does not return has usually expired: DynamoDB removes
-the item, and the roster goes on naming it. But a refresh may also have replaced it since the roster was
-read. `list_live_sessions` therefore reads the missing sessions again together with the roster, in one
+the item, and the roster goes on naming it until a pruning (below). But a refresh may also have replaced
+it since the roster was read. `list_live_sessions` therefore reads the missing sessions again together with the roster, in one
 `TransactGetItems`, which returns them all as of one moment. A session that is missing there while the
 roster still names it has ended. If the roster now names another one for that family, the listing reads
 that one in the same way. Plain reads could not settle this, because while a refresh commits they can
@@ -146,11 +147,53 @@ whose it is. The scan is not a snapshot. A refresh while it runs can delete the 
 not reached yet, and put the new session and the retirement record of the old one where the scan has
 already been. A scan that finds nothing is therefore repeated once, which finds the retirement record.
 
-Both return the count: for `revoke_family` the count is records removed (live plus retired); for `revoke_all_user_sessions` the count is the number of families in the roster that had a live generation, not the number of hashes deleted. The cost is stated plainly: every
+Both return the count: for `revoke_family` the count is records removed (live plus retired); for `revoke_all_user_sessions` the count is the number of families in the roster that had a live generation, each counted once however often the revocation starts again, not the number of hashes deleted. One case counts twice: a session from before refresh rotation that is refreshed while the revocation runs, once under its hash and once under its new family. `revoke_user_sessions_by_kind` does the same. The cost is stated plainly: every
 session write becomes a transaction touching the user item, so a single user's concurrent
-logins now contend on one item, and that item grows with live session count. That is the
-price of a revocation that means what it says; SR5 in the conformance suite
+logins now contend on one item, and that item grows with the user's sessions and retirement
+items. That is the price of a revocation that means what it says; SR5 in the conformance suite
 ([02-ports-and-adapters.md](02-ports-and-adapters.md)) is what proves it. Each entry under `families.<family_id>` in the user item (`pk = USER#<user_id>`, `sk = USER`) also carries `session_kind` (`S`: `"first_party"` or `"oauth_client"`), written transactionally by `store_refresh_token` and preserved (or materialized for pre-migration families) by `rotate_refresh_token`; pre-migration roster entries omitting `session_kind` read back as `SessionKind::FirstParty`, and any pre-rotation hash in `sessions` unclaimed by `families` likewise counts as `SessionKind::FirstParty`. `revoke_user_sessions_by_kind` runs the same strongly consistent read-delete-update loop bounded by `REVOCATION_MAX_ATTEMPTS`: it filters `roster.families` (and unclaimed `sessions` hashes when `session_kind == FirstParty`) by `session_kind`, batch-deletes only matching `SESSION#` and `RETIRED#` items, and removes only the matching `families.#f…` keys and (when non-empty, respecting DynamoDB's non-empty `SS` constraint) their live hashes from `sessions` via chunked `UpdateItem`s, each conditioned on `sessions` still containing those hashes (a refresh of one of them fails it and starts the next attempt, and other changes to the roster are ignored), leaving all non-matching families and retirement records intact. Live-family counts are deduplicated by family id (and legacy hash) across retries so a retry never double-counts an already-deleted family.
+
+**Pruning the roster.** A sign-in adds about 260 bytes to the roster item and a refresh adds 64. DynamoDB
+refuses to let an item grow beyond 400 KB, and then the user can neither sign in nor refresh. But it does
+not touch the roster when it removes expired sessions and retirement items, and `revoke_session` leaves
+the hashes of the family's retirement items there. So sign-ins and refreshes prune the roster, because
+those are what makes it grow, and a deployment without a background clean-up has them too.
+
+A pruning runs before the write in about 1 of 8 sign-ins and refreshes: those whose new token hash ends
+in `0` or `1`. It checks up to 50 hashes (`ROSTER_PRUNE_MAX`), chosen at random. About 8 are added in the
+meantime, so a roster that is already large shrinks too. One pruning takes:
+
+1. a strongly consistent `GetItem` of the roster;
+2. one `TransactGetItems` of the roster and the 50 items: `SESSION#<hash>` for a live hash, and
+   `RETIRED#<hash>` for an old one;
+3. if any of those items expired more than 1 hour ago (`ROSTER_PRUNE_MARGIN`, for instances whose clocks
+   differ) and DynamoDB has not removed them yet, at most 2 `BatchWriteItem`s to delete them;
+4. if anything has ended, one `UpdateItem` that removes it from the roster.
+
+Step 2 uses 2 read units per hash, whether its item exists or not, and so about 100 for 50 hashes. Steps 1
+and 2 also use 3 for every 4 KB of the roster. For a roster of 50 to 200 hashes that is about 13 per
+sign-in or refresh on average, and less for a user with fewer.
+
+A hash has ended if its item is missing in step 2, or was deleted in step 3. The roster stores no expiry
+times, so this is the only way to tell, and it works for the entries of every version. Step 2 reads
+everything as of one moment, because while a sign-in or refresh commits, plain reads can return the new
+roster and not yet the new session. The update removes a family once none of its hashes are left. If only
+the live session has ended, it empties `live` and keeps the rest, as `revoke_session` does. It is
+conditioned on the `live` hash of every family it changes. If one of them has been refreshed or revoked
+since step 2, the pruning removes nothing.
+
+A pruning that fails is logged as a warning, and the sign-in or refresh goes on without it. So is one
+that takes longer than 5 seconds (`ROSTER_PRUNE_TIMEOUT`), which is abandoned: while DynamoDB throttles the
+table, the retries of step 3 alone can take 12 seconds. Step 3 comes before step 4, so a pruning that
+stops after any step leaves a roster that still names every item in the table. If DynamoDB
+refuses the write because the roster is full, the call prunes the roster, whether it is its turn or not,
+and tries the write once more. So a user whose roster was filled by an older version can sign in again
+without any other step.
+
+What has not ended stays, and it can still fill the roster: about 1,500 live sessions of one user, or
+about 6,000 refreshes by one user within `refresh_reuse_retention`. Sign-ins and refreshes of that user
+then fail with `Error::StoreError` until sessions expire or are revoked. The revocations work on a full
+roster.
 
 `metadata` and `claims` are stored as DynamoDB maps; `created_at`/`updated_at`/`expires_at`
 are ISO-8601 strings. Sessions carry a numeric `ttl` (epoch seconds) so DynamoDB expires them

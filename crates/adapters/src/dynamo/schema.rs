@@ -415,6 +415,11 @@ pub fn item_to_retired(item: &HashMap<String, AttributeValue>) -> Result<Retired
     })
 }
 
+/// When a session or retirement item expires.
+pub fn item_expires_at(item: &HashMap<String, AttributeValue>) -> Result<Timestamp> {
+    parse_datetime(&get_s(item, "expires_at")?)
+}
+
 // ---------------------------------------------------------------------------
 // Single-use record <-> DynamoDB Item
 // ---------------------------------------------------------------------------

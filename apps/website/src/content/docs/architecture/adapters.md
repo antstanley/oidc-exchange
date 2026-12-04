@@ -24,6 +24,8 @@ region = "us-east-1"       # optional, uses SDK default if omitted
 
 DynamoDB suits AWS deployments, including Lambda functions that do not maintain database connections. The table schema is defined in `schemas/dynamodb/table-design.json`.
 
+The service keeps the list of a user's sessions in one DynamoDB item, which can hold 400 KB. Sign-ins and token refreshes remove old entries from it. The list is full if one user has about 1,500 live sessions, or if their clients refresh about 6,000 times within `refresh_reuse_retention`, which is 24 hours by default. That user can then neither sign in nor refresh until some of their sessions expire or you end them with `DELETE /internal/users/{id}/sessions`. Keep this in mind if you set a longer `refresh_reuse_retention`.
+
 ### PostgreSQL
 
 PostgreSQL uses [sqlx](https://github.com/launchbadge/sqlx) to share database connections across requests. Use it when you need a relational database or direct SQL queries on user data.
