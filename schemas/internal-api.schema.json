@@ -330,7 +330,7 @@
       },
       "delete": {
         "operationId": "deleteUser",
-        "description": "Soft-delete the user, revoke their sessions and cancel their unredeemed authorization codes. This is final. 400 (invalid_request) for a user who is already deleted; 409 (conflict) when too many other requests change the user at the same time. Neither changes anything.",
+        "description": "Soft-delete the user, revoke their sessions and cancel their unredeemed authorization codes. This is final. 400 (invalid_request) for a user who is already deleted; 409 (conflict) when too many other requests change the user at the same time. Neither changes anything. After any other failure the user may be deleted with sessions or codes left; revokeUserSessions without session_kind removes them.",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -360,7 +360,7 @@
       },
       "delete": {
         "operationId": "revokeUserSessions",
-        "description": "Revoke every session of the user, or only those of one session_kind when the filter is supplied (families of the other kind are preserved). Unless limited to first_party, this includes sessions whose authorization code has not been redeemed: the codes are cancelled and counted. The user stays active, and what they approve afterwards is unaffected. Access tokens already issued remain valid until they expire. 400 (invalid_request) for an unrecognized or empty session_kind, checked before the user lookup; 404 for an unknown or soft-deleted user.",
+        "description": "Revoke every session of the user, or only those of one session_kind when the filter is supplied (families of the other kind are preserved). Unless limited to first_party, this includes sessions whose authorization code has not been redeemed: the codes are cancelled and counted. The user's status does not change, and what they approve afterwards is unaffected. Access tokens already issued remain valid until they expire. Also works for a suspended or soft-deleted user, to finish a suspension or deletion that failed halfway. 400 (invalid_request) for an unrecognized or empty session_kind, checked before the user lookup; 404 for an unknown user.",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "session_kind", "in": "query", "schema": { "$ref": "#/$defs/SessionKind" }, "description": "Optional filter; omitted revokes every family regardless of kind." }

@@ -90,7 +90,9 @@ A session whose authorization code has not been redeemed is revoked or narrowed 
 revocation, and `SessionScopesNarrowed` when the scopes of its code are narrowed. A client that then
 presents the cancelled code causes an ordinary `AuthenticationFailed`, not `OauthCodeReplayDetected`.
 Suspending or deleting a user revokes sessions and cancels codes without an event for either; the
-events are `UserSuspended` and `UserDeleted`. An approval that is refused because the user is
+events are `UserSuspended` and `UserDeleted`. If one of these steps fails, that event is not emitted.
+Revoking the sessions afterwards emits `AllSessionsRevoked`, also for a deleted user.
+An approval that is refused because the user is
 suspended emits `PrincipalSuspended`, as a refused sign-in does, and no `OauthConsentApproved`.
 A `/token` sign-in that is overtaken by a suspension emits the same event and no `TokenExchange`. One
 that is overtaken by a deletion emits `RegistrationDenied`, naming the deleted user.

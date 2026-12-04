@@ -2113,6 +2113,19 @@ mod single_use_tests {
 
     /// Users in SQLite, sessions in LMDB.
     #[tokio::test]
+    async fn stopped_deletion_can_be_finished() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("users.sqlite3");
+        let pool = crate::sqlite::create_pool(path.to_str().expect("utf8 path"))
+            .await
+            .expect("open SQLite");
+        let users = crate::sqlite::SqliteRepository::new(pool, TEST_REUSE_RETENTION_SECS);
+        let TestRepo { repo, _dir } = create_test_repo().await;
+        user_status_contract::assert_stopped_deletion_can_be_finished(users, repo).await;
+    }
+
+    /// Users in SQLite, sessions in LMDB.
+    #[tokio::test]
     async fn overtaken_refresh_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("users.sqlite3");

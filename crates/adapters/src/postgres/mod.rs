@@ -2425,6 +2425,14 @@ mod tests {
 
     #[tokio::test]
     #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn stopped_deletion_can_be_finished() {
+        let repo = create_isolated_schema_repo("oidc_adapter_test_stopped_deletion").await;
+        let sessions = PostgresRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
+        user_status_contract::assert_stopped_deletion_can_be_finished(repo, sessions).await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
     async fn overtaken_refresh_is_refused() {
         let repo = create_isolated_schema_repo("oidc_adapter_test_overtaken_refresh").await;
         let users = || PostgresRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);

@@ -2336,6 +2336,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopped_deletion_can_be_finished() {
+        let repo = MockRepository::new();
+        user_status_contract::assert_stopped_deletion_can_be_finished(repo.clone(), repo).await;
+    }
+
+    #[tokio::test]
     async fn overtaken_refresh_is_refused() {
         let repo = MockRepository::new();
         refresh_contract::assert_overtaken_refresh_is_refused(|| repo.clone(), repo.clone()).await;
