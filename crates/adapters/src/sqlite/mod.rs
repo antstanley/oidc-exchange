@@ -1927,7 +1927,7 @@ mod tests {
     use super::*;
     use oidc_exchange_core::time::SignedDuration;
     use oidc_exchange_test_utils::{
-        grace_contract, revoke_contract, session_contract, user_status_contract,
+        grace_contract, refresh_contract, revoke_contract, session_contract, user_status_contract,
     };
 
     /// Reuse-retention window used by every test repository: one hour — short
@@ -2713,6 +2713,13 @@ mod tests {
         let (repo, _dir) = create_racing_test_repo().await;
         let sessions = SqliteRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
         user_status_contract::assert_overlapped_sign_in_is_refused(repo, sessions).await;
+    }
+
+    #[tokio::test]
+    async fn overtaken_refresh_is_refused() {
+        let (repo, _dir) = create_racing_test_repo().await;
+        let users = || SqliteRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
+        refresh_contract::assert_overtaken_refresh_is_refused(users, users()).await;
     }
 
     /// Negative-space: when every attempt's version-conditioned write loses the race (the

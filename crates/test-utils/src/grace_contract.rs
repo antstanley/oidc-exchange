@@ -1,9 +1,6 @@
 //! A refresh token that a client sends again after it was replaced, run through
 //! the real service against any store.
 
-use std::future::Future;
-use std::pin::Pin;
-
 use oidc_exchange_core::config::Config;
 use oidc_exchange_core::domain::{
     new_family_id, AuditEventType, AuditOutcome, AuditSeverity, TokenResponse,
@@ -12,43 +9,8 @@ use oidc_exchange_core::service::refresh::RefreshRequest;
 use oidc_exchange_core::service::revoke::RevokeRequest;
 use oidc_exchange_core::service::AppService;
 
+use super::refresh_contract::{OverlappedKeys, Request};
 use super::*;
-
-type Request = Pin<Box<dyn Future<Output = ()> + Send>>;
-
-/// A key manager that runs the request in `meanwhile` while it signs. A refresh
-/// signs after it has found the session and before it replaces its token.
-struct OverlappedKeys {
-    keys: MockKeyManager,
-    meanwhile: Arc<Mutex<Option<Request>>>,
-}
-
-#[async_trait]
-impl KeyManager for OverlappedKeys {
-    async fn sign(&self, payload: &[u8]) -> Result<Vec<u8>> {
-        let meanwhile = self.meanwhile.lock().await.take();
-        if let Some(request) = meanwhile {
-            request.await;
-        }
-        self.keys.sign(payload).await
-    }
-
-    async fn verify(&self, payload: &[u8], signature: &[u8]) -> Result<bool> {
-        self.keys.verify(payload, signature).await
-    }
-
-    async fn public_jwk(&self) -> Result<serde_json::Value> {
-        self.keys.public_jwk().await
-    }
-
-    fn algorithm(&self) -> &str {
-        self.keys.algorithm()
-    }
-
-    fn key_id(&self) -> &str {
-        self.keys.key_id()
-    }
-}
 
 /// What the audit log says about a request. The flag is the `grace` of a
 /// refresh that succeeded.

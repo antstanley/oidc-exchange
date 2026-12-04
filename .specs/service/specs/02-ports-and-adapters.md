@@ -26,7 +26,8 @@ async fn list_users(&self, offset: u64, limit: u64) -> Result<Vec<User>>;
 
 `get_user_by_id` returns the user as of the most recent write, by any instance. The service looks at
 the user after it has stored a session or an authorization code, so a stale answer would let either
-outlive a suspension, and refuse a user who has just registered.
+outlive a suspension, and refuse a user who has just registered. A refresh without rotation looks at
+the user after it has signed the access token.
 
 `create_user` fails with `Error::Conflict` when a live user with the same
 `(provider, external_id)` already exists — every adapter maps its native uniqueness
@@ -123,7 +124,9 @@ Callers that ignore the value (suspend, delete) are unchanged.
 `update_session_scopes` is a compare-and-swap: it atomically replaces `scopes` with `new_scopes` on the live session identified by `(token_hash, family_id)` **only if its stored `scopes` still equal `expected_scopes`**, and returns `Ok(true)`. Callers supply both slices as validated, deduplicated, lexicographically sorted RFC 6749 §3.3 scope tokens, so equality is element-wise. When no live generation matches — because a concurrent rotation advanced the live hash or the family was revoked — or the stored `scopes` differ from `expected_scopes` because a concurrent narrowing already landed, it modifies nothing and returns `Ok(false)`. The port does not check that `new_scopes ⊆ expected_scopes`; that policy lives in core, and conditioning the write on the exact set core validated against is what keeps two concurrent narrowings from re-adding a scope the other removed. The `token_hash` parameter is `&Secret<String>` so adapter instrumentation cannot log it.
 
 `store_refresh_token` writes the generation-0 row of a new family. `get_session_by_refresh_token`
-is for callers that need only liveness, such as the check that follows a code redemption.
+is for callers that need only liveness. It returns the session as of the most recent write, by any
+instance: a refresh without rotation and the redemption of a code use it to find out whether the
+session has ended while they signed the access token.
 
 `revoke_session` deletes the session stored under exactly this hash and returns whether it did. `false`
 means that nothing was stored there: the token is unknown, the session has ended, or a refresh has

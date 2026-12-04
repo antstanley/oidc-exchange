@@ -1900,7 +1900,9 @@ mod tests {
     use super::*;
     use oidc_exchange_core::domain::INITIAL_USER_VERSION;
     use oidc_exchange_core::time::{SignedDuration, Timestamp};
-    use oidc_exchange_test_utils::{grace_contract, revoke_contract, user_status_contract};
+    use oidc_exchange_test_utils::{
+        grace_contract, refresh_contract, revoke_contract, user_status_contract,
+    };
 
     /// Reuse-retention window used by every test repository: one hour — short
     /// enough that deadline arithmetic stays inside a test's lifetime, and
@@ -2419,6 +2421,14 @@ mod tests {
         let repo = create_isolated_schema_repo("oidc_adapter_test_overlapped_sign_in").await;
         let sessions = PostgresRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
         user_status_contract::assert_overlapped_sign_in_is_refused(repo, sessions).await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn overtaken_refresh_is_refused() {
+        let repo = create_isolated_schema_repo("oidc_adapter_test_overtaken_refresh").await;
+        let users = || PostgresRepository::new(repo.pool.clone(), TEST_REUSE_RETENTION_SECS);
+        refresh_contract::assert_overtaken_refresh_is_refused(users, users()).await;
     }
 
     /// Negative-space: when every attempt's version-conditioned write loses the race (the

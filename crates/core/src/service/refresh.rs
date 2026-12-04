@@ -10,7 +10,7 @@ use crate::config::MAX_REFRESH_ROTATION_GRACE_SECS;
 use crate::domain::{
     is_valid_family_id, new_family_id, parse_scope_list, scopes_subset, session_id_for_family,
     AuditEventType, AuditFailure, AuditOutcome, AuditSeverity, AuthenticationKind, ClientAddr,
-    RefreshResolution, SecurityEvent, Session, SessionKind, TokenResponse, UserStatus,
+    RefreshResolution, SecurityEvent, Session, SessionKind, TokenResponse, User, UserStatus,
 };
 use crate::error::{Error, Result};
 use crate::service::{create_audit_event, AppService};
@@ -203,12 +203,12 @@ impl AppService {
     /// mode retired presentations: one `ValidationFailed` audit at Debug
     /// (below the default emit threshold), then `InvalidToken` carrying the
     /// given reason. Always returns `Err`.
-    async fn refuse_with_validation_failed(
+    async fn refuse_with_validation_failed<T>(
         &self,
         reason: &str,
         actor: Option<String>,
         request: &RefreshRequest,
-    ) -> Result<TokenResponse> {
+    ) -> Result<T> {
         assert!(
             !reason.is_empty(),
             "refresh refusal must always carry a reason"
@@ -578,10 +578,10 @@ impl AppService {
     }
 
     /// The rotation-disabled flow: steps 1–2, 4, 5 and the signing/audit tail
-    /// only. Nothing is minted, nothing is retired, and the response carries
-    /// no refresh token — today's behaviour, preserved exactly. Leftover
-    /// retirement classifications from a rotation-enabled period resolve as
-    /// unknown: refused, but silent — no alarm, no revocation.
+    /// only, with a second look at the user and the session in between. Nothing
+    /// is minted, nothing is retired, and the response carries no refresh token.
+    /// Leftover retirement classifications from a rotation-enabled period
+    /// resolve as unknown: refused, but silent — no alarm, no revocation.
     async fn refresh_without_rotation(
         &self,
         resolution: RefreshResolution,
@@ -628,17 +628,71 @@ impl AppService {
         // Binding checks are enforced identically with rotation disabled.
         let effective_scopes = self.check_refresh_binding(&session, request).await?;
 
-        let user = match self.user_repo.get_user_by_id(&session.user_id).await? {
-            Some(user) => user,
-            None => {
-                return self
-                    .refuse_with_validation_failed(
-                        MISSING_USER_REASON,
-                        Some(session.user_id.clone()),
-                        request,
-                    )
-                    .await
-            }
+        let user = self.user_repo.get_user_by_id(&session.user_id).await?;
+        let user = self.require_active_user(user, &session, request).await?;
+
+        // The sid names the family the session already belongs to. A
+        // pre-rotation legacy row carries the empty-string sentinel here:
+        // minting a family would be rotation work, which this switch is off,
+        // so the token is issued with an unusable sid and fails closed at
+        // consumption time — the same posture as any hash-form sid.
+        debug_assert!(session.family_id.is_empty() || is_valid_family_id(&session.family_id));
+        let (access_token, expires_in) = self
+            .build_access_token(&user, &session, &effective_scopes)
+            .await?;
+
+        // Look again, because the session may have ended, or the user may have
+        // been suspended or deleted, while the token was being signed. With
+        // rotation, the swap fails if the session has ended; this flow writes
+        // nothing.
+        //
+        // The session alone would miss a suspension that repeats an earlier one:
+        // it is answered with success and revokes nothing, and the earlier one
+        // may not have revoked the sessions yet. The user alone would miss a
+        // sign-out, or a suspension that is already over. The session is read
+        // last: one that has ended never comes back, so if it is there, it was
+        // also there when the user was read.
+        let current_user = self.user_repo.get_user_by_id(&session.user_id).await?;
+        let current_session = self
+            .session_repo
+            .get_session_by_refresh_token(&session.refresh_token_hash)
+            .await?;
+        if current_session.is_none() {
+            return self
+                .refuse_with_validation_failed(UNKNOWN_REFRESH_TOKEN_REASON, None, request)
+                .await;
+        }
+        self.require_active_user(current_user, &session, request)
+            .await?;
+
+        self.audit_successful_refresh(&user.id, &session, false, request)
+            .await?;
+
+        Ok(TokenResponse {
+            access_token,
+            refresh_token: None,
+            token_type: "Bearer".to_string(),
+            expires_in,
+            scope: response_scope(&session, &effective_scopes),
+        })
+    }
+
+    /// The user gate of the rotation-disabled flow, which looks at the user
+    /// twice.
+    async fn require_active_user(
+        &self,
+        user: Option<User>,
+        session: &Session,
+        request: &RefreshRequest,
+    ) -> Result<User> {
+        let Some(user) = user else {
+            return self
+                .refuse_with_validation_failed(
+                    MISSING_USER_REASON,
+                    Some(session.user_id.clone()),
+                    request,
+                )
+                .await;
         };
         if user.status != UserStatus::Active {
             // Suspension is a security outcome: emit on the mandatory channel so
@@ -656,26 +710,7 @@ impl AppService {
             .await?;
             return Err(Error::UserSuspended { user_id: user.id });
         }
-
-        // The sid names the family the session already belongs to. A
-        // pre-rotation legacy row carries the empty-string sentinel here:
-        // minting a family would be rotation work, which this switch is off,
-        // so the token is issued with an unusable sid and fails closed at
-        // consumption time — the same posture as any hash-form sid.
-        debug_assert!(session.family_id.is_empty() || is_valid_family_id(&session.family_id));
-        let (access_token, expires_in) = self
-            .build_access_token(&user, &session, &effective_scopes)
-            .await?;
-        self.audit_successful_refresh(&user.id, &session, false, request)
-            .await?;
-
-        Ok(TokenResponse {
-            access_token,
-            refresh_token: None,
-            token_type: "Bearer".to_string(),
-            expires_in,
-            scope: response_scope(&session, &effective_scopes),
-        })
+        Ok(user)
     }
 
     /// Emit the successful-refresh audit: `TokenRefresh` at Info with

@@ -4253,7 +4253,9 @@ mod tests {
         ProjectionType, ProvisionedThroughput, PutRequest, ScalarAttributeType,
     };
     use oidc_exchange_core::time::SignedDuration;
-    use oidc_exchange_test_utils::{grace_contract, revoke_contract, user_status_contract};
+    use oidc_exchange_test_utils::{
+        grace_contract, refresh_contract, revoke_contract, user_status_contract,
+    };
 
     /// Reuse-retention window used by every test repository: one hour — short
     /// enough that deadline arithmetic stays inside a test's lifetime, and
@@ -5277,6 +5279,25 @@ mod tests {
             )
         };
         user_status_contract::assert_overlapped_sign_in_is_refused(repo(), repo()).await;
+
+        // Clean up
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn overtaken_refresh_is_refused() {
+        let table_name = "oidc-exchange-test-overtaken-refresh";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let repo = || {
+            DynamoRepository::new(
+                client.clone(),
+                table_name.to_string(),
+                TEST_REUSE_RETENTION_SECS,
+            )
+        };
+        refresh_contract::assert_overtaken_refresh_is_refused(repo, repo()).await;
 
         // Clean up
         let _ = client.delete_table().table_name(table_name).send().await;
