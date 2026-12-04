@@ -150,7 +150,7 @@ impl AppService {
     }
 
     /// Load a user that is present and not soft-deleted, else `NotFound`.
-    async fn load_live_user(&self, user_id: &str) -> Result<User> {
+    pub(crate) async fn load_live_user(&self, user_id: &str) -> Result<User> {
         match self.user_repo.get_user_by_id(user_id).await? {
             Some(user) if user.status != UserStatus::Deleted => Ok(user),
             _ => Err(Error::NotFound {
@@ -441,11 +441,17 @@ impl AppService {
     /// Fetch the user (missing id -> `Error::NotFound`), validate any status
     /// change against the lifecycle in [`UserStatus::can_transition_to`]
     /// (invalid transition -> `Error::InvalidRequest`), apply the patch via
-    /// `repo.update_user()`, and revoke all the user's sessions when the
-    /// status *changed* to `Suspended` or `Deleted` (a same-status patch,
-    /// e.g. `Suspended -> Suspended`, does not re-revoke). Shared by
-    /// [`Self::admin_update_user`] and [`Self::admin_delete_user`] so both
-    /// enforce identical transition and revocation rules.
+    /// `repo.update_user()`, and, when the status *changed* to `Suspended` or
+    /// `Deleted`, cancel the user's unredeemed authorization codes and revoke
+    /// all their sessions (a same-status patch, e.g. `Suspended -> Suspended`,
+    /// does neither). Shared by [`Self::admin_update_user`] and
+    /// [`Self::admin_delete_user`] so both enforce identical transition and
+    /// revocation rules.
+    ///
+    /// The status is written first, so an error from the cancellation or the
+    /// revocation leaves the user suspended or deleted. Repeating a suspension
+    /// then does nothing more; [`Self::admin_revoke_user_sessions`] does both
+    /// steps again.
     async fn apply_validated_patch(&self, user_id: &str, patch: &UserPatch) -> Result<User> {
         // Claims patches are write-path ingress like set/merge claims: reject a
         // reserved name before anything is fetched or persisted.
@@ -482,7 +488,11 @@ impl AppService {
             None => false,
         };
         if entered_suspended_or_deleted {
+            // Codes first (see `cancel_authorization_codes`). If that fails,
+            // still revoke the sessions: repeating the request would not.
+            let cancelled = self.cancel_authorization_codes(user_id, None).await;
             self.session_repo.revoke_all_user_sessions(user_id).await?;
+            cancelled?;
         }
 
         Ok(user)
@@ -542,9 +552,10 @@ impl AppService {
     /// Soft-delete a user via admin API.
     ///
     /// Routes through [`Self::apply_validated_patch`] so the same lifecycle
-    /// validation and session revocation apply: deleting a suspended user
-    /// succeeds, a second delete on an already-`Deleted` user is rejected with
-    /// `Error::InvalidRequest`, and an unknown id returns `Error::NotFound`.
+    /// validation, code cancellation and session revocation apply: deleting a
+    /// suspended user succeeds, a second delete on an already-`Deleted` user
+    /// is rejected with `Error::InvalidRequest`, and an unknown id returns
+    /// `Error::NotFound`.
     /// On success, emits a blocking `UserDeleted` audit event, then notifies
     /// user sync (non-blocking).
     pub async fn admin_delete_user(

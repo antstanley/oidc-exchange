@@ -421,7 +421,7 @@
     "/internal/oauth/transactions/{txId}/approve": {
       "post": {
         "operationId": "approveOAuthTransaction",
-        "description": "Approve an OAuth 2.1 transaction: consumes it, stores a single-use authorization code, and returns the pre-allocated session id and the client redirect. Responses carry Cache-Control: no-store. Mounted only when oauth21.enabled = true. 400 (invalid_request) for a scope outside the resource profile or more than 64 scopes; 403 (access_denied) when nonce does not match the consent cookie bound to the transaction, which is left intact; 404 for an unknown, expired, or already-decided transaction.",
+        "description": "Approve an OAuth 2.1 transaction: consumes it, stores a single-use authorization code, and returns the pre-allocated session id and the client redirect. Responses carry Cache-Control: no-store. Mounted only when oauth21.enabled = true. 400 (invalid_request) for a scope outside the resource profile or more than 64 scopes; 403 (access_denied) when nonce does not match the consent cookie bound to the transaction, which is left intact, or when the user is suspended, which consumes the transaction; 404 for an unknown, expired, or already-decided transaction, or a deleted user.",
         "parameters": [
           { "name": "txId", "in": "path", "required": true, "schema": { "type": "string" } }
         ],

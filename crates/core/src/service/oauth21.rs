@@ -1036,7 +1036,9 @@ impl AppService {
     /// consent; `AccessDenied` (transaction preserved) on a nonce mismatch;
     /// `InvalidTarget` when its resource profile has been removed (the
     /// transaction is left to expire); `InvalidRequest` for an unknown,
-    /// malformed, or excess approved scope. Under `audit.durability =
+    /// malformed, or excess approved scope. `UserSuspended` when the user is
+    /// suspended and `NotFound` when they are deleted; the transaction is
+    /// consumed, and no code is returned. Under `audit.durability =
     /// "enforce"` a failed `OauthConsentApproved` emission returns the error
     /// and drops the raw code, so the stored code can never be redeemed.
     pub async fn oauth_approve_transaction(
@@ -1110,6 +1112,24 @@ impl AppService {
             AuthTxDecisionResult::NotFoundOrExpired => return Err(missing()),
         };
         debug_assert_eq!(tx.user_id.as_deref(), Some(auth_code.user_id.as_str()));
+
+        // A suspension cancels the codes it finds, and this one may have been
+        // stored after it looked. So look at the user after storing the code:
+        // either the suspension finds the code, or this finds the suspension.
+        // `code` is then dropped unreturned, and nobody can redeem it.
+        let user = self.load_live_user(&auth_code.user_id).await?;
+        if user.status == UserStatus::Suspended {
+            self.emit_security_event(
+                SecurityEvent::PrincipalSuspended,
+                AuditOutcome::Failure(AuditFailure::PrincipalSuspended),
+                Some(user.id.clone()),
+                Some(auth_code.provider.clone()),
+                ClientAddr::Unknown,
+                None,
+            )
+            .await?;
+            return Err(Error::UserSuspended { user_id: user.id });
+        }
 
         let mut detail = oauth_detail(&auth_code.client_id, &auth_code.resource, &auth_code.scopes);
         detail.insert(

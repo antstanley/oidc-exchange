@@ -89,6 +89,9 @@ A session whose authorization code has not been redeemed is revoked or narrowed 
 `SessionRevoked` when its code is cancelled, one more in `detail.sessions_revoked` of a bulk
 revocation, and `SessionScopesNarrowed` when the scopes of its code are narrowed. A client that then
 presents the cancelled code causes an ordinary `AuthenticationFailed`, not `OauthCodeReplayDetected`.
+Suspending or deleting a user revokes sessions and cancels codes without an event for either; the
+events are `UserSuspended` and `UserDeleted`. An approval that is refused because the user is
+suspended emits `PrincipalSuspended`, as a refused sign-in does, and no `OauthConsentApproved`.
 CIMD fetch and validation refusals emit `SecurityEvent::CimdFetchRejected { reason }` (`AuditEventType::CimdFetchRejected`, `AuditSeverity::Warning`, `AuditOutcome::Failure(AuditFailure::CimdFetchRejected)`) on the mandatory channel with `detail.reason` carrying the fixed `CimdRejectionReason` value and `detail.client_id` carrying the sanitised, 256-character-bounded `client_id`. Response bodies and resolved internal IP addresses are never written to `detail`. As with `ThrottleExceeded`, an enforce-mode audit-sink failure is recorded through the durability contract without replacing the terminal `400 invalid_client` response or allowing the blocked client.
 
 The OAuth 2.1 flows emit five mandatory-channel security events (`audit.durability`-governed, never threshold-filtered):
