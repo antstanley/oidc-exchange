@@ -483,7 +483,7 @@ The closed domains:
 | `oauth21.cimd.max_cache_entries` | `usize` | `1..=4096` |
 | `oauth21.cimd.allowed_hosts[]`, `blocked_hosts[]` | `CimdHostPattern` | ASCII DNS hostname, `*.domain` wildcard (at least two labels after `*.`, no port), or `host:port` (no scheme/path/query/fragment/userinfo/IP literal); at most 256 entries per list |
 
-Seven cross-field checks run in the same pass:
+These cross-field checks run in the same pass:
 
 - **Internal-API secret.** When the internal API will be served (`server.role` is `admin` or
   `all` and `internal_api.enabled = true`), `internal_api.shared_secret` must be present and
@@ -494,7 +494,8 @@ Seven cross-field checks run in the same pass:
 - **Algorithm truthfulness.** The key manager reports the algorithm derived from the key
   material it loaded; resolution compares the operator's declared `algorithm` against it and
   fails when they disagree. The configured value is an assertion to verify, never metadata to
-  republish.
+  republish. A KMS signing key is the exception in timing: the service does not contact KMS at
+  startup, so a mismatch fails the first signing or `/keys` request instead.
 - **Unique published key IDs.** You can configure up to 8 verification keys
   (`MAX_VERIFICATION_KEYS`), and every key's `kid` must be distinct from the other verification
   keys and from the active signing key.

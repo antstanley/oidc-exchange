@@ -283,11 +283,12 @@ issuer, audience, and lifetime ([03-service-flows.md](03-service-flows.md)).
 `algorithm()` returns the algorithm **derived from the key material the adapter loaded**, not
 just the string in config. The local adapter loads a PKCS#8 PEM file containing an Ed25519 or
 P-384 key and reports `EdDSA` or `ES384`; if the key type does not match the configured
-`algorithm`, loading fails. The KMS adapter reports the algorithm its configured JWS name maps to, checked against
-the SPKI it fetches for the JWK. Config load compares the declared `key_manager.*.algorithm`
-against this value and fails when they disagree, so the `alg` in every issued JWT header, the
-JWK at `GET /keys`, and `id_token_signing_alg_values_supported` in the discovery document all
-describe the key that actually signs.
+`algorithm`, loading fails at startup. The KMS adapter reports the algorithm its configured JWS name
+maps to. It does not contact KMS at startup, so a mismatch fails later: the first `Sign` is refused
+by KMS, and the first `GET /keys` fails when the fetched SPKI does not parse as that algorithm's
+key. The `alg` in every issued JWT header, the first JWK at `GET /keys`, and the first entry of
+`id_token_signing_alg_values_supported` in the discovery document therefore describe the key that
+actually signs. Later entries describe the verification-only keys.
 
 `sign` returns signature bytes in the form the JWS serialization uses directly. For the ES\*
 algorithms the KMS adapter converts the DER-encoded `Ecdsa-Sig-Value` returned by KMS Sign
