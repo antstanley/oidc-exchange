@@ -47,6 +47,10 @@ const CONDITIONAL_CHECK_FAILED_CODE: &str = "ConditionalCheckFailed";
 /// a lost race to be re-classified, not a store fault.
 const TRANSACTION_CONFLICT_CODE: &str = "TransactionConflict";
 
+/// DynamoDB cancellation-reason codes for a transaction that was throttled. The
+/// SDK repeats a throttled request, but not a transaction cancelled for this.
+const THROTTLED_CODES: [&str; 2] = ["ProvisionedThroughputExceeded", "ThrottlingError"];
+
 /// Maximum number of read-classify-write attempts an OAuth 2.1 consent
 /// decision or code redemption makes when its conditional write loses to a
 /// concurrent writer. Each failure is followed by a strongly consistent
@@ -298,6 +302,12 @@ const TRANSACT_GET_MAX_ITEMS: usize = 100;
 /// one had just been refreshed or the user's roster was being written. After
 /// that it fails, so that it never leaves out a live session.
 const LISTING_MAX_ATTEMPTS: u32 = 5;
+
+/// Maximum number of `TransactGetItems` requests that the lookup of a refresh
+/// token makes. One or two are enough unless DynamoDB refuses some. After that
+/// the lookup fails, so that it never takes a live session for one that has
+/// ended.
+const LOOKUP_MAX_ATTEMPTS: u32 = 5;
 
 /// Maximum number of items in one `BatchWriteItem` request — the service's
 /// hard limit. Every delete fan-out chunks its key list by this constant.
@@ -586,27 +596,6 @@ impl DynamoRepository {
         }
     }
 
-    /// Strongly consistent fetch of one retirement record. An eventually
-    /// consistent answer would report reuse as an unknown token — refused,
-    /// but with no alarm raised (SR1's retired half).
-    async fn get_retired_record(&self, token_hash: &str) -> Result<Option<RetiredRefreshToken>> {
-        let result = self
-            .client
-            .get_item()
-            .table_name(&self.table_name)
-            .key("pk", Self::retired_pk(token_hash))
-            .key("sk", AttributeValue::S(RETIRED_SK.to_string()))
-            .consistent_read(true)
-            .send()
-            .await
-            .map_err(Self::store_err)?;
-
-        match result.item {
-            Some(item) => Ok(Some(item_to_retired(&item)?)),
-            None => Ok(None),
-        }
-    }
-
     /// Strongly consistent read of the user item's authoritative roster. This
     /// is what revocation enumerates instead of GSI1
     /// (`g3-dynamo-revoke-all-gsi-incompleteness`): an index can omit a
@@ -631,20 +620,16 @@ impl DynamoRepository {
         }
     }
 
-    /// Read the user's roster and the items under `keys` as of one moment.
-    /// `None` means that one of them was being written just then.
-    async fn read_with_roster(
+    /// Read the items under `keys` as of one moment. `None` means that DynamoDB
+    /// refused just then, because one of them was being written or because the
+    /// table is throttled.
+    async fn read_as_of_one_moment(
         &self,
-        user_id: &str,
         keys: Vec<(AttributeValue, AttributeValue)>,
-    ) -> Result<Option<(UserRoster, Vec<Option<HashMap<String, AttributeValue>>>)>> {
-        let expected = keys.len() + 1;
-        let roster_key = (
-            AttributeValue::S(format!("USER#{user_id}")),
-            Self::user_sk(),
-        );
+    ) -> Result<Option<Vec<Option<HashMap<String, AttributeValue>>>>> {
+        let expected = keys.len();
         let mut request = self.client.transact_get_items();
-        for (pk, sk) in std::iter::once(roster_key).chain(keys) {
+        for (pk, sk) in keys {
             let get = Get::builder()
                 .table_name(&self.table_name)
                 .key("pk", pk)
@@ -655,7 +640,7 @@ impl DynamoRepository {
         }
         let items = match request.send().await {
             Ok(output) => output.responses.unwrap_or_default(),
-            Err(err) if Self::read_contended(&err) => return Ok(None),
+            Err(err) if Self::read_refused_for_now(&err) => return Ok(None),
             Err(err) => return Err(Self::store_err(err)),
         };
         if items.len() != expected {
@@ -663,13 +648,29 @@ impl DynamoRepository {
                 detail: "TransactGetItems must answer for every item it was asked for".to_string(),
             });
         }
+        Ok(Some(
+            items.into_iter().map(|response| response.item).collect(),
+        ))
+    }
 
-        let mut items = items.into_iter().map(|response| response.item);
-        let roster = match items.next().flatten() {
+    /// [`Self::read_as_of_one_moment`], with the user's roster.
+    async fn read_with_roster(
+        &self,
+        user_id: &str,
+        mut keys: Vec<(AttributeValue, AttributeValue)>,
+    ) -> Result<Option<(UserRoster, Vec<Option<HashMap<String, AttributeValue>>>)>> {
+        keys.push((
+            AttributeValue::S(format!("USER#{user_id}")),
+            Self::user_sk(),
+        ));
+        let Some(mut items) = self.read_as_of_one_moment(keys).await? else {
+            return Ok(None);
+        };
+        let roster = match items.pop().flatten() {
             Some(item) => UserRoster::from_item(&item)?,
             None => UserRoster::default(),
         };
-        Ok(Some((roster, items.collect())))
+        Ok(Some((roster, items)))
     }
 
     /// Read again the sessions that a listing did not find although the roster
@@ -1014,14 +1015,17 @@ impl DynamoRepository {
         }
     }
 
-    /// Whether a `TransactGetItems` call was refused because one of its items
-    /// was being written at that moment.
-    fn read_contended(err: &aws_sdk_dynamodb::error::SdkError<TransactGetItemsError>) -> bool {
+    /// Whether a `TransactGetItems` call was refused only for the moment:
+    /// because one of its items was being written, or because of throttling.
+    fn read_refused_for_now(
+        err: &aws_sdk_dynamodb::error::SdkError<TransactGetItemsError>,
+    ) -> bool {
         match err.as_service_error() {
             Some(TransactGetItemsError::TransactionCanceledException(tce)) => tce
                 .cancellation_reasons()
                 .iter()
-                .any(|reason| reason.code() == Some(TRANSACTION_CONFLICT_CODE)),
+                .filter_map(|reason| reason.code())
+                .any(|code| code == TRANSACTION_CONFLICT_CODE || THROTTLED_CODES.contains(&code)),
             _ => false,
         }
     }
@@ -2413,11 +2417,25 @@ impl SessionRepository for DynamoRepository {
         self.get_session_item(token_hash).await
     }
 
-    /// Classify against live generations and retained retirement records,
-    /// every read strongly consistent (SR1): an eventually consistent
-    /// `SESSION#` answer could keep a revoked token alive for the width of
-    /// replication, and an eventually consistent `RETIRED#` answer would turn
-    /// reuse into a silent unknown. A record past its retention deadline
+    /// Classify against live generations and retained retirement records (SR1).
+    /// The token of a live session takes one strongly consistent `GetItem`.
+    ///
+    /// Every other answer comes from `TransactGetItems`, which returns all its
+    /// items as of one moment. A refresh writes three items that matter here: it
+    /// deletes the session, and puts the retirement record and the successor.
+    /// While it commits, separate reads can return some of these writes and not
+    /// the others. A token that was refreshed a moment ago would then seem
+    /// unknown, or, worse, retired long ago, and its session would be ended for
+    /// reuse. The items that the answer depends on are therefore read together,
+    /// and DynamoDB refuses that while a refresh is writing any of them:
+    ///
+    /// - `Unknown`: neither the session nor its record is there.
+    /// - `Superseded`: the record and the successor are there.
+    /// - `Retired`: the record is there and the successor is gone. One refresh
+    ///   wrote both, so the successor has been replaced or revoked since.
+    ///
+    /// The record names the successor, so a first read finds the record and a
+    /// second one adds the successor. A record past its retention deadline
     /// answers `Unknown` until TTL or sweep physically removes it — reuse
     /// detection must not fire on a window that has closed.
     #[instrument(skip(self, token_hash), fields(token_hash))]
@@ -2431,24 +2449,55 @@ impl SessionRepository for DynamoRepository {
             return Ok(RefreshResolution::Live(session));
         }
 
-        let Some(record) = self.get_retired_record(token_hash).await? else {
-            return Ok(RefreshResolution::Unknown);
-        };
-        if record.expires_at <= Timestamp::now() {
-            return Ok(RefreshResolution::Unknown);
-        }
+        let mut successor_hash: Option<String> = None;
+        for attempt in 1..=LOOKUP_MAX_ATTEMPTS {
+            let mut keys = vec![
+                (Self::session_pk(token_hash), Self::session_sk()),
+                (
+                    Self::retired_pk(token_hash),
+                    AttributeValue::S(RETIRED_SK.to_string()),
+                ),
+            ];
+            if let Some(successor_hash) = &successor_hash {
+                keys.push((Self::session_pk(successor_hash), Self::session_sk()));
+            }
+            let Some(items) = self.read_as_of_one_moment(keys).await? else {
+                Self::oauth21_backoff(attempt + 1).await;
+                continue;
+            };
 
-        match self.get_session_item(&record.successor_hash).await? {
-            Some(successor_live) => Ok(RefreshResolution::Superseded {
-                live: successor_live,
-                retired_at: record.retired_at,
-            }),
-            None => Ok(RefreshResolution::Retired {
-                family_id: record.family_id,
-                user_id: record.user_id,
-                retired_at: record.retired_at,
-            }),
+            let mut items = items.into_iter();
+            if let Some(item) = items.next().flatten() {
+                return Ok(RefreshResolution::Live(item_to_session(&item)?));
+            }
+            let Some(item) = items.next().flatten() else {
+                return Ok(RefreshResolution::Unknown);
+            };
+            let record = item_to_retired(&item)?;
+            if record.expires_at <= Timestamp::now() {
+                return Ok(RefreshResolution::Unknown);
+            }
+            let Some(successor) = items.next() else {
+                successor_hash = Some(record.successor_hash);
+                continue;
+            };
+            return match successor {
+                Some(item) => Ok(RefreshResolution::Superseded {
+                    live: item_to_session(&item)?,
+                    retired_at: record.retired_at,
+                }),
+                None => Ok(RefreshResolution::Retired {
+                    family_id: record.family_id,
+                    user_id: record.user_id,
+                    retired_at: record.retired_at,
+                }),
+            };
         }
+        Err(Error::StoreError {
+            detail: "resolve_refresh_token: DynamoDB kept refusing the read, because the session \
+                     was being written or because of throttling; retry"
+                .to_string(),
+        })
     }
 
     /// One `TransactWriteItems` performing the whole swap — delete the live
@@ -4172,7 +4221,7 @@ mod tests {
     use super::*;
     use aws_sdk_dynamodb::types::{
         AttributeDefinition, GlobalSecondaryIndex, KeySchemaElement, KeyType, Projection,
-        ProjectionType, ProvisionedThroughput, ScalarAttributeType,
+        ProjectionType, ProvisionedThroughput, PutRequest, ScalarAttributeType,
     };
     use oidc_exchange_core::time::SignedDuration;
     use oidc_exchange_test_utils::user_status_contract;
@@ -5311,6 +5360,7 @@ mod tests {
     // Bounded admin reads, measured by consumed capacity (task 08)
     // -----------------------------------------------------------------
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     /// Cache TTL used by the session-cache test, with its expiry probe set
@@ -6742,9 +6792,66 @@ mod tests {
         }
     }
 
+    /// Replaces the answer to the first `refusals` `TransactGetItems` requests
+    /// with the one that AWS documents for a cancelled transaction, with `code`
+    /// as the reason. Floci applies a transaction in one step, so it has no
+    /// moment at which it would refuse one.
+    #[derive(Debug)]
+    struct RefuseReads {
+        code: &'static str,
+        refusals: AtomicUsize,
+    }
+
+    impl aws_sdk_dynamodb::config::Intercept for RefuseReads {
+        fn name(&self) -> &'static str {
+            "refuse_reads"
+        }
+
+        fn modify_before_deserialization(
+            &self,
+            context: &mut aws_smithy_runtime_api::client::interceptors::context::BeforeDeserializationInterceptorContextMut<
+                '_,
+            >,
+            _runtime_components: &aws_sdk_dynamodb::config::RuntimeComponents,
+            cfg: &mut aws_smithy_types::config_bag::ConfigBag,
+        ) -> std::result::Result<(), aws_smithy_runtime_api::box_error::BoxError> {
+            let is_read = cfg
+                .load::<aws_smithy_runtime_api::client::orchestrator::Metadata>()
+                .is_some_and(|operation| operation.name() == "TransactGetItems");
+            let left = self.refusals.load(Ordering::SeqCst);
+            if !is_read || left == 0 {
+                return Ok(());
+            }
+            self.refusals.store(left - 1, Ordering::SeqCst);
+            let body = serde_json::json!({
+                "__type": "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+                "Message": "Transaction cancelled, please refer cancellation reasons for specific \
+                            reasons",
+                "CancellationReasons": [{ "Code": self.code }, { "Code": "None" }],
+            });
+            *context.response_mut() =
+                aws_smithy_runtime_api::client::orchestrator::HttpResponse::new(
+                    400.try_into()?,
+                    aws_smithy_types::body::SdkBody::from(body.to_string()),
+                );
+            Ok(())
+        }
+    }
+
     /// A repository on `table_name` whose requests first go through `before`.
     async fn repo_with_hook(
         table_name: &str,
+        before: impl Fn(&str, usize) + Send + Sync + 'static,
+    ) -> DynamoRepository {
+        repo_with_refused_reads(table_name, TRANSACTION_CONFLICT_CODE, 0, before).await
+    }
+
+    /// [`repo_with_hook`], with the first `refusals` `TransactGetItems` requests
+    /// refused for the reason `code`.
+    async fn repo_with_refused_reads(
+        table_name: &str,
+        code: &'static str,
+        refusals: usize,
         before: impl Fn(&str, usize) + Send + Sync + 'static,
     ) -> DynamoRepository {
         let config = create_test_client()
@@ -6754,6 +6861,10 @@ mod tests {
             .interceptor(BeforeRequest {
                 seen: Mutex::default(),
                 before,
+            })
+            .interceptor(RefuseReads {
+                code,
+                refusals: AtomicUsize::new(refusals),
             })
             .build();
         DynamoRepository::new(
@@ -6946,6 +7057,25 @@ mod tests {
         let pk = DynamoRepository::retired_pk(retired.refresh_token_hash.expose());
         let sk = AttributeValue::S(RETIRED_SK.to_string());
         expire(client, table, pk, sk).await;
+    }
+
+    /// The stored retirement record of `retired`.
+    async fn stored_record(
+        client: &aws_sdk_dynamodb::Client,
+        table: &str,
+        retired: &Session,
+    ) -> Option<RetiredRefreshToken> {
+        let output = client
+            .get_item()
+            .table_name(table)
+            .key("pk", DynamoRepository::retired_pk(&hash_of(retired)))
+            .key("sk", AttributeValue::S(RETIRED_SK.to_string()))
+            .send()
+            .await
+            .expect("read record");
+        output
+            .item
+            .map(|item| item_to_retired(&item).expect("record"))
     }
 
     /// Put `expires_at` on the stored session or retirement record under `pk`.
@@ -7411,11 +7541,7 @@ mod tests {
             .await
             .expect("read")
             .is_none());
-        assert!(repo
-            .get_retired_record(expired.refresh_token_hash.expose())
-            .await
-            .expect("read")
-            .is_none());
+        assert!(stored_record(&client, table, &expired).await.is_none());
 
         // The records that are left can still be found and deleted.
         for session in [&revoked, &cut_short] {
@@ -7688,6 +7814,237 @@ mod tests {
         }
 
         let _ = client.delete_table().table_name(table).send().await;
+    }
+
+    /// A lookup that overlaps a refresh must answer as if it had come just
+    /// before it or just after it, whichever of the refresh's writes it sees.
+    ///
+    /// AWS documents that while a `TransactWriteItems` is in flight, separate
+    /// reads can return the new state of some of its items and the old state of
+    /// others, and that a `TransactGetItems` of such items is refused. Floci
+    /// applies a transaction in one step, so this test imitates both: it takes
+    /// back some of the three writes of a refresh, refuses the transactional
+    /// reads, and restores the writes before the first one it lets through. This
+    /// follows the documentation. It has not been seen on real DynamoDB.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_lookup_never_answers_from_half_a_refresh() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-half-refresh";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let user = "usr_half_refresh";
+        seed_fixture_users(&client, TABLE, &[user]).await;
+        let repo =
+            DynamoRepository::new(client.clone(), TABLE.to_string(), TEST_REUSE_RETENTION_SECS);
+        let put = |item: &HashMap<String, AttributeValue>| {
+            let put = PutRequest::builder().set_item(Some(item.clone()));
+            WriteRequest::builder()
+                .put_request(put.build().expect("put"))
+                .build()
+        };
+        let delete = |item: &HashMap<String, AttributeValue>| {
+            let delete = DeleteRequest::builder()
+                .key("pk", item["pk"].clone())
+                .key("sk", item["sk"].clone());
+            WriteRequest::builder()
+                .delete_request(delete.build().expect("delete"))
+                .build()
+        };
+
+        let mut round = 0;
+        for refusals in [0, 2] {
+            // Every combination of the three writes that can be visible.
+            for visible in 0..8 {
+                round += 1;
+                let chain = session_contract::family_chain("dynamo:half-refresh", round, user);
+                store_and_refresh(&repo, &chain.gen0, &chain.gen1).await;
+                let record = stored_record(&client, TABLE, &chain.gen0)
+                    .await
+                    .expect("the refresh wrote a record");
+                let old = session_to_item(&chain.gen0);
+                let record = retired_to_item(&record);
+                let new = session_to_item(&chain.gen1);
+
+                let mut take_back = Vec::new();
+                let mut restore = Vec::new();
+                let writes = [
+                    (delete(&old), put(&old)),
+                    (put(&record), delete(&record)),
+                    (put(&new), delete(&new)),
+                ];
+                for (bit, (write, undo)) in writes.into_iter().enumerate() {
+                    if visible & (1 << bit) == 0 {
+                        take_back.push(undo);
+                        restore.push(write);
+                    }
+                }
+                repo.batch_write_with_retry(take_back)
+                    .await
+                    .expect("take back");
+
+                let lookup = repo_with_refused_reads(
+                    TABLE,
+                    TRANSACTION_CONFLICT_CODE,
+                    refusals,
+                    move |operation, earlier| {
+                        if (operation, earlier) == ("TransactGetItems", refusals) {
+                            let restore = restore.clone();
+                            run_on_table(TABLE, |repo| async move {
+                                repo.batch_write_with_retry(restore).await.expect("restore");
+                            });
+                        }
+                    },
+                )
+                .await;
+                let answer = lookup
+                    .resolve_refresh_token(&hash_of(&chain.gen0))
+                    .await
+                    .expect("look up");
+                let session_deleted = visible & 1 != 0;
+                match answer {
+                    RefreshResolution::Live(session) if !session_deleted => {
+                        assert_eq!(session, chain.gen0);
+                    }
+                    RefreshResolution::Superseded { live, .. } if session_deleted => {
+                        assert_eq!(live, chain.gen1);
+                    }
+                    other => panic!("writes {visible:03b}, {refusals} refusals: {other:?}"),
+                }
+            }
+        }
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
+    /// Whatever happens to a session between the reads of a lookup, the answer
+    /// is the one that a lookup afterwards gives. Reuse is therefore always
+    /// detected: once the successor of a token has been replaced or revoked, the
+    /// token is retired as long as its record is there.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_lookup_detects_reuse_whatever_lands_between_its_reads() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-lookup-overlaps";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let user = "usr_lookup_overlaps";
+        seed_fixture_users(&client, TABLE, &[user]).await;
+        let repo =
+            DynamoRepository::new(client.clone(), TABLE.to_string(), TEST_REUSE_RETENTION_SECS);
+
+        let changes = ["nothing", "refresh", "revoke session", "revoke family"];
+        let mut retired = 0;
+        for round in 0..changes.len().pow(3) {
+            // What lands before the first, second and third read.
+            let landing = [round / 16, round / 4 % 4, round % 4].map(|change| changes[change]);
+            let presented =
+                session_contract::family_chain("dynamo:lookup-overlaps", round, user).gen0;
+            repo.store_refresh_token(&presented).await.expect("store");
+
+            // The latest generation, and how the session was revoked, if it was.
+            let state = Arc::new(Mutex::new((presented.clone(), None)));
+            let hook_state = state.clone();
+            let lookup = repo_with_hook(TABLE, move |operation, earlier| {
+                let change = match (operation, earlier) {
+                    ("GetItem", 0) => landing[0],
+                    ("TransactGetItems", 0) => landing[1],
+                    ("TransactGetItems", 1) => landing[2],
+                    other => panic!("unexpected request {other:?}"),
+                };
+                let mut state = hook_state.lock().expect("state mutex");
+                let (latest, revoked) = &mut *state;
+                if change == "nothing" || revoked.is_some() {
+                    return;
+                }
+                let (from, to) = (latest.clone(), refreshed(latest, ""));
+                if change == "refresh" {
+                    *latest = to.clone();
+                } else {
+                    *revoked = Some(change);
+                }
+                run_on_table(TABLE, move |repo| async move {
+                    match change {
+                        "refresh" => refresh(&repo, &from, &to).await,
+                        "revoke session" => repo
+                            .revoke_session(&from.refresh_token_hash)
+                            .await
+                            .expect("revoke session"),
+                        _ => {
+                            let removed = repo.revoke_family(&from.family_id).await;
+                            assert!(removed.expect("revoke family") > 0);
+                        }
+                    }
+                });
+            })
+            .await;
+
+            let hash = hash_of(&presented);
+            let answer = lookup.resolve_refresh_token(&hash).await.expect("look up");
+            assert_eq!(
+                answer,
+                repo.resolve_refresh_token(&hash).await.expect("look up"),
+                "{landing:?}: the answer must be the one that a later lookup gets"
+            );
+            let (latest, revoked) = state.lock().expect("state mutex").clone();
+            let reused = match revoked {
+                None => latest.generation >= 2,
+                Some("revoke session") => latest.generation >= 1,
+                Some(_) => false,
+            };
+            assert_eq!(
+                matches!(answer, RefreshResolution::Retired { .. }),
+                reused,
+                "{landing:?}: {answer:?}"
+            );
+            retired += usize::from(reused);
+        }
+        assert!(retired > 0, "some of the rounds must be reuse");
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
+    /// A lookup that DynamoDB refuses, because a refresh is being written or
+    /// because the table is throttled, tries again. If that does not help, it
+    /// fails. It must not answer that the token is unknown or retired.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_lookup_that_is_refused_tries_again_and_then_fails() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-lookup-refused";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let user = "usr_lookup_refused";
+        seed_fixture_users(&client, TABLE, &[user]).await;
+        let repo =
+            DynamoRepository::new(client.clone(), TABLE.to_string(), TEST_REUSE_RETENTION_SECS);
+        let chain = session_contract::family_chain("dynamo:lookup-refused", 0, user);
+        store_and_refresh(&repo, &chain.gen0, &chain.gen1).await;
+
+        let attempts = LOOKUP_MAX_ATTEMPTS as usize;
+        for code in [
+            TRANSACTION_CONFLICT_CODE,
+            THROTTLED_CODES[0],
+            THROTTLED_CODES[1],
+        ] {
+            let look_up = |refusals, hash: String| async move {
+                repo_with_refused_reads(TABLE, code, refusals, |_, _| {})
+                    .await
+                    .resolve_refresh_token(&hash)
+                    .await
+            };
+            // The last two attempts read the record and then the successor.
+            match look_up(attempts - 2, hash_of(&chain.gen0)).await {
+                Ok(RefreshResolution::Superseded { live, .. }) => assert_eq!(live, chain.gen1),
+                other => panic!("{code}: {other:?}"),
+            }
+            for hash in [hash_of(&chain.gen0), hash_of(&chain.gen2)] {
+                let refused = look_up(attempts, hash).await;
+                assert!(
+                    matches!(refused, Err(Error::StoreError { .. })),
+                    "{code}: {refused:?}"
+                );
+            }
+        }
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
     }
 
     /// `revoke_family` scans the table for the family's owner. The scan reads
@@ -8156,10 +8513,8 @@ mod tests {
             Some(AttributeValue::S("first_party".to_string())),
             "rotation materializes the roster kind"
         );
-        let retired = repo
-            .get_retired_record(chain.gen0.refresh_token_hash.expose())
+        let retired = stored_record(&client, table_name, &chain.gen0)
             .await
-            .expect("read retired")
             .expect("retirement record written");
         assert_eq!(retired.session_kind, SessionKind::FirstParty);
 
