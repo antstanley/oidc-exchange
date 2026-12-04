@@ -595,8 +595,9 @@ use a dedicated HTTP client, separate from the one used for identity providers:
 
 A document's `client_name`, `client_uri`, and `logo_uri` are asserted by whoever controls the
 URL. They are sanitised (`client_name` is cleaned and capped at 120 characters, and the URIs must
-be `https://` or they are dropped), but not verified. Show the `client_id` host next to them on
-your consent page, and treat `logo_uri` as an untrusted URL (the service never fetches it).
+be `https://` or they are dropped), but not verified. Show the `client_id` host and the verified
+`redirect_uri` next to them on your [consent page](/guides/api-reference/#oauth-21-consent), and
+treat `logo_uri` as an untrusted URL (the service never fetches it).
 
 ## Trusted proxies and rate limiting
 
