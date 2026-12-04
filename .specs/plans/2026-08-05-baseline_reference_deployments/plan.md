@@ -87,7 +87,7 @@ The dependency table is the **source of truth**; the Mermaid graph visualizes it
 **Open questions**
 
 - *Postgres bootstrap ownership.* Should `examples/linux-postgres/init.sql` and its compose mount be deleted instead of corrected, and does any deployment require DDL before application startup? This blocks the final choice inside Task 03 but not the required adapter self-repair.
-- *Direct secret references.* Should service configuration resolve secret-store references directly instead of retaining the Lambda exec wrapper? This is outside Task 06 and blocks no planned task.
+- *Direct secret references.* Should service configuration resolve secret-store references directly instead of retaining the Lambda startup script? This is outside Task 06 and blocks no planned task.
 - *Compose runtime probing.* Should compose examples be started and probed on every PR in addition to static and workspace checks? This may extend Task 11’s final gate.
 - *Policy scanner.* Which pinned scanner produces a small traceable ruleset without normalizing exceptions? This blocks the exact implementation mechanism of Task 11.
 - *Framework sample scope.* Should Node.js and Python framework samples receive hardening beyond B7 verification behavior? This is not absorbed by Task 07 or Task 11.
