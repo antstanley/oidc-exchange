@@ -6644,6 +6644,68 @@ mod tests {
         let _ = client.delete_table().table_name(TABLE).send().await;
     }
 
+    /// A refresh that lands after a revocation has read the roster, and before
+    /// it deletes what the roster named, must not survive it. The revocation
+    /// deletes the old generation, which is gone already, so only the condition
+    /// on its roster update shows that there is a new one.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_refresh_after_the_roster_read_does_not_survive_a_revocation() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-revoke-after-read";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let user = "usr_revoke_after_read";
+        seed_fixture_users(&client, TABLE, &[user]).await;
+
+        for (index, method) in ["family", "all", "kind"].into_iter().enumerate() {
+            let chain = session_contract::family_chain("dynamo:revoke-after-read", index, user);
+            let gen0 = session_contract::as_oauth_client(chain.gen0.clone(), &[]);
+            let gen1 = session_contract::as_oauth_client(chain.gen1.clone(), &[]);
+            let (old, new) = (gen0.clone(), gen1.clone());
+            let repo = repo_with_hook(TABLE, move |operation, earlier| {
+                if (operation, earlier) == ("BatchWriteItem", 0) {
+                    let (old, new) = (old.clone(), new.clone());
+                    run_on_table(TABLE, |repo| async move {
+                        assert!(repo
+                            .rotate_refresh_token(old.refresh_token_hash.expose(), &new)
+                            .await
+                            .expect("refresh"));
+                    });
+                }
+            })
+            .await;
+            repo.store_refresh_token(&gen0).await.expect("store");
+
+            match method {
+                "family" => repo.revoke_family(&chain.family_id).await,
+                "all" => repo.revoke_all_user_sessions(user).await,
+                _ => {
+                    repo.revoke_user_sessions_by_kind(user, SessionKind::OauthClient)
+                        .await
+                }
+            }
+            .expect("revoke");
+
+            for session in [&gen0, &gen1] {
+                assert!(
+                    repo.get_session_by_refresh_token(&session.refresh_token_hash)
+                        .await
+                        .expect("read")
+                        .is_none(),
+                    "{method}: generation {} survived the revocation",
+                    session.generation
+                );
+            }
+            assert_eq!(
+                repo.get_user_roster(user).await.expect("roster"),
+                UserRoster::default(),
+                "{method}: the roster must name nothing afterwards"
+            );
+        }
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
     /// The sweep's scan is a stale candidate list: a code it saw past
     /// `retain_until` may be consumed (extending `retain_until`) before the
     /// delete lands. The per-row delete re-checks the deadline, so such a row
