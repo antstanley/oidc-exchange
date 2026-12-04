@@ -732,7 +732,7 @@ impl SessionRepository for LmdbSessionRepository {
     async fn revoke_session(
         &self,
         token_hash: &Secret<String>,
-    ) -> oidc_exchange_core::error::Result<()> {
+    ) -> oidc_exchange_core::error::Result<bool> {
         let token_hash = token_hash.expose().as_str();
         assert!(
             !token_hash.is_empty(),
@@ -758,14 +758,14 @@ impl SessionRepository for LmdbSessionRepository {
                 None => None,
             };
 
-            if let Some(session) = session {
-                remove_live_entry(&dbs, &mut wtxn, &token_hash, &session)?;
-                wtxn.commit().map_err(Dbs::store_err)?;
-            }
-            // An unknown or already-removed hash is idempotently a no-op;
+            // Nothing to do for an unknown or already-removed hash;
             // retirement records are not touched (port contract).
-
-            Ok(())
+            let Some(session) = session else {
+                return Ok(false);
+            };
+            remove_live_entry(&dbs, &mut wtxn, &token_hash, &session)?;
+            wtxn.commit().map_err(Dbs::store_err)?;
+            Ok(true)
         })
         .await
         .map_err(|e| Error::StoreError {
@@ -2037,6 +2037,7 @@ mod single_use_tests {
     use super::*;
     use oidc_exchange_core::time::SignedDuration;
     use oidc_exchange_test_utils::session_contract::{self, family_chain, fixture_family_id};
+    use oidc_exchange_test_utils::{revoke_contract, MockRepository};
     use tempfile::TempDir;
 
     /// Reuse-retention window used by every test repository: one hour — short
@@ -2174,6 +2175,22 @@ mod single_use_tests {
     async fn lmdb_session_store_meets_sr1_through_sr5() {
         let test = create_test_repo().await;
         session_contract::assert_full_conformance(&test.repo, "lmdb-session-conformance").await;
+    }
+
+    #[tokio::test]
+    async fn sign_out_ends_a_session_that_is_being_refreshed() {
+        let TestRepo { repo, _dir } = create_test_repo().await;
+        let users = MockRepository::new();
+        revoke_contract::assert_sign_out_ends_a_session_that_is_being_refreshed(users, repo).await;
+    }
+
+    #[tokio::test]
+    async fn sign_out_ends_a_session_from_before_rotation() {
+        let TestRepo { repo, _dir } = create_test_repo().await;
+        let users = MockRepository::new();
+        let user = revoke_contract::create_user(&users).await;
+        revoke_contract::store_pre_rotation_sessions(&repo, &user).await;
+        revoke_contract::assert_sign_out_ends_a_session_from_before_rotation(users, repo).await;
     }
 
     /// The full OAuth 2.1 persistence suite (OA1–OA8) against the LMDB

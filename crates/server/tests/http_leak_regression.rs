@@ -235,7 +235,7 @@ async fn token_lifecycle_leaks_nothing_into_telemetry() {
     // capture, and the permitted user_id projection rendered.
     for span_name in [
         "store_refresh_token",
-        "get_session_by_refresh_token",
+        "resolve_refresh_token",
         "revoke_session",
     ] {
         let mentions = rendered.matches(span_name).count();
@@ -256,11 +256,7 @@ async fn token_lifecycle_leaks_nothing_into_telemetry() {
 
     use oidc_exchange_test_utils::telemetry::assert_declares;
     assert_declares(&capture.declared(), "store_refresh_token", "user_id");
-    assert_declares(
-        &capture.declared(),
-        "get_session_by_refresh_token",
-        "token_hash",
-    );
+    assert_declares(&capture.declared(), "resolve_refresh_token", "token_hash");
     assert_declares(&capture.declared(), "revoke_session", "token_hash");
 
     // Negative space: raw token, stored digest, provenance, and the attacker-chosen

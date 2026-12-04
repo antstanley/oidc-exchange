@@ -2553,11 +2553,12 @@ impl SessionRepository for DynamoRepository {
     }
 
     /// Delete one live session by hash, keeping the roster in the same
-    /// transaction. Idempotent: an unknown hash (or one naming a retirement
-    /// record, which is not a session) succeeds without effect. Retirement
-    /// records are deliberately untouched.
+    /// transaction. An unknown hash (or one naming a retirement record, which
+    /// is not a session) is `false`, and so is a session that a refresh or
+    /// another revocation removes before the transaction. Retirement records
+    /// are deliberately untouched.
     #[instrument(skip(self, token_hash), fields(token_hash))]
-    async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<()> {
+    async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<bool> {
         let token_hash = token_hash.expose().as_str();
         assert!(
             !token_hash.is_empty(),
@@ -2565,7 +2566,7 @@ impl SessionRepository for DynamoRepository {
         );
 
         let Some(session) = self.get_session_item(token_hash).await? else {
-            return Ok(());
+            return Ok(false);
         };
         assert!(
             session.family_id.is_empty() || is_valid_family_id(&session.family_id),
@@ -2611,7 +2612,8 @@ impl SessionRepository for DynamoRepository {
             )
         };
 
-        self.client
+        let revocation = self
+            .client
             .transact_write_items()
             .transact_items(TransactWriteItem::builder().delete(session_delete).build())
             .transact_items(self.roster_update(
@@ -2620,12 +2622,22 @@ impl SessionRepository for DynamoRepository {
                 expression,
                 &names,
                 values,
-            )?)
-            .send()
-            .await
-            .map_err(Self::store_err)?;
-
-        Ok(())
+            )?);
+        for attempt in 1..=REVOCATION_MAX_ATTEMPTS {
+            match revocation.clone().send().await {
+                Ok(_) => return Ok(true),
+                Err(err) if Self::lost_race_reason(&err, 0) => return Ok(false),
+                // Another write to the session or the user's roster is in
+                // progress. The next attempt shows what became of the session.
+                Err(err) if Self::transaction_contended(&err) => {
+                    Self::oauth21_backoff(attempt + 1).await;
+                }
+                Err(err) => return Err(Self::store_err(err)),
+            }
+        }
+        Err(Error::StoreError {
+            detail: "revoke_session: the user's sessions kept changing; retry".to_string(),
+        })
     }
 
     /// Remove the family's live generation and every retained retirement
@@ -4175,7 +4187,7 @@ mod tests {
         ProjectionType, ProvisionedThroughput, ScalarAttributeType,
     };
     use oidc_exchange_core::time::SignedDuration;
-    use oidc_exchange_test_utils::user_status_contract;
+    use oidc_exchange_test_utils::{revoke_contract, user_status_contract};
 
     /// Reuse-retention window used by every test repository: one hour — short
     /// enough that deadline arithmetic stays inside a test's lifetime, and
@@ -6098,6 +6110,49 @@ mod tests {
         let _ = client.delete_table().table_name(table_name).send().await;
     }
 
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn sign_out_ends_a_session_that_is_being_refreshed() {
+        let table_name = "oidc-exchange-test-dynamo-sign-out";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let repo = || {
+            DynamoRepository::new(
+                client.clone(),
+                table_name.to_string(),
+                TEST_REUSE_RETENTION_SECS,
+            )
+        };
+        revoke_contract::assert_sign_out_ends_a_session_that_is_being_refreshed(repo(), repo())
+            .await;
+
+        // Clean up
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn sign_out_ends_a_session_from_before_rotation() {
+        let table_name = "oidc-exchange-test-dynamo-sign-out-legacy";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        for token in revoke_contract::PRE_ROTATION_TOKENS {
+            let hash = session_contract::fixture_hash(token);
+            seed_legacy_session(&client, table_name, &hash, &format!("usr_{token}")).await;
+        }
+        let repo = || {
+            DynamoRepository::new(
+                client.clone(),
+                table_name.to_string(),
+                TEST_REUSE_RETENTION_SECS,
+            )
+        };
+        revoke_contract::assert_sign_out_ends_a_session_from_before_rotation(repo(), repo()).await;
+
+        // Clean up
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
     /// A legacy row's first redemption swaps atomically but writes no
     /// retirement record — there is no prior generation to detect reuse
     /// against — and the presented hash reads Unknown afterwards. The
@@ -7499,10 +7554,10 @@ mod tests {
                         match change {
                             "sign in" => repo.store_refresh_token(&new).await.expect(change),
                             "refresh" => refresh(&repo, &changing, &replacement).await,
-                            "revoke session" => repo
-                                .revoke_session(&changing.refresh_token_hash)
-                                .await
-                                .expect(change),
+                            "revoke session" => {
+                                let hash = &changing.refresh_token_hash;
+                                assert!(repo.revoke_session(hash).await.expect(change));
+                            }
                             "revoke family" => {
                                 repo.revoke_family(&changing.family_id).await.expect(change);
                             }
@@ -7852,6 +7907,114 @@ mod tests {
         }
 
         let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
+    /// A refresh that lands after `revoke_session` has read the session, and
+    /// before it deletes it, leaves nothing to delete.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn revoke_session_says_that_a_refresh_was_first() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-revoke-session-race";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let user = "usr_revoke_session_race";
+        seed_fixture_users(&client, TABLE, &[user]).await;
+        let chain = session_contract::family_chain("dynamo:revoke-session-race", 0, user);
+        let (old, new) = (chain.gen0.clone(), chain.gen1.clone());
+        let repo = repo_with_hook(TABLE, move |operation, earlier| {
+            if (operation, earlier) == ("TransactWriteItems", 0) {
+                let (old, new) = (old.clone(), new.clone());
+                run_on_table(
+                    TABLE,
+                    |repo| async move { refresh(&repo, &old, &new).await },
+                );
+            }
+        })
+        .await;
+        let other =
+            DynamoRepository::new(client.clone(), TABLE.to_string(), TEST_REUSE_RETENTION_SECS);
+        other.store_refresh_token(&chain.gen0).await.expect("store");
+
+        let revoked = repo.revoke_session(&chain.gen0.refresh_token_hash).await;
+        assert!(!revoked.expect("a lost race is not an error"));
+        assert_roster_is_exact(&client, TABLE, user, &[&chain.gen1]).await;
+        let revoked = repo.revoke_session(&chain.gen1.refresh_token_hash).await;
+        assert!(revoked.expect("revoke"));
+        assert_roster_is_exact(&client, TABLE, user, &[]).await;
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
+    /// A sign-out that collides in DynamoDB itself with another write of the
+    /// same user is tried again, and fails if that goes on.
+    #[tokio::test]
+    async fn revoke_session_that_collides_is_retried() {
+        use wiremock::matchers::header;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let chain = session_contract::family_chain("dynamo:collision", 0, "usr_collision");
+        let hash = &chain.gen0.refresh_token_hash;
+        let text = |value: &str| serde_json::json!({ "S": value });
+        let session = serde_json::json!({ "Item": {
+            "user_id": text("usr_collision"),
+            "refresh_token_hash": text(hash.expose()),
+            "family_id": text(&chain.family_id),
+            "generation": { "N": "0" },
+            "provider": text("google"),
+            "expires_at": text("2126-01-01T00:00:00+00:00"),
+            "created_at": text("2026-01-01T00:00:00+00:00"),
+        }});
+        let collision = serde_json::json!({
+            "__type": "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+            "message": "Transaction cancelled",
+            "CancellationReasons": [{ "Code": "None" }, { "Code": "TransactionConflict" }],
+        });
+        for (collisions, succeeds) in [
+            (u64::from(REVOCATION_MAX_ATTEMPTS) - 1, true),
+            (u64::from(REVOCATION_MAX_ATTEMPTS), false),
+        ] {
+            let calls = |operation: &str| {
+                let target = format!("DynamoDB_20120810.{operation}");
+                Mock::given(header("x-amz-target", target))
+            };
+            let server = MockServer::start().await;
+            calls("GetItem")
+                .respond_with(ResponseTemplate::new(200).set_body_json(&session))
+                .mount(&server)
+                .await;
+            calls("TransactWriteItems")
+                .respond_with(ResponseTemplate::new(400).set_body_json(&collision))
+                .up_to_n_times(collisions)
+                .expect(collisions)
+                .mount(&server)
+                .await;
+            calls("TransactWriteItems")
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+                .expect(u64::from(succeeds))
+                .mount(&server)
+                .await;
+
+            let config = aws_sdk_dynamodb::config::Builder::new()
+                .behavior_version(aws_sdk_dynamodb::config::BehaviorVersion::latest())
+                .endpoint_url(server.uri())
+                .region(aws_sdk_dynamodb::config::Region::new("us-east-1"))
+                .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
+                    "fakeAccessKey",
+                    "fakeSecretKey",
+                    None,
+                    None,
+                    "test",
+                ))
+                .build();
+            let repo = DynamoRepository::new(
+                aws_sdk_dynamodb::Client::from_conf(config),
+                "sessions".to_string(),
+                TEST_REUSE_RETENTION_SECS,
+            );
+            let revoked = repo.revoke_session(hash).await;
+            assert_eq!(revoked.is_ok(), succeeds, "{revoked:?}");
+            assert!(revoked.unwrap_or(true));
+        }
     }
 
     /// The sweep's scan is a stale candidate list: a code it saw past

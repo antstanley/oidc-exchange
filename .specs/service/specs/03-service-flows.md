@@ -242,11 +242,10 @@ the caller presented no credential for. Every resolved terminal path emits exact
 mandatory, fixed-classification audit outcome, so even under `audit.durability = "enforce"`
 an audit sink failure cannot make token existence observable.
 
-- hint `refresh_token`, absent, or unknown → SHA-256 hex the token,
-  `get_session_by_refresh_token(hash)`, and on a match `revoke_session(hash)` (audited
-  `TokenRevocation`). A missing session is `Ok` toward the client (idempotent delete, 200)
-  and records one fixed-classification `ValidationFailed` outcome; a store error propagates,
-  and the server maps it to 503.
+- hint `refresh_token`, absent, or unknown → SHA-256 hex the token and end its session
+  ([below](#ending-the-session-of-a-refresh-token)), audited `TokenRevocation`. A token that names no
+  session is `Ok` toward the client (200) and records one fixed-classification `ValidationFailed`
+  outcome; a store error propagates, and the server maps it to 503.
 - hint `access_token` → `validate_access_token(token)` (below).
   - When `claims.aud == config.token.audience` (a `first_party` token), `claims.sid` must be a well-formed family identifier (`fam_` + lowercase ULID) — a validated token whose `sid` is not (including one minted before rotation shipped, carrying a 64-hex refresh-token hash) fails closed with the same fixed-reason rejection and revokes nothing. `revoke_family(claims.sid)` removes the live generation and every retained retirement record of that family and audits `TokenRevocation` with `family_id` and `sessions_revoked` in `detail`.
   - When `claims.aud` matches a configured `[oauth21.resources.<name>].uri` (an `oauth_client` token), `claims.sid` must be a well-formed opaque session identifier (`ses_` + 22 base64url characters). The flow resolves `claims.sid` with `find_live_session(&claims.sub, &claims.sid)` (see [Admin operations](#admin-operations-user_adminrs)) and requires `s.session_kind == SessionKind::OauthClient` and `s.audience == claims.aud`, then calls `revoke_family(&family_id)` and audits `TokenRevocation` with `family_id` and `sessions_revoked` in `detail`. If no matching live family exists, it emits the same `ValidationFailed` rejection and returns 200.
@@ -261,12 +260,48 @@ an audit sink failure cannot make token existence observable.
   durability model as well as in normal operation. A session-repo error from
   `revoke_family` propagates, and the server maps it to 503.
 
-The refresh-token arm (hint `refresh_token`, absent, or unknown) is unchanged and independent of
-`session_kind`: possession of the live refresh token is the authority, for `first_party` and
+The refresh-token arm (hint `refresh_token`, absent, or unknown) is independent of `session_kind`:
+possession of a refresh token that `/token` would accept is the authority, for `first_party` and
 `oauth_client` families alike, and no `client_id` is read from a `/revoke` request.
 
 `RevokeRequest` carries the same client context; audit events in the flow record its
 `ip_address` and `user_agent`.
+
+### Ending the session of a refresh token
+
+A session can be refreshed while `/revoke` runs, which moves it to another token. If the presented token
+could be used for a refresh when the request arrived, a 200 means that no token of that session works any
+more, whatever refreshes were running.
+
+1. `resolve_refresh_token(hash)` finds the session:
+
+   | Answer | Session to end |
+   |---|---|
+   | `Live` | that session |
+   | `Superseded`, replaced within the grace period | the live session that replaced it |
+   | `Retired`, replaced within the grace period | the family's live session, from `find_live_session`; none if the family has ended |
+   | anything else | none: record the rejection |
+
+   "Within the grace period" means at most `token.refresh_rotation_grace` before the request arrived. With
+   `token.refresh_rotation = false`, `/token` accepts no replaced token, so the period is zero. It then
+   covers only a token that another instance, one that does rotate, replaced after the request arrived.
+2. `revoke_session` on the hash of that session. If it returns `true`, the session has ended: audit
+   `TokenRevocation`. No refresh can bring it back, because every refresh has to replace the live
+   generation.
+3. If it returns `false`, the session has been refreshed or has ended in the meantime. Look for its live
+   generation with `find_live_session`, and go back to step 2 with that. If there is none, another request
+   has ended the session: record the rejection.
+4. After 5 deletions that came too late (`REVOKE_MAX_ATTEMPTS`), fail with `Error::StoreError`. The server
+   answers 503, no audit event is recorded, and the client can send the request again.
+
+None of these calls scans a table. Retirement records stay, so `/token` still reports the reuse of a
+token of that family that was replaced before.
+
+**Sessions from before refresh rotation** have no family until their first refresh, and that refresh
+leaves no record of the old token. If it comes between steps 1 and 2, step 3 recognizes the session by its
+`created_at` and `expires_at`, which a refresh keeps. If it comes before step 1, nothing connects the
+token with the session any more: the token is unknown to `/revoke` and to `/token`, and the session stays
+live under its new token.
 
 ## OAuth 2.1 authorization server flows (`oauth21.rs`)
 
@@ -685,6 +720,17 @@ moment: when the redemption stores its session between the two steps that each s
   authenticated admin path — `apply_validated_patch` revokes every session when a status
   patch moves a user into `Suspended` or `Deleted`, on behalf of both `admin_update_user`
   and `admin_delete_user`.
+- *A replaced refresh token ends its session during the grace period.* **`/revoke` accepts a replaced
+  token for as long as `/token` does, and after that it revokes nothing.** An app that signs out while
+  another of its requests refreshes has only the old token. RFC 7009 §2.2 allows a 200 for an invalid
+  token because the token no longer works, which is not yet true for this one. It gives the holder no new
+  power: presenting the same token at `/token` twice would end the session too, as reuse. A token that was
+  replaced twice within the period counts as well, because it may have worked when the request arrived.
+  Once the grace period is over, the token no longer works anywhere, so there is nothing left to revoke. Taking it for a
+  sign of theft stays the job of `/token`, which raises the alarm for it.
+- *Signing out deletes by key.* **`/revoke` with a refresh token repeats `revoke_session` instead of
+  calling `revoke_family`.** `revoke_family` would reach the session in one call, but on DynamoDB it scans
+  the whole table, and signing out is a common request.
 - *Failed revocation is recorded, not silent.* **A rejected `/revoke` emits one
   `ValidationFailed` event and still returns 200.** RFC 7009 §2.2 constrains what the caller
   observes, not what the operator records — and an unauthenticated endpoint that answers 200

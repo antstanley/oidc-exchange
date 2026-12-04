@@ -43,7 +43,7 @@ nothing for that identity and `create_user` succeeds as a new user.
 ```rust
 async fn store_refresh_token(&self, session: &Session) -> Result<()>;
 async fn get_session_by_refresh_token(&self, token_hash: &Secret<String>) -> Result<Option<Session>>;
-async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<()>;
+async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<bool>;
 async fn resolve_refresh_token(&self, token_hash: &str) -> Result<RefreshResolution>;
 async fn rotate_refresh_token(&self, live_hash: &str, replacement: &Session) -> Result<bool>;
 async fn revoke_family(&self, family_id: &str) -> Result<u64>;
@@ -120,7 +120,13 @@ Callers that ignore the value (suspend, delete) are unchanged.
 `update_session_scopes` is a compare-and-swap: it atomically replaces `scopes` with `new_scopes` on the live session identified by `(token_hash, family_id)` **only if its stored `scopes` still equal `expected_scopes`**, and returns `Ok(true)`. Callers supply both slices as validated, deduplicated, lexicographically sorted RFC 6749 §3.3 scope tokens, so equality is element-wise. When no live generation matches — because a concurrent rotation advanced the live hash or the family was revoked — or the stored `scopes` differ from `expected_scopes` because a concurrent narrowing already landed, it modifies nothing and returns `Ok(false)`. The port does not check that `new_scopes ⊆ expected_scopes`; that policy lives in core, and conditioning the write on the exact set core validated against is what keeps two concurrent narrowings from re-adding a scope the other removed. The `token_hash` parameter is `&Secret<String>` so adapter instrumentation cannot log it.
 
 `store_refresh_token` writes the generation-0 row of a new family. `get_session_by_refresh_token`
-remains for `/revoke`, which needs only liveness.
+is for callers that need only liveness, such as the check that follows a code redemption.
+
+`revoke_session` deletes the session stored under exactly this hash and returns whether it did. `false`
+means that nothing was stored there: the token is unknown, the session has ended, or a refresh has
+replaced the hash, and then the session is live under another one. Of overlapping calls of
+`revoke_session` and `rotate_refresh_token` for one hash, at most one returns `true`. Retirement records
+stay.
 
 The token-hash parameters are `&Secret<String>` rather than `&str`, so an adapter that leaves
 them out of its span `skip(...)` fails to compile instead of publishing the session lookup
@@ -235,6 +241,9 @@ suite covers, at minimum:
 - `revoke_family` removes the live generation and every retirement record, and its count
   matches (SR5);
 - `resolve_refresh_token` immediately after `revoke_session` returns `Unknown` (SR1);
+- `revoke_session` returns `true` for a live hash and `false` for one that was replaced, has ended or was
+  never stored; of a `revoke_session` and a `rotate_refresh_token` of the same hash that overlap, exactly
+  one returns `true`, and the new session is live only if that was the refresh;
 - the replacement's `expires_at` equals the retired generation's;
 - `list_live_sessions`: a rotated family lists once with its live generation; expired families are
   omitted; ordering is newest first and the limit is honoured; a limit of `usize::MAX` returns every

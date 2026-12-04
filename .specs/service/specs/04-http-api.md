@@ -13,7 +13,7 @@ startup sequence, and the domain-error-to-HTTP mapping. Lives in `crates/server/
 |---|---|---|---|
 | GET | `/health` | `health` | `{"status":"ok"}` — mounted for every role |
 | POST | `/token` | `token` | exchange (`authorization_code`/`id_token`) and refresh (`refresh_token`) |
-| POST | `/revoke` | `revoke` | RFC 7009 revocation of the session the presented credential names: 200 for invalid/unknown tokens, 503 on backend failure |
+| POST | `/revoke` | `revoke` | RFC 7009 revocation of the session the presented credential names: 200 for invalid/unknown tokens, 503 on backend failure or if the session was refreshed too often meanwhile |
 | GET | `/keys` | `keys` | JWKS (`{"keys":[…]}`) from `KeyManager::public_jwks`, with the active signing key first |
 | GET | `/.well-known/openid-configuration` | `openid_config` | discovery document |
 | POST | `/nonce` | `nonce` | mint a single-use nonce for the direct ID-token grant; mounted only when `grants.id_token = true` |
@@ -453,7 +453,8 @@ These mappings govern direct responses only. Errors delivered to a client by red
 - *200 for token state, 503 for infrastructure.* **`/revoke` returns 200 whether the token
   was revoked, invalid, or unknown, and 503 when the backend fails.** RFC 7009 forbids
   leaking whether a token existed (§2.2) but permits 503 when the server cannot handle the
-  request (§2.2.1); a client must never be told a live session is dead.
+  request (§2.2.1); a client must never be told a live session is dead. That is also why a
+  refresh token's session that is refreshed before each of 5 attempts to delete it answers 503.
 - *Revocation reaches one session.* **`/revoke` removes the session named by the credential
   presented and nothing else.** The endpoint is unauthenticated by design (RFC 7009 §2.1
   permits it, and the token is the credential), so its blast radius must be the credential's

@@ -66,6 +66,7 @@ Access patterns:
 | `get_user_by_external_id` | two strongly consistent `GetItem`s: the guard (`EXT#<provider>#<external_id>` / `UNIQUE`) to resolve `user_id`, then `USER#<user_id>` / `PROFILE` |
 | `get_session_by_refresh_token` | `GetItem` on `SESSION#<hash>` |
 | `resolve_refresh_token` | strongly consistent `GetItem`s on both `SESSION#<hash>` and `RETIRED#<hash>` |
+| `revoke_session` | strongly consistent `GetItem` on `SESSION#<hash>`, then one `TransactWriteItems`: conditioned delete of the session and roster update |
 | `store_refresh_token` | one `TransactWriteItems`: conditioned put of the session and roster update; in about 1 of 8 calls, and when the roster is full, a pruning of the roster first (below) |
 | `rotate_refresh_token` | in about 1 of 8 calls, and when the roster is full, a pruning of the roster first (below); then one `TransactWriteItems`: conditioned delete of the live session (`attribute_exists(pk)` and `scopes` matching `replacement.scopes`), put of the retirement item, conditioned put of the replacement, and roster update conditioned on the roster's `sessions` set still equalling the strongly consistent read the new set was computed from (a failure of that condition alone writes nothing and re-reads, bounded by `ROSTER_CAS_ATTEMPTS`, so a session of another family stored or revoked for the same user in between is never dropped from or resurrected in the roster); a `TransactionConflict` cancellation on any statement (another in-flight write on one of the items, e.g. a second family of the same user rotating at the same instant) likewise writes nothing and is retried with backoff inside the same bound instead of surfacing as a store error |
 | `revoke_family` / `revoke_all_user_sessions` / `revoke_user_sessions_by_kind` | strongly consistent `GetItem` of the user item's roster, `BatchWrite` deletes (unprocessed items retried), and roster `UpdateItem` conditioned on the deleted sessions still being the live ones there (for `revoke_user_sessions_by_kind`, removing only matching families and their live hashes); a failed condition starts again, bounded by `REVOCATION_MAX_ATTEMPTS`. `revoke_family` first finds the family's owner with a strongly consistent `Scan`, repeated once if it finds nothing |
@@ -109,6 +110,11 @@ already does on the identity path. Both answers carry a security decision: an ev
 consistent `SESSION#` read lets a revoked token mint an access token for the width of the
 replication window, and an eventually consistent `RETIRED#` read reports reuse as an unknown
 token, which is refused but raises no alarm.
+
+`revoke_session` needs the session's user and family for the roster update, so it reads the item first. A
+missing item means `false`, and so does `ConditionalCheckFailed` on the `Delete`: a refresh or another
+revocation was first. A `TransactionConflict` (another write of the same user) is retried with backoff, at
+most 5 times in all (`REVOCATION_MAX_ATTEMPTS`) before it fails with `Error::StoreError`.
 
 `rotate_refresh_token` is one `TransactWriteItems`: a `Delete` of the live session item
 conditioned on `attribute_exists(pk)`, a `Put` of the retirement item, and a `Put` of the

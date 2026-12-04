@@ -923,7 +923,7 @@ mod validate_access_token_tests {
                  signature and claims alone decide validity"
             )
         }
-        async fn revoke_session(&self, _: &crate::secret::Secret<String>) -> Result<()> {
+        async fn revoke_session(&self, _: &crate::secret::Secret<String>) -> Result<bool> {
             unreachable!("validate_access_token must never mutate session state")
         }
         async fn revoke_all_user_sessions(&self, _: &str) -> Result<u64> {

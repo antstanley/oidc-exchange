@@ -473,7 +473,7 @@ mod tests {
         async fn revoke_session(
             &self,
             _token_hash: &oidc_exchange_core::secret::Secret<String>,
-        ) -> Result<()> {
+        ) -> Result<bool> {
             Err(Error::StoreError {
                 detail: "failing fixture store".into(),
             })
