@@ -161,7 +161,13 @@ impl SqliteRepository {
     }
 }
 
+/// The path that opens a database in memory instead of a file.
+const IN_MEMORY_PATH: &str = ":memory:";
+
 /// Creates a SQLite connection pool, runs pragmas and migrations.
+///
+/// With [`IN_MEMORY_PATH`], every call creates a separate, empty database that lasts as long
+/// as the returned pool.
 pub async fn create_pool(path: &str) -> std::result::Result<SqlitePool, Error> {
     let options = SqliteConnectOptions::new()
         .filename(path)
@@ -169,8 +175,18 @@ pub async fn create_pool(path: &str) -> std::result::Result<SqlitePool, Error> {
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .foreign_keys(true);
 
-    let pool = SqlitePoolOptions::new()
-        .max_connections(5)
+    // Each connection to `:memory:` opens its own empty database, and closing the connection
+    // deletes it. So an in-memory pool holds one connection and never closes it.
+    let pool_options = if path == IN_MEMORY_PATH {
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+    } else {
+        SqlitePoolOptions::new().max_connections(5)
+    };
+
+    let pool = pool_options
         .connect_with(options)
         .await
         .map_err(|e| Error::StoreError {
@@ -1844,30 +1860,7 @@ mod tests {
     const TEST_REUSE_RETENTION_SECS: u64 = 3600;
 
     async fn create_test_repo() -> SqliteRepository {
-        let options = SqliteConnectOptions::new()
-            .filename(":memory:")
-            .create_if_missing(true)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-            .foreign_keys(true);
-
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .expect("failed to create in-memory pool");
-
-        // SQLite doesn't support multiple statements in a single query call,
-        // so we split the migrations and run them individually.
-        for statement in MIGRATIONS.split(';') {
-            let trimmed = statement.trim();
-            if !trimmed.is_empty() {
-                sqlx::query(trimmed)
-                    .execute(&pool)
-                    .await
-                    .expect("failed to run migration statement");
-            }
-        }
-
+        let pool = create_pool(IN_MEMORY_PATH).await.expect("create_pool");
         SqliteRepository::new(pool, TEST_REUSE_RETENTION_SECS)
     }
 
@@ -2082,6 +2075,39 @@ mod tests {
             .expect("get_user_by_id")
             .expect("user should exist");
         assert_eq!(fetched.version, created.version);
+    }
+
+    /// Simultaneous callers share one in-memory database, and the pool never closes the
+    /// connection that holds it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn create_pool_keeps_one_in_memory_database() {
+        const CALLERS: usize = 20;
+
+        let pool = create_pool(IN_MEMORY_PATH).await.expect("create_pool");
+        assert_eq!(pool.options().get_max_connections(), 1);
+        assert_eq!(pool.options().get_idle_timeout(), None);
+        assert_eq!(pool.options().get_max_lifetime(), None);
+
+        let repo = std::sync::Arc::new(SqliteRepository::new(pool, TEST_REUSE_RETENTION_SECS));
+        let mut tasks = Vec::with_capacity(CALLERS);
+        for index in 0..CALLERS {
+            let repo = std::sync::Arc::clone(&repo);
+            tasks.push(tokio::spawn(async move {
+                let created = repo
+                    .create_user(&NewUser {
+                        external_id: format!("google|memory-{index}"),
+                        provider: "google".to_string(),
+                        email: None,
+                        display_name: None,
+                    })
+                    .await?;
+                repo.get_user_by_id(&created.id).await
+            }));
+        }
+        for task in tasks {
+            let found = task.await.expect("task").expect("shared database");
+            assert!(found.is_some(), "a created user must be readable");
+        }
     }
 
     /// Negative-space: a `users` row written before the `version` column existed must

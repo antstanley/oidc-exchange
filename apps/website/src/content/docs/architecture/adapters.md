@@ -49,6 +49,8 @@ adapter = "sqlite"
 path = "./data/oidc-exchange.db"
 ```
 
+For tests and local trials, set `path = ":memory:"` to keep the data in memory. It is lost when the process stops, and each process has its own copy.
+
 ## Session-only storage
 
 The optional `[session_repository]` section selects separate storage for sessions. User records remain in the `[repository]` backend.

@@ -274,12 +274,24 @@ const oidc = new OidcExchange({
 [server]
 issuer = "https://auth.example.com"
 role = "exchange"
+
 [repository]
 adapter = "sqlite"
+
 [repository.sqlite]
 path = ":memory:"
+
+[key_manager]
+adapter = "local"
+
+[key_manager.local]
+private_key_path = "./keys/signing-key.pem"
+algorithm = "ES384"
+kid = "key-1"
   `,
 });
 ```
+
+The inline example needs a [signing key](/getting-started/quick-start/#generate-a-signing-key). With `:memory:`, users and sessions are lost when the process stops, so use a file path to keep them.
 
 See the [Configuration guide](/guides/configuration) for all available options.

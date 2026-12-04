@@ -1,6 +1,6 @@
 # Persistence
 
-**Status:** Implemented · **Date:** 2026-12-03 · **Owner:** Ant Stanley · **Scope:** crates/adapters storage, schemas/
+**Status:** Implemented · **Date:** 2026-12-04 · **Owner:** Ant Stanley · **Scope:** crates/adapters storage, schemas/
 
 How the domain entities ([01-domain-model.md](01-domain-model.md)) are stored by each
 repository adapter. The adapter-agnostic logical model is `schemas/datamodel.schema.json`; the
@@ -306,6 +306,12 @@ condition is that the live row is found and the delete then removes it, and
 `cleanup_expired_sessions` sweeps both tables with its count covering both. Implements both
 repository traits — the zero-dependency single-host option.
 
+A file database uses a pool of up to 5 connections. The exact path `:memory:` opens an
+in-memory database instead, on a pool of one connection that has no idle timeout and no maximum
+lifetime. Its data lasts as long as the pool. The server opens one pool for users and one for
+sessions, so in memory these are two separate databases; neither repository reads the other's
+tables.
+
 As in Postgres, `sessions` carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, `audience TEXT NOT NULL DEFAULT ''`, `client_id TEXT`, `client_name TEXT`, and `scopes TEXT NOT NULL DEFAULT '[]'` (compact canonical JSON array text produced by `serde_json::to_string`, `"[]"` when empty), and `retired_refresh_tokens` carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, added by the same `pragma_table_info`-guarded idempotent `ALTER TABLE` upgrade step (`SESSION_FAMILY_COLUMNS` and a matching `retired_refresh_tokens` column guard). `rotate_refresh_token` conditions its `DELETE FROM sessions` on `refresh_token_hash = ?1 AND scopes = ?2` inside `BEGIN IMMEDIATE … COMMIT` and copies `live.session_kind` onto the inserted `retired_refresh_tokens` row. `revoke_user_sessions_by_kind` runs `DELETE FROM sessions WHERE user_id = ?1 AND session_kind = ?2` and `DELETE FROM retired_refresh_tokens WHERE user_id = ?1 AND session_kind = ?2` inside one `BEGIN … COMMIT` and returns `sessions` rows affected. `update_session_scopes` runs `UPDATE sessions SET scopes = ?1 WHERE refresh_token_hash = ?2 AND family_id = ?3 AND scopes = ?4` (`?4` = the canonical JSON text of `expected_scopes`) and reports `rows_affected == 1`.
 
 `MIGRATIONS` also creates the same `oauth_auth_transactions` and `oauth_auth_codes` tables (with `TEXT` ISO-8601 timestamps and `TEXT` JSON arrays for `requested_scopes` / `scopes`, plus the two expiry indexes). Atomic transitions (`claim_auth_transaction_for_callback`, `approve_auth_transaction`, `deny_auth_transaction`, `consume_authorization_code`) execute inside `BEGIN … COMMIT` transactions, and `cleanup_expired_sessions` sweeps both tables alongside `sessions`, `retired_refresh_tokens`, and `single_use`.
@@ -436,6 +442,11 @@ mirror it.
   refreshing at the same moment failed each other's requests. The wait is sqlx's default busy
   timeout of 5 seconds; a transaction that cannot get the lock in that time still fails with
   `database is locked`.
+- *One connection for `:memory:`.* **An in-memory SQLite pool holds a single connection and never
+  closes it.** SQLite gives each connection to `:memory:` its own empty database and deletes it
+  when the connection closes. With several connections the startup migrations ran against
+  different databases and failed with `duplicate column name`, and sqlx's default idle timeout
+  (10 minutes) and maximum lifetime (30 minutes) would discard the data of a running service.
 - *Embedded/in-memory session stores.* **LMDB and Valkey cover session-only topologies.** A
   single-host SQLite+LMDB or a fleet with SQL+Valkey can each be expressed in config.
 
