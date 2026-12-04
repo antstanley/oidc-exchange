@@ -35,6 +35,8 @@ pub mod oauth21_contract;
 
 pub mod user_status_contract;
 
+pub mod refresh_contract;
+
 // ---------------------------------------------------------------------------
 // MockRepository
 // ---------------------------------------------------------------------------
@@ -2117,7 +2119,7 @@ pub mod single_use_conformance {
 mod tests {
     use super::single_use_conformance as conformance;
     use super::{MockIdentityProvider, MockRepository, MOCK_CLIENT_ID};
-    use crate::{session_contract, user_status_contract};
+    use crate::{refresh_contract, session_contract, user_status_contract};
     use oidc_exchange_core::domain::{
         NewUser, RetiredRefreshToken, UserPatch, INITIAL_USER_VERSION, MAX_ADMIN_PAGE_SIZE,
     };
@@ -2291,6 +2293,12 @@ mod tests {
     async fn overlapped_sign_in_is_refused() {
         let repo = MockRepository::new();
         user_status_contract::assert_overlapped_sign_in_is_refused(repo.clone(), repo).await;
+    }
+
+    #[tokio::test]
+    async fn overtaken_refresh_is_refused() {
+        let repo = MockRepository::new();
+        refresh_contract::assert_overtaken_refresh_is_refused(|| repo.clone(), repo.clone()).await;
     }
 
     const FAMILY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaa";

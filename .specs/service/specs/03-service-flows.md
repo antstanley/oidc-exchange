@@ -234,6 +234,25 @@ still resolve until they expire; while rotation is off, `Superseded` and `Retire
 treated as `Unknown` — refused as `InvalidToken`, no alarm, no family revocation — because
 the switch disables the response along with the rotation.
 
+**Rotation disabled: the second look.** The session can end, or the user can be suspended or
+deleted, while the access token is being signed. With rotation, the swap in step 9 fails if the
+session has ended. Without it nothing is written, so between steps 8 and 10 the flow calls
+`get_user_by_id` and then `get_session_by_refresh_token`:
+
+| Now | Answer | Audit event |
+|---|---|---|
+| the session is gone | `InvalidToken`, as for an unknown token | `ValidationFailed` (debug), no actor |
+| the session is there, the user is not `Active` | `UserSuspended`, as in step 6 | `UserSuspended` (warning, failure) |
+| the session is there, the user is missing | `InvalidToken`, as in step 6 | `ValidationFailed` (debug) |
+| one of the lookups failed | `StoreError` (500) | none |
+
+In each case the access token is dropped and `TokenRefresh` is not recorded. So a sign-out,
+revocation, suspension or deletion that is answered with success before the second look gives the
+refresh the answer of one that arrives afterwards. After a `StoreError`, the client can send the
+same refresh token again. The session row is there for as long as the session lasts, also for a
+session from before rotation. A store that removes the row when it expires can turn a refresh at
+that moment into `InvalidToken`, which an expired token gets anyway.
+
 `RefreshRequest` carries the same client context as exchange; audit events in the flow
 record its `ip_address` and `user_agent`. A suspended user audits `UserSuspended` (warning,
 failure); unknown and expired tokens audit `ValidationFailed` (debug, failure) — below the
@@ -629,6 +648,14 @@ moment: when the redemption stores its session between the two steps that each s
   never consumed makes possession indistinguishable from entitlement for its whole TTL;
   rotation bounds a stolen token to one use and, more importantly, makes a second holder
   visible. `token.refresh_rotation = false` restores reusable tokens.
+- *Without rotation, a refresh looks at the user and the session again.* **Neither alone is
+  enough.** The session shows a sign-out, a revocation, and a suspension or deletion that has
+  revoked the user's sessions, also when the user is active again. But repeating a suspension is
+  answered with success and revokes nothing, while the first one may still be running or may have
+  failed to revoke the sessions. Only the user shows that. The session is read last: one that is
+  gone never comes back, so if it is there, it was also there when the user was read, and a sign-out
+  between the two lookups is seen. Scopes need no second look, because only `oauth_client` sessions
+  have any, and this flow never signs a token for one.
 - *Sign before the swap.* **The access token is signed before `rotate_refresh_token` retires the
   presented generation.** Swapping first retired a token whose replacement the client never
   received when signing failed, so a retry after the grace window, or a second retry inside it,

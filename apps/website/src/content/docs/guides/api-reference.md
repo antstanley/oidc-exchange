@@ -580,9 +580,10 @@ Set `status` to `suspended` to suspend a user, and to `active` to reactivate the
 all of the user's sessions and cancels
 [authorization codes that a client has not redeemed yet](#sessions-that-the-client-has-not-opened-yet).
 The user cannot sign in, refresh, or approve an OAuth client until they are active again. A sign-in
-that is running when you suspend them is refused too, with `403 access_denied`. Reactivating
-does not bring back the old sessions or approvals, so the user has to sign in again. Access tokens
-that were already issued stay valid until they expire.
+that is running when you suspend them is refused too, with `403 access_denied`. So is a refresh, with
+`401 invalid_token` or `403 access_denied`. Reactivating does not bring back the old sessions or
+approvals, so the user has to sign in again. Access tokens that were already issued stay valid until
+they expire.
 
 If suspending a user fails with a `5xx` error or a `408` timeout, or you get no answer, the user may
 be suspended while some sessions or codes are left. Sending the same request again returns `200` but
@@ -601,8 +602,9 @@ Soft-deletes the user (sets status to `Deleted`), revokes all active sessions, a
 authorization codes that a client has not redeemed yet. A deleted user cannot be reactivated. Deleting
 them again fails with `400 invalid_request`.
 
-A sign-in that is running when you delete the user is refused with `403 access_denied`. If
-`registration.mode` is `open`, the person can sign in again, which registers them as a new user.
+A sign-in that is running when you delete the user is refused with `403 access_denied`, and a refresh
+with `401 invalid_token` or `403 access_denied`. If `registration.mode` is `open`, the person can sign
+in again, which registers them as a new user.
 
 ### Claims endpoints
 
