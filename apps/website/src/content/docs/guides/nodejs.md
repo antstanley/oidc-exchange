@@ -123,7 +123,9 @@ app.all("/auth/*", async (c) => {
     responseHeaders.append(name, value);
   }
 
-  return new Response(new Uint8Array(response.body), { status: response.status, headers: responseHeaders });
+  // `Response` refuses any body, even an empty one, with a status such as 204.
+  const responseBody = response.body.length > 0 ? new Uint8Array(response.body) : null;
+  return new Response(responseBody, { status: response.status, headers: responseHeaders });
 });
 
 serve({ fetch: app.fetch, port: 3000 });
@@ -202,7 +204,9 @@ async function handler(request: Request) {
   const responseHeaders = new Headers();
   for (const { name, value } of response.headers) responseHeaders.append(name, value);
 
-  return new Response(new Uint8Array(response.body), { status: response.status, headers: responseHeaders });
+  // `Response` refuses any body, even an empty one, with a status such as 204.
+  const responseBody = response.body.length > 0 ? new Uint8Array(response.body) : null;
+  return new Response(responseBody, { status: response.status, headers: responseHeaders });
 }
 
 export const GET = handler;
@@ -269,7 +273,9 @@ export const handle: Handle = async ({ event, resolve }) => {
   const responseHeaders = new Headers();
   for (const { name, value } of response.headers) responseHeaders.append(name, value);
 
-  return new Response(new Uint8Array(response.body), { status: response.status, headers: responseHeaders });
+  // `Response` refuses any body, even an empty one, with a status such as 204.
+  const responseBody = response.body.length > 0 ? new Uint8Array(response.body) : null;
+  return new Response(responseBody, { status: response.status, headers: responseHeaders });
 };
 ```
 

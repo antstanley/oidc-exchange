@@ -59,7 +59,9 @@ export const handle: Handle = async ({ event, resolve }) => {
     responseHeaders.append(name, value)
   }
 
-  return new Response(new Uint8Array(response.body), {
+  // `Response` refuses any body, even an empty one, with a status such as 204.
+  const responseBody = response.body.length > 0 ? new Uint8Array(response.body) : null
+  return new Response(responseBody, {
     status: response.status,
     headers: responseHeaders,
   })
