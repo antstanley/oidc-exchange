@@ -2,18 +2,24 @@
   "name": "demo-app",
   "private": true,
   "type": "module",
+  "imports": {
+    "#lib/*": "./src/lib/*"
+  },
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",
     "bundle": "bash bundle.sh",
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "preview": "vite preview"
   },
   "devDependencies": {
-    "@sveltejs/adapter-node": "^5.5.7",
-    "@sveltejs/kit": "^2.68.0",
-    "@sveltejs/vite-plugin-svelte": "^7.1.2",
-    "svelte": "^5.56.4",
+    "@sveltejs/adapter-node": "^6.0.6",
+    "@sveltejs/kit": "^3.4.1",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@types/node": "^24.0.0",
+    "svelte": "^5.60.2",
+    "svelte-check": "^4.7.9",
     "typescript": "^6.0.3",
-    "vite": "^8.1.1"
+    "vite": "^8.4.1"
   }
 }

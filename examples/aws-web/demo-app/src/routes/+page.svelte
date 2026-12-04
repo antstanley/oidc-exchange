@@ -1,7 +1,7 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
-  import { exchangeToken } from '$lib/auth';
-  import { loadGoogleSignIn } from '$lib/google';
+  import { exchangeToken } from '#lib/auth.ts';
+  import { loadGoogleSignIn } from '#lib/google.ts';
 
   let { data } = $props();
   let buttonContainer: HTMLElement;

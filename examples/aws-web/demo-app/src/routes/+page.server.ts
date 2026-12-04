@@ -1,6 +1,6 @@
-import { env } from '$env/dynamic/public';
+import { AUTH_ENDPOINT } from '$app/env/private';
+import { PUBLIC_GOOGLE_CLIENT_ID } from '$app/env/public';
 import { error } from '@sveltejs/kit';
-import { AUTH_ENDPOINT } from '$lib/server/auth';
 import type { PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ setHeaders }) => {
@@ -18,7 +18,7 @@ export const load: PageServerLoad = async ({ setHeaders }) => {
   const { nonce } = await response.json();
 
   return {
-    googleClientId: env.PUBLIC_GOOGLE_CLIENT_ID || 'YOUR_GOOGLE_CLIENT_ID',
+    googleClientId: PUBLIC_GOOGLE_CLIENT_ID,
     nonce
   };
 };
