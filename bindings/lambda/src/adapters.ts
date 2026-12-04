@@ -36,6 +36,7 @@ export function fromApiGatewayV1(
     headers: flattenHeaders(event.headers, event.multiValueHeaders),
     body: decodeBody(event.body, event.isBase64Encoded, maxBodyBytes),
     pathIsRaw: false,
+    peerAddress: event.requestContext?.identity?.sourceIp ?? undefined,
   };
 }
 
@@ -50,6 +51,7 @@ export function fromApiGatewayV2(
     headers: flattenV2Headers(event.headers, event.cookies),
     body: decodeBody(event.body, event.isBase64Encoded, maxBodyBytes),
     pathIsRaw: Boolean(event.rawPath),
+    peerAddress: event.requestContext?.http?.sourceIp ?? undefined,
   };
 }
 
@@ -69,6 +71,7 @@ export function fromAlbEvent(
     headers: flattenHeaders(event.headers, event.multiValueHeaders),
     body: decodeBody(event.body, event.isBase64Encoded, maxBodyBytes),
     pathIsRaw: false,
+    // No peerAddress: the event names the client only in a header, which the client can write to.
   };
 }
 

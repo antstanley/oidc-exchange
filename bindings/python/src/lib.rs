@@ -94,6 +94,7 @@ impl OidcExchange {
                     })?,
             },
             location: None,
+            peer_address: None,
         };
         let response = py
             .detach(|| self.inner.handle_blocking(wire))

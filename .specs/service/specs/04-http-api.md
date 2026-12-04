@@ -252,8 +252,8 @@ Applied to the router, outermost first:
    so a timeout response still carries the request id.
 5. **Audit context / client address** (`middleware/audit_context.rs`) — resolves `ClientAddr`.
    Under hyper, `ConnectInfo` supplies a `Peer`; Lambda uses the platform request-context
-   source IP; FFI has no peer and records `Unknown`. When the observed peer is in
-   `server.trusted_proxies`, the `X-Forwarded-For` entry `server.trusted_proxy_hops` from the
+   source IP; an embedded runtime uses the peer address its host passed, or `Unknown` without one.
+   When the observed peer is in `server.trusted_proxies`, the `X-Forwarded-For` entry `server.trusted_proxy_hops` from the
    right is parsed as `Forwarded`. Otherwise the peer remains authoritative. User-Agent and
    `X-Device-Id` values are truncated to 256 characters. The result is an `AuditContext` request
    extension, which the handlers pass into the core requests: new sessions record the address,

@@ -77,6 +77,7 @@ interface HttpRequest {
   headers: { name: string; value: string }[];
   body?: Buffer;
   pathIsRaw: boolean;
+  peerAddress?: string; // IP address that connected to your server; turns on the limits per address
 }
 interface HttpResponse {
   status: number;

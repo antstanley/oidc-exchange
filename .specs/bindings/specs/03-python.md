@@ -64,7 +64,9 @@ empty path counts as `/`. Invalid config raises `RuntimeError` at construction.
   body is read. The body is read in 64 KiB chunks. Standard WSGI merges repeated headers; a server
   that keeps them can pass ordered pairs in `environ["oidc_exchange.headers"]`.
 
-Neither adapter builds a URI, strips a prefix, or collapses a header.
+Neither adapter builds a URI, strips a prefix, or collapses a header. The binding passes no peer
+address to the FFI core, so the per-address rate limits do not apply, and the service never trusts
+`X-Forwarded-For`.
 
 ## Distribution
 

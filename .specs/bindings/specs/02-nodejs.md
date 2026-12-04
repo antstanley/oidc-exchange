@@ -23,6 +23,7 @@ interface HttpRequest  {
   headers: HeaderEntry[]; // ordered; duplicates preserved
   body?: Buffer;
   pathIsRaw: boolean;     // false when the host could only supply a decoded path
+  peerAddress?: string;   // IP address that connected to the host, never taken from a header
 }
 interface HttpResponse { status: number; headers: HeaderEntry[]; body: Buffer }
 interface Limits { maxBodyBytes: number }
@@ -44,6 +45,9 @@ deprecated, warns once per process, and is to be removed after one major release
 
 A malformed HTTP request never throws. It yields an `HttpResponse` with the status the native server
 would return. Only an argument of the wrong type or a response body that cannot be read is an error.
+
+`peerAddress` stands in for the socket peer ([01-ffi-core.md](01-ffi-core.md) → Request flow).
+Without it the per-address rate limits do not apply.
 
 `basePath` overrides `server.base_path` at construction, and an invalid one makes the constructor
 throw. The strip runs in the service, so no path handling happens in JavaScript. `limits()` returns
@@ -76,7 +80,8 @@ at release time. npm installs only the entry matching the host `{os, cpu}`.
 `__tests__/index.test.ts` (vitest) runs against the built addon with inline config (local Ed25519
 key + SQLite). It covers the published body limit, missing config, `/health` through the `Promise`,
 separate path and query, HTTP statuses for malformed requests, duplicate headers, `basePath`
-stripping, validation and isolation between instances, and the deprecated synchronous method.
+stripping, validation and isolation between instances, the per-address limit with and without
+`peerAddress`, and the deprecated synchronous method.
 
 ## Assumptions and open questions
 

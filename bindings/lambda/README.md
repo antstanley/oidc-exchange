@@ -38,6 +38,12 @@ export const handler = createHandler({
 
 `createHandler(options)` returns an `async (event, context) => result` handler. `options` are the same as [`OidcExchange`](https://www.npmjs.com/package/@oidc-exchange/node) (`config` / `configString`) plus an optional `basePath`.
 
+## Rate limits
+
+Behind API Gateway and function URLs, the limits per address under `[rate_limit]` use the source address that AWS reports: by default 60 requests and 10 failed sign-ins a minute. If CloudFront, another proxy or your own backend calls the function, all its users share one address. See [Trusted proxies and rate limiting](https://oidc-exchange.iamstan.dev/guides/configuration/#trusted-proxies-and-rate-limiting) for how to change that, or how to raise or turn off the limits.
+
+Each running copy of the function counts separately, so also limit requests in API Gateway or AWS WAF. A load balancer reports no address, so the limits per address do not apply there.
+
 ## Configuration behaviour change
 
 Handler construction now fails when a `${VAR}` placeholder is unresolved, empty, or malformed

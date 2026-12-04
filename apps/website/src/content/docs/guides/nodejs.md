@@ -35,7 +35,9 @@ const response = await oidc.handleRequest({
 console.log(response.status); // 200
 ```
 
-`handleRequest` returns a Promise and takes the wire request fields `{ method, rawPath, query?, headers, body?, pathIsRaw }`. Keep the still-percent-encoded path separate from the query; the binding owns decoding and configured base-path stripping. Headers are ordered arrays of `{ name, value }` objects.
+`handleRequest` returns a Promise and takes the wire request fields `{ method, rawPath, query?, headers, body?, pathIsRaw, peerAddress? }`. Keep the still-percent-encoded path separate from the query; the binding owns decoding and configured base-path stripping. Headers are ordered arrays of `{ name, value }` objects.
+
+Set `peerAddress` to the IP address that connected to your server, such as `req.socket.remoteAddress`, to turn on the [rate limits per address](/guides/configuration/#trusted-proxies-and-rate-limiting). Never copy it from a request header, because a client can send any value there. If your server is behind a proxy, list the proxy in `server.trusted_proxies`. Otherwise all its clients share one address.
 
 ### Migrating from 0.2
 
@@ -308,6 +310,8 @@ export const handler = createHandler({
 ```
 
 The handler converts Lambda events to HTTP requests and routes them through oidc-exchange. It converts each response to the format expected by Lambda.
+
+Behind API Gateway and function URLs, the [rate limits per address](/guides/configuration/#trusted-proxies-and-rate-limiting) use the source address that AWS reports. Each running copy of the function counts separately, so also limit requests in API Gateway or AWS WAF. A load balancer reports no address, so the limits per address do not apply there.
 
 You can deploy with AWS Serverless Application Model (SAM), AWS Cloud Development Kit (CDK), Serverless Framework, or Terraform.
 

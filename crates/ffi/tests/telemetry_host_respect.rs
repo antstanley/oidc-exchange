@@ -78,6 +78,7 @@ fn host_subscriber_survives_construction_and_captures_the_boundary_warning() {
             body: Vec::new(),
             hints: TransportHints { path_is_raw: true },
             location: None,
+            peer_address: None,
         })
         .expect("the request with a dropped header is still answered");
     assert_eq!(

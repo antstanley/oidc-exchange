@@ -44,6 +44,7 @@ pub struct WireRequest {
     pub body: Vec<u8>,               // already bounded by the host against `limits()`
     pub hints: TransportHints,
     pub location: Option<WireLocation>,  // session location the embedder established itself
+    pub peer_address: Option<String>,    // IP address that connected to the host, as it saw it
 }
 
 pub struct TransportHints {
@@ -81,7 +82,8 @@ pub struct FfiError    { pub code: String, pub message: String }   // impl Error
 `/`, without a trailing slash; anything else is a `CONFIG_ERROR`.
 
 The bindings call `handle_blocking(WireRequest)`, a `#[doc(hidden)]` wrapper that runs `handle` on
-the owned runtime with `block_on`. No binding sets `location`.
+the owned runtime with `block_on`. No binding sets `location`. The Node binding passes
+`peer_address` on from its caller, and Python sets none.
 
 `handle_request(method, path, headers, body)` is a deprecated synchronous shim. It splits `path` on
 the first `?`, marks `path_is_raw: false`, and runs `handle` on the owned runtime. It is to be
@@ -110,6 +112,13 @@ and `BODY_ERROR` when a response body cannot be read.
    first-wins consumers read what the native server reads. A header name or value the
    `http` crate rejects is dropped and counted in a warning, not fatal. A `Content-Length` that is
    not a number, or differs from the body's length, yields `400`; one above the limit yields `413`.
+
+`peer_address` takes the place of the socket peer when the service resolves the client address
+([04-http-api.md](../../service/specs/04-http-api.md) → Middleware stack), so
+`server.trusted_proxies` applies to it. IPv4-mapped IPv6 addresses count as IPv4. A value that is not
+an IP address is logged and treated as absent. With none, the client address is `Unknown` and no
+per-address limit applies. It is not a `ConnectInfo`, so it does not turn on the admin routes'
+lockout.
 
 The router then strips the base path at a path-segment boundary, with `crates/server`'s
 `strip_prefix_at_segment_boundary` — the single implementation. `/authorize` is never mangled by an
@@ -184,6 +193,12 @@ Depends on `crates/server` (router construction), `crates/core`, and `tokio`/`ax
   subscriber. Reusing the server's function keeps one telemetry pipeline for both
   entrypoints and adds no `tracing-subscriber` dependency to `crates/ffi` — the install
   rides the existing server-crate dependency.
+- *The host states the peer address; the service never guesses it.* **`peer_address` comes only from
+  what the host or its platform observed, never from a header.** A client can write any header, and a
+  forged address would give it a fresh rate-limit budget for every request.
+- *A malformed `peer_address` is ignored, not refused.* **The request is served without a
+  per-address limit and a warning is logged.** The value comes from the host, so a client cannot
+  cause it, and the native binary on Lambda treats an unusable platform address the same way.
 
 ### Open questions
 

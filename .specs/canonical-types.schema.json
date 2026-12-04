@@ -79,6 +79,10 @@
         "pathIsRaw": {
           "type": "boolean",
           "default": true
+        },
+        "peerAddress": {
+          "type": "string",
+          "description": "IP address that connected to the host, as the host or its platform observed it; never taken from a header. Absent or not an IP address: the client address is unknown."
         }
       }
     },

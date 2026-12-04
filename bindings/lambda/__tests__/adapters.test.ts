@@ -281,3 +281,46 @@ describe("fromAlbEvent", () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// Peer address
+// ---------------------------------------------------------------------------
+
+describe("peerAddress", () => {
+  const headers = { "x-forwarded-for": "203.0.113.1" };
+
+  it("is the platform's source address for API Gateway and function URLs", () => {
+    const v2 = {
+      version: "2.0",
+      rawPath: "/token",
+      headers,
+      requestContext: { http: { method: "POST", sourceIp: "198.51.100.1" } },
+    } as unknown as APIGatewayProxyEventV2;
+    const v1 = {
+      httpMethod: "POST",
+      path: "/token",
+      headers,
+      requestContext: { identity: { sourceIp: "198.51.100.2" } },
+    } as unknown as APIGatewayProxyEvent;
+
+    expect(fromApiGatewayV2(v2).peerAddress).toBe("198.51.100.1");
+    expect(fromApiGatewayV1(v1).peerAddress).toBe("198.51.100.2");
+  });
+
+  it("is never taken from a header", () => {
+    const v1 = { httpMethod: "POST", path: "/token", headers } as unknown as APIGatewayProxyEvent;
+    const alb = {
+      ...v1,
+      requestContext: { elb: { targetGroupArn: "arn:..." } },
+    } as unknown as ALBEvent;
+
+    expect(fromApiGatewayV1(v1).peerAddress).toBeUndefined();
+    expect(
+      fromApiGatewayV1({
+        ...v1,
+        requestContext: { identity: { sourceIp: null } },
+      } as unknown as APIGatewayProxyEvent).peerAddress,
+    ).toBeUndefined();
+    expect(fromAlbEvent(alb).peerAddress).toBeUndefined();
+  });
+});

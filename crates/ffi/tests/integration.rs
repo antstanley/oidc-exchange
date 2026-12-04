@@ -2,11 +2,8 @@
 
 use std::process::Command;
 
-use oidc_exchange_ffi::OidcExchange;
-#[cfg(feature = "conformance")]
-use oidc_exchange_ffi::{TransportHints, WireRequest};
+use oidc_exchange_ffi::{OidcExchange, TransportHints, WireRequest};
 
-#[cfg(feature = "conformance")]
 fn wire(method: &str, raw_path: &[u8]) -> WireRequest {
     WireRequest {
         method: method.to_string(),
@@ -16,6 +13,7 @@ fn wire(method: &str, raw_path: &[u8]) -> WireRequest {
         body: vec![],
         hints: TransportHints { path_is_raw: true },
         location: None,
+        peer_address: None,
     }
 }
 
@@ -67,13 +65,20 @@ enabled = false
 /// Per-test helper that creates a temp dir with the key and db, returning the
 /// `OidcExchange` instance and the temp dir (so it stays alive for the test).
 fn setup() -> (OidcExchange, tempfile::TempDir) {
+    setup_with(|config| config)
+}
+
+fn setup_with(edit: impl FnOnce(String) -> String) -> (OidcExchange, tempfile::TempDir) {
     let tmp = tempfile::tempdir().expect("failed to create temp dir");
     let key_path = tmp.path().join("test-key.pem");
     let db_path = tmp.path().join("test.db");
 
     setup_test_key(&key_path);
 
-    let config = minimal_config(key_path.to_str().unwrap(), db_path.to_str().unwrap());
+    let config = edit(minimal_config(
+        key_path.to_str().unwrap(),
+        db_path.to_str().unwrap(),
+    ));
 
     let exchange = OidcExchange::new(&config).expect("failed to create OidcExchange");
     (exchange, tmp)
@@ -322,4 +327,87 @@ fn deprecated_shim_splits_only_first_query_delimiter() {
         .handle_request("GET", "/health?first=1?second=2", vec![], vec![])
         .expect("legacy shim must remain compatible");
     assert_eq!(response.status, 200);
+}
+
+/// Sends a request with the given peer address and `X-Forwarded-For` header, and returns its status.
+fn status_from(
+    exchange: &OidcExchange,
+    path: &str,
+    peer_address: Option<&str>,
+    forwarded_for: Option<&str>,
+) -> u16 {
+    let mut request = wire("POST", path.as_bytes());
+    request.peer_address = peer_address.map(str::to_owned);
+    request.headers = forwarded_for
+        .map(|value| ("x-forwarded-for".to_owned(), value.to_owned()))
+        .into_iter()
+        .collect();
+    exchange.handle_blocking(request).expect("routes").status
+}
+
+#[test]
+fn a_spent_budget_refuses_only_the_peer_address_that_spent_it() {
+    let (exchange, _tmp) = setup_with(|config| config + "[rate_limit]\nper_ip = 2\n");
+    let post = |peer, forwarded| status_from(&exchange, "/token", peer, forwarded);
+
+    // An untrusted peer cannot move to another budget with a forwarding header.
+    assert_ne!(post(Some("198.51.100.1"), Some("203.0.113.1")), 429);
+    assert_ne!(post(Some("198.51.100.1"), Some("203.0.113.2")), 429);
+    assert_eq!(post(Some("198.51.100.1"), Some("203.0.113.3")), 429);
+
+    assert_ne!(post(Some("198.51.100.2"), None), 429);
+    assert_ne!(post(Some("2001:db8::1"), None), 429);
+}
+
+#[test]
+fn an_absent_or_malformed_peer_address_is_never_limited() {
+    let (exchange, _tmp) = setup_with(|config| config + "[rate_limit]\nper_ip = 1\n");
+    for peer in [
+        None,
+        Some(""),
+        Some("test-invoke-source-ip"),
+        Some("198.51.100.1:443"),
+        Some("198.51.100.1, 198.51.100.2"),
+    ] {
+        for _ in 0..3 {
+            let status = status_from(&exchange, "/token", peer, Some("203.0.113.1"));
+            assert_eq!(status, 400, "{peer:?} must reach the token handler");
+        }
+    }
+}
+
+#[test]
+fn a_trusted_peer_is_limited_by_the_address_it_forwards() {
+    let (exchange, _tmp) = setup_with(|config| {
+        config.replace(
+            "role = \"exchange\"",
+            "role = \"exchange\"\ntrusted_proxies = [\"192.0.2.0/24\"]\ntrusted_proxy_hops = 2",
+        ) + "[rate_limit]\nper_ip = 1\n"
+    });
+    // API Gateway behind CloudFront: the peer is the edge server, and API Gateway adds that same
+    // address after the viewer's. The viewer wrote the first entry.
+    let post = |peer, viewer| {
+        let forwarded = format!("203.0.113.99, {viewer}, 192.0.2.7");
+        status_from(&exchange, "/token", Some(peer), Some(&forwarded))
+    };
+
+    assert_ne!(post("192.0.2.7", "198.51.100.1"), 429);
+    assert_ne!(post("192.0.2.7", "198.51.100.2"), 429);
+    assert_eq!(post("192.0.2.8", "198.51.100.1"), 429);
+    // The IPv4-mapped form that Node reports for a dual-stack socket is the same peer.
+    assert_eq!(post("::ffff:192.0.2.7", "198.51.100.2"), 429);
+}
+
+/// The startup warning in `Routers::single_plane` says this lockout is inactive here.
+#[test]
+fn a_peer_address_does_not_turn_on_the_admin_lockout() {
+    let (exchange, _tmp) = setup_with(|config| {
+        config.replace("role = \"exchange\"", "role = \"admin\"")
+            + "[internal_api]\nenabled = true\nauth_methods = [\"shared_secret\"]\n\
+               shared_secret = \"correct-horse-battery-staple-0123456789\"\nmax_auth_failures = 1\n"
+    });
+    for _ in 0..3 {
+        let status = status_from(&exchange, "/internal/users", Some("198.51.100.1"), None);
+        assert_eq!(status, 401);
+    }
 }
