@@ -59,6 +59,8 @@ Repeat the second copy whenever you change `config/oidc-exchange.toml`, or the d
 
 ## Build the Demo App
 
+From the repository root:
+
 ```bash
 cd examples/aws-web/demo-app
 npm install
@@ -68,6 +70,8 @@ bash bundle.sh
 This produces a `dist/svelteKit/` directory containing the server-side rendered SvelteKit app ready for Lambda deployment.
 
 ## Deploy
+
+From the repository root:
 
 ```bash
 cd examples/aws-web/infra
@@ -107,21 +111,34 @@ This example swaps keys in a single deploy and accepts that short interruption. 
 4. On success, you are redirected to the `/authenticated` page showing your token claims
 5. Click **Sign Out** to clear session cookies
 
+The demo app calls the auth service from its own Lambda function, so all visitors share one rate limit. Each page view and each sign-in uses one of the 60 requests per minute that the service allows by default. Past that, the page shows "Could not start sign-in" for up to a minute. If you expect more traffic, raise `per_ip` under `[rate_limit]` in `config/oidc-exchange.toml`.
+
 ## Cleanup
+
+From the repository root:
 
 ```bash
 cd examples/aws-web/infra
 npx cdk destroy
 ```
 
-This removes all AWS resources created by the stack (DynamoDB table, KMS key, Lambdas, API Gateway, SQS audit queue).
+This removes the DynamoDB table, Lambdas, API Gateway, and SQS audit queue. KMS deletes the signing key after a 30-day waiting period. The resources that `cdk bootstrap` created stay, because other CDK apps in the same account and region may use them.
 
 ## Local Development
 
 To run the example locally without deploying to AWS:
 
-1. Start oidc-exchange locally (see the main project README for configuration)
-2. Run the SvelteKit dev server:
+1. Start oidc-exchange locally (see the main project README for configuration). The demo app also needs these two settings, or its page fails to load. Add them to the `[server]` and `[grants]` sections of that configuration:
+
+```toml
+[server]
+base_path = "/auth"
+
+[grants]
+id_token = true
+```
+
+2. From the repository root, run the SvelteKit dev server:
 
 ```bash
 cd examples/aws-web/demo-app

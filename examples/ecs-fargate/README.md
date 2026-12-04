@@ -34,6 +34,12 @@ provides asymmetric signing keys for JWTs, and SQS captures audit events.
 
 ## Quick Start
 
+If you already run this example with the older P-256 key, follow
+[Upgrading an existing stack](#upgrading-an-existing-stack) instead. Step 3 below would overwrite
+the image tag your running tasks use.
+
+From the repository root:
+
 1. **Configure Terraform variables**:
 
    ```bash
@@ -59,7 +65,7 @@ provides asymmetric signing keys for JWTs, and SQS captures audit events.
 
    ```bash
    ECR_URL=$(terraform output -raw ecr_repository_url)
-   docker build --platform linux/amd64 -t "${ECR_URL}:latest" ..
+   docker build --pull --platform linux/amd64 -t "${ECR_URL}:latest" ..
    aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin "${ECR_URL%%/*}"
    docker push "${ECR_URL}:latest"
    ```
@@ -71,9 +77,6 @@ provides asymmetric signing keys for JWTs, and SQS captures audit events.
    ```bash
    terraform plan && terraform apply
    ```
-
-   If you are upgrading an existing stack that uses the older P-256 key, follow
-   [Upgrading an existing stack](#upgrading-an-existing-stack) instead.
 
 5. **Test the deployment**:
 
@@ -87,7 +90,7 @@ provides asymmetric signing keys for JWTs, and SQS captures audit events.
 
 This example switched its signing key from P-256 to P-384. Terraform supplies the KMS key ARN to your ECS tasks, while `algorithm` and `kid` come from `config/fargate.toml` inside your Docker image. Both must change together in the same task definition. If a container runs with a mismatched config and key, it will still start and pass health checks, but every request that needs to sign a token will fail.
 
-1. Build a new Docker image with the updated `config/fargate.toml` and push it under a **new tag** (for example, `oidc-exchange:p384`). Do not overwrite the tag currently used by running tasks—if ECS restarts a task before step 3, it would pull the new config while the old P-256 key is still active.
+1. Build a new Docker image with the updated `config/fargate.toml` and push it under a **new tag** (for example, `oidc-exchange:p384`). Do not overwrite the tag currently used by running tasks—if ECS restarts a task before step 3, it would pull the new config while the old P-256 key is still active. Use the commands in step 3 of the [Quick Start](#quick-start), with `:p384` in place of `:latest`.
 2. Update `container_image` in `terraform.tfvars` to the new tag.
 3. Run `terraform apply`. Terraform replaces the KMS key, registers a new task definition pointing to the new image and new key ARN, and rolls out the ECS service.
 4. Sign in again and check that the new access token's header contains `"alg":"ES384"` and `"kid":"prod-2"`.
@@ -109,7 +112,7 @@ terraform destroy
 
 This removes the example's AWS resources, with two delays:
 
-- **Secrets:** Secrets Manager keeps the two Google secrets for 30 days. Deploying the example again within that time fails because their names are still taken. To free the names now, run `aws secretsmanager delete-secret --force-delete-without-recovery --secret-id <name>` for `oidc-exchange/google-client-id` and `oidc-exchange/google-client-secret`.
+- **Secrets:** Secrets Manager keeps the two Google secrets for 30 days. Deploying the example again within that time fails because their names are still taken. To free the names now, run `aws secretsmanager delete-secret --region us-east-1 --force-delete-without-recovery --secret-id <name>` for `oidc-exchange/google-client-id` and `oidc-exchange/google-client-secret`. Use the region you deployed to: in any other region, the command can succeed without deleting anything.
 - **Signing key:** KMS deletes the key after a 30-day waiting period.
 
 ## Further Reading

@@ -8,8 +8,11 @@ export const load: PageServerLoad = async ({ setHeaders }) => {
   // nonce once, and only for a few minutes, so the page must not be cached.
   setHeaders({ 'cache-control': 'no-store' });
 
-  const response = await fetch(`${AUTH_ENDPOINT}/nonce`, { method: 'POST' });
-  if (!response.ok) {
+  const response = await fetch(`${AUTH_ENDPOINT}/nonce`, { method: 'POST' }).catch((cause) => {
+    console.error('Could not reach the auth service', cause);
+    return null;
+  });
+  if (!response?.ok) {
     error(502, 'Could not start sign-in. Try again in a moment.');
   }
   const { nonce } = await response.json();
