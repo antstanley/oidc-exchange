@@ -146,6 +146,8 @@ const oidc = new OidcExchange({
 });
 const app = Fastify();
 
+// Without this, Fastify parses JSON and plain text itself and the service gets no body.
+app.removeAllContentTypeParsers();
 app.addContentTypeParser("*", { parseAs: "buffer" }, (_req, body, done) => {
   done(null, body);
 });
