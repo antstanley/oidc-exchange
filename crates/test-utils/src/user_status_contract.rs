@@ -1,42 +1,52 @@
-//! Overlapping status changes of one user, run through the real service
-//! against any store.
+//! A status change that overlaps another one or a sign-in of the same user, run
+//! through the real service against any store.
 //!
-//! The service reads the user, and then the store reads them again and writes
-//! the new status. These tests run another request to its end between the two
-//! reads. [`Overlap`] makes that happen every time.
+//! A status change reads the user, and then the store reads them again and
+//! writes the new status. A sign-in finds or registers the user, and then
+//! stores a session. These tests run another request to its end in between.
+//! [`Overlap`] makes that happen every time.
 
 use std::future::Future;
 use std::pin::Pin;
 
 use oidc_exchange_core::config::Config;
-use oidc_exchange_core::domain::{ClientAddr, OperatorAuthMechanism, OperatorPrincipal};
+use oidc_exchange_core::domain::{
+    ClientAddr, OperatorAuthMechanism, OperatorPrincipal, TokenResponse,
+};
 use oidc_exchange_core::service::exchange::{ExchangeCredential, ExchangeRequest};
 use oidc_exchange_core::service::AppService;
 
 use super::*;
 
-const PROVIDER: &str = "mock";
+/// The identity provider that the users of these tests sign in with.
+pub const PROVIDER: &str = "mock";
 
 /// How often two requests meet inside the store.
 const ROUNDS: u64 = 10;
 
 type Request = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// A user store that runs the request in `meanwhile` inside the next
-/// `get_user_by_id`, after reading the user and before returning them.
+/// A user store that runs the request in `meanwhile` inside the next call that
+/// finds or creates a user, after it has done so and before it returns them.
 struct Overlap<U> {
     users: Arc<U>,
     meanwhile: Arc<Mutex<Option<Request>>>,
+}
+
+impl<U> Overlap<U> {
+    async fn run_meanwhile(&self) {
+        let meanwhile = self.meanwhile.lock().await.take();
+        if let Some(request) = meanwhile {
+            request.await;
+        }
+    }
 }
 
 #[async_trait]
 impl<U: UserRepository> UserRepository for Overlap<U> {
     async fn get_user_by_id(&self, user_id: &str) -> Result<Option<User>> {
         let user = self.users.get_user_by_id(user_id).await?;
-        let meanwhile = self.meanwhile.lock().await.take();
-        if let Some(request) = meanwhile {
-            request.await;
-        }
+        self.run_meanwhile().await;
         Ok(user)
     }
 
@@ -45,13 +55,20 @@ impl<U: UserRepository> UserRepository for Overlap<U> {
         external_id: &str,
         provider: &str,
     ) -> Result<Option<User>> {
-        self.users
+        let user = self
+            .users
             .get_user_by_external_id(external_id, provider)
-            .await
+            .await?;
+        if user.is_some() {
+            self.run_meanwhile().await;
+        }
+        Ok(user)
     }
 
     async fn create_user(&self, user: &NewUser) -> Result<User> {
-        self.users.create_user(user).await
+        let user = self.users.create_user(user).await?;
+        self.run_meanwhile().await;
+        Ok(user)
     }
 
     async fn update_user(&self, user_id: &str, patch: &UserPatch) -> Result<User> {
@@ -110,7 +127,9 @@ impl<U: UserRepository + 'static> Fixture<U> {
     /// Sign `subject` in, which registers them if they are new, and return the
     /// user's id.
     async fn sign_in(&self, subject: &str) -> String {
-        sign_in(&self.service, &self.provider, subject).await;
+        sign_in(&self.service, &self.provider, subject)
+            .await
+            .expect("sign in");
         self.user_of(subject).await.expect("signed in").id
     }
 
@@ -164,7 +183,11 @@ async fn set_status(service: &AppService, user_id: &str, status: UserStatus) -> 
         .await
 }
 
-async fn sign_in(service: &AppService, provider: &MockIdentityProvider, subject: &str) {
+async fn sign_in(
+    service: &AppService,
+    provider: &MockIdentityProvider,
+    subject: &str,
+) -> Result<TokenResponse> {
     let mut claims = MockIdentityProvider::default_claims();
     claims.subject = subject.to_string();
     provider.set_claims(claims).await;
@@ -182,7 +205,6 @@ async fn sign_in(service: &AppService, provider: &MockIdentityProvider, subject:
             location: None,
         })
         .await
-        .expect("sign in");
 }
 
 /// A user is deleted, and may have signed up again, while an earlier
@@ -214,7 +236,9 @@ pub async fn assert_overlapped_deletion_is_final(
                         .await
                         .expect("delete");
                     if signs_up_again {
-                        sign_in(&service, &provider, &subject).await;
+                        sign_in(&service, &provider, &subject)
+                            .await
+                            .expect("sign up again");
                     }
                 }
             };
@@ -281,7 +305,9 @@ pub async fn assert_overlapped_suspension_revokes_sessions(
             set_status(&service, &user_id, UserStatus::Active)
                 .await
                 .expect("reactivate");
-            sign_in(&service, &provider, "suspended-twice").await;
+            sign_in(&service, &provider, "suspended-twice")
+                .await
+                .expect("sign in");
             let sessions = service.admin_list_user_sessions(&user_id).await;
             assert_eq!(sessions.expect("list").expect("user exists").len(), 1);
         }
@@ -296,4 +322,122 @@ pub async fn assert_overlapped_suspension_revokes_sessions(
     let sessions = f.service.admin_list_user_sessions(&user_id).await;
     let sessions = sessions.expect("list sessions").expect("user exists");
     assert!(sessions.is_empty(), "a session survived: {sessions:?}");
+}
+
+/// A user is suspended or deleted while they are signing in, after the service
+/// has found or registered them. The suspension or deletion is over before the
+/// session is stored, so it cannot revoke it. The sign-in is refused and leaves
+/// no session. If the user is active again by then, the sign-in succeeds, like
+/// one that arrives after the reactivation.
+pub async fn assert_overlapped_sign_in_is_refused(
+    users: impl UserRepository + 'static,
+    sessions: impl SessionRepository + 'static,
+) {
+    let f = Fixture::new(users, sessions);
+    for registered in [true, false] {
+        for end in [
+            UserStatus::Suspended,
+            UserStatus::Deleted,
+            UserStatus::Active,
+        ] {
+            let case = format!("registered: {registered}, then {end:?}");
+            let subject = format!("overtaken-{registered}-{end:?}");
+            if registered {
+                f.sign_in(&subject).await;
+            }
+            let status_change = {
+                let (service, users) = (f.service.clone(), f.users.clone());
+                let (subject, end) = (subject.clone(), end.clone());
+                async move {
+                    let user = users.get_user_by_external_id(&subject, PROVIDER).await;
+                    let user_id = user.expect("read").expect("registered").id;
+                    if end == UserStatus::Active {
+                        set_status(&service, &user_id, UserStatus::Suspended)
+                            .await
+                            .expect("suspend");
+                    }
+                    set_status(&service, &user_id, end)
+                        .await
+                        .expect("set the status");
+                }
+            };
+            *f.meanwhile.lock().await = Some(Box::pin(status_change));
+            let signed_in = sign_in(&f.service, &f.provider, &subject).await;
+            assert!(f.meanwhile.lock().await.is_none(), "nothing overlapped");
+            match end {
+                UserStatus::Suspended => assert!(
+                    matches!(signed_in, Err(Error::UserSuspended { .. })),
+                    "{case}: {signed_in:?}"
+                ),
+                UserStatus::Deleted => assert!(
+                    matches!(signed_in, Err(Error::AccessDenied { .. })),
+                    "{case}: {signed_in:?}"
+                ),
+                UserStatus::Active => {
+                    signed_in.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                }
+            }
+            if end != UserStatus::Deleted {
+                let user_id = f.user_of(&subject).await.expect("not deleted").id;
+                let live = f.service.admin_list_user_sessions(&user_id).await;
+                assert_eq!(
+                    live.expect("list").expect("not deleted").len(),
+                    usize::from(end == UserStatus::Active),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    // The same without a fixed order. Both requests may be removing the session
+    // at once, and that must not make either of them fail.
+    for round in 0..ROUNDS {
+        let subject = format!("overtaken-at-once-{round}");
+        let user_id = f.sign_in(&subject).await;
+        let (signed_in, suspended) = tokio::join!(
+            sign_in(&f.service, &f.provider, &subject),
+            set_status(&f.service, &user_id, UserStatus::Suspended),
+        );
+        suspended.expect("suspend");
+        assert!(
+            matches!(signed_in, Ok(_) | Err(Error::UserSuspended { .. })),
+            "{signed_in:?}"
+        );
+        let live = f.service.admin_list_user_sessions(&user_id).await;
+        assert!(live.expect("list").expect("not deleted").is_empty());
+    }
+
+    // A deleted user's sessions cannot be listed. The two that are left belong
+    // to the users who were reactivated.
+    let stats = f.service.admin_stats().await.expect("stats");
+    assert_eq!(stats.sessions.active, 2);
+}
+
+/// A suspension has written the status when the sign-in looks again, but has not
+/// revoked the sessions yet. The sign-in is refused and removes its own session.
+/// If `sessions` is slow to do that, the suspension can be faster.
+pub async fn assert_sign_in_is_refused_after_the_status_write(
+    users: impl UserRepository + 'static,
+    sessions: impl SessionRepository + 'static,
+    subject: &str,
+) {
+    let f = Fixture::new(users, sessions);
+    let user_id = f.sign_in(subject).await;
+    let status_write = {
+        let (users, user_id) = (f.users.clone(), user_id.clone());
+        async move {
+            users
+                .update_user(&user_id, &status_patch(UserStatus::Suspended))
+                .await
+                .expect("suspend");
+        }
+    };
+    *f.meanwhile.lock().await = Some(Box::pin(status_write));
+    let signed_in = sign_in(&f.service, &f.provider, subject).await;
+    assert!(
+        matches!(signed_in, Err(Error::UserSuspended { .. })),
+        "{signed_in:?}"
+    );
+    let live = f.service.admin_list_user_sessions(&user_id).await;
+    assert!(live.expect("list").expect("not deleted").is_empty());
 }

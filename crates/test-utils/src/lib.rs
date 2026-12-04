@@ -73,6 +73,8 @@ pub struct MockRepository {
     session_lookup_fail_mode: Arc<Mutex<bool>>,
     /// See [`Self::set_code_list_fail_mode`].
     code_list_fail_mode: Arc<AtomicBool>,
+    /// See [`Self::set_user_lookup_fail_mode`].
+    user_lookup_fail_mode: Arc<AtomicBool>,
     /// See [`Self::set_step_mode`].
     step_mode: Arc<AtomicBool>,
     /// How long a retirement record stays readable after its rotation:
@@ -97,6 +99,7 @@ impl MockRepository {
             session_fail_mode: Arc::new(Mutex::new(false)),
             session_lookup_fail_mode: Arc::new(Mutex::new(false)),
             code_list_fail_mode: Arc::new(AtomicBool::new(false)),
+            user_lookup_fail_mode: Arc::new(AtomicBool::new(false)),
             step_mode: Arc::new(AtomicBool::new(false)),
             reuse_retention_secs: Self::default_reuse_retention_secs(),
         }
@@ -231,6 +234,11 @@ impl MockRepository {
     pub fn set_code_list_fail_mode(&self, fail: bool) {
         self.code_list_fail_mode.store(fail, Ordering::SeqCst);
     }
+
+    /// Toggle whether `get_user_by_id` fails with `Error::StoreError`.
+    pub fn set_user_lookup_fail_mode(&self, fail: bool) {
+        self.user_lookup_fail_mode.store(fail, Ordering::SeqCst);
+    }
 }
 
 impl MockRepository {
@@ -268,6 +276,11 @@ impl Default for MockRepository {
 impl UserRepository for MockRepository {
     async fn get_user_by_id(&self, user_id: &str) -> Result<Option<User>> {
         let state = self.locked().await;
+        if self.user_lookup_fail_mode.load(Ordering::SeqCst) {
+            return Err(Error::StoreError {
+                detail: "mock user store failure".into(),
+            });
+        }
         Ok(state.users.get(user_id).cloned())
     }
 
@@ -2272,6 +2285,12 @@ mod tests {
         let repo = MockRepository::new();
         user_status_contract::assert_overlapped_suspension_revokes_sessions(repo.clone(), repo)
             .await;
+    }
+
+    #[tokio::test]
+    async fn overlapped_sign_in_is_refused() {
+        let repo = MockRepository::new();
+        user_status_contract::assert_overlapped_sign_in_is_refused(repo.clone(), repo).await;
     }
 
     const FAMILY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaa";

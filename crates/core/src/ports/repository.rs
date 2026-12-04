@@ -19,6 +19,10 @@ pub const AUTH_CODE_LOOKBACK_MAX: SignedDuration = SignedDuration::from_hours(1)
 
 #[async_trait]
 pub trait UserRepository: Send + Sync {
+    /// The user as of the most recent write, by any instance. The service looks
+    /// at the user after it has stored a session or an authorization code. A
+    /// stale answer would let either outlive a suspension, and refuse a user
+    /// who has just registered.
     async fn get_user_by_id(&self, user_id: &str) -> Result<Option<User>>;
     async fn get_user_by_external_id(
         &self,
