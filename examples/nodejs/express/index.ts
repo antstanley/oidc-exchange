@@ -32,9 +32,19 @@ app.all("/auth/*", (req, res) => {
       headers,
       body,
       pathIsRaw: true,
+      // The address that connected, for the per-address rate limits. Not `req.ip`, which reads
+      // X-Forwarded-For once `trust proxy` is set: list your proxies in `server.trusted_proxies`
+      // instead, and the service reads that header itself.
+      peerAddress: req.socket.remoteAddress,
     });
+    // `setHeader` keeps only the last of two headers with the same name, so pass each name once
+    // with all its values. Not `res.append`, which adds a charset to `content-type`.
+    const responseHeaders = new Map<string, string[]>();
     for (const { name, value } of response.headers) {
-      res.setHeader(name, value);
+      responseHeaders.set(name, [...(responseHeaders.get(name) ?? []), value]);
+    }
+    for (const [name, values] of responseHeaders) {
+      res.setHeader(name, values);
     }
     res.status(response.status).end(response.body);
   });
