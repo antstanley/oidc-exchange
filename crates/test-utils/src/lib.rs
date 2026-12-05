@@ -1087,6 +1087,9 @@ pub struct MockKeyManager {
     /// missing signing permission. Shared by every clone, so a test can end
     /// the outage while the service owns the other handle.
     sign_fail_mode: Arc<Mutex<bool>>,
+    /// When set, `verify` returns `Err(KeyError)`: models a key store that
+    /// cannot be reached while a signature is checked.
+    verify_fail_mode: Arc<Mutex<bool>>,
 }
 
 impl MockKeyManager {
@@ -1096,7 +1099,13 @@ impl MockKeyManager {
         Self {
             signing_key,
             sign_fail_mode: Arc::new(Mutex::new(false)),
+            verify_fail_mode: Arc::new(Mutex::new(false)),
         }
+    }
+
+    /// Make every later `verify` call fail (`true`) or work again (`false`).
+    pub async fn set_verify_fail_mode(&self, fail: bool) {
+        *self.verify_fail_mode.lock().await = fail;
     }
 
     /// Make every later `sign` call fail (`true`) or succeed again (`false`).
@@ -1147,13 +1156,15 @@ impl KeyManager for MockKeyManager {
 
     async fn verify(&self, payload: &[u8], signature: &[u8]) -> Result<bool> {
         use ed25519_dalek::{Signature, Verifier};
-        let sig_bytes: [u8; 64] = signature.try_into().map_err(|_| Error::KeyError {
-            detail: format!(
-                "invalid Ed25519 signature length: expected 64, got {}",
-                signature.len()
-            ),
-        })?;
-        let sig = Signature::from_bytes(&sig_bytes);
+        if *self.verify_fail_mode.lock().await {
+            return Err(Error::KeyError {
+                detail: "mock key store unreachable".to_string(),
+            });
+        }
+        // Like `LocalKeyManager`: a signature of the wrong length does not verify.
+        let Ok(sig) = Signature::from_slice(signature) else {
+            return Ok(false);
+        };
         Ok(self
             .signing_key
             .verifying_key()

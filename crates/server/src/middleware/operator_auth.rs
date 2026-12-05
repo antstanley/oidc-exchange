@@ -203,7 +203,9 @@ impl OperatorTokenAuthenticator {
     /// Verify the signature over the signing input with the published key
     /// `kid` names, or with the signing key when it names none. Returns `None`
     /// on malformed signature or infrastructure failure — both are simply "not
-    /// verified".
+    /// verified". An infrastructure failure is logged: a malformed or foreign
+    /// signature is `Ok(false)` on every key manager, so only a failing key
+    /// store reaches the log, not every bad token.
     async fn verify_signature(
         &self,
         published_kid: Option<&str>,
@@ -220,7 +222,16 @@ impl OperatorTokenAuthenticator {
             }
             None => self.keys.verify(payload, signature).await,
         };
-        verified.ok()?.then_some(())
+        match verified {
+            Ok(verified) => verified.then_some(()),
+            Err(error) => {
+                tracing::error!(
+                    error = %error,
+                    "could not verify an operator token: the key manager failed"
+                );
+                None
+            }
+        }
     }
 }
 
@@ -676,6 +687,77 @@ mod tests {
             "exp": now + 600,
             "role": "admin",
         })
+    }
+
+    /// Collects the error-level events emitted while it is the default
+    /// subscriber, as `field=value` text.
+    struct ErrorCapture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            if *event.metadata().level() == tracing::Level::ERROR {
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0);
+            }
+        }
+    }
+
+    /// A key store that fails while a token's signature is checked refuses the
+    /// token like a bad signature, and logs the failure, so that an operator
+    /// can tell an outage from bad tokens. A malformed signature logs nothing.
+    #[tokio::test]
+    async fn a_key_store_failure_is_refused_and_logged() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let keys = MockKeyManager::new();
+        let auth = OperatorTokenAuthenticator::new(
+            Box::new(keys.clone()),
+            "https://auth.example.com".to_string(),
+            "internal".to_string(),
+            "role".to_string(),
+            "admin".to_string(),
+        );
+        let token = mint_token(&keys, valid_claims(now_unix_secs())).await;
+        let (signed, _) = token.rsplit_once('.').unwrap();
+        let malformed = format!("{signed}.{}", b64(b"short"));
+        let empty = headers(&[]);
+
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(ErrorCapture(errors.clone()));
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let refused = auth.authenticate(&input(Some(&malformed), &empty)).await;
+        assert_eq!(refused, Err(OperatorAuthFailureReason::InvalidCredential));
+        assert!(
+            errors.lock().unwrap().is_empty(),
+            "{:?}",
+            errors.lock().unwrap()
+        );
+
+        keys.set_verify_fail_mode(true).await;
+        let refused = auth.authenticate(&input(Some(&token), &empty)).await;
+        assert_eq!(refused, Err(OperatorAuthFailureReason::InvalidCredential));
+        let logged = errors.lock().unwrap().clone();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(
+            logged[0].contains("mock key store unreachable"),
+            "{logged:?}"
+        );
     }
 
     /// A fully valid token authenticates to its `sub` under the operator-token

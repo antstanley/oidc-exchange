@@ -109,13 +109,11 @@ impl KeyManager for LocalKeyManager {
         match &self.signing_key {
             LocalSigningKey::Ed25519(key) => {
                 use ed25519_dalek::{Signature, Verifier};
-                let sig_bytes: [u8; 64] = signature.try_into().map_err(|_| Error::KeyError {
-                    detail: format!(
-                        "invalid Ed25519 signature length: expected 64, got {}",
-                        signature.len()
-                    ),
-                })?;
-                let sig = Signature::from_bytes(&sig_bytes);
+                // A signature of the wrong length does not verify; it says
+                // nothing about the key.
+                let Ok(sig) = Signature::from_slice(signature) else {
+                    return Ok(false);
+                };
                 Ok(key.verifying_key().verify(payload, &sig).is_ok())
             }
             LocalSigningKey::P384(key) => {
@@ -345,6 +343,23 @@ mod tests {
         assert!(!manager.verify(b"tampered", &signature).await.unwrap());
         assert!(!manager.verify(b"payload", &signature[1..]).await.unwrap());
         assert!(!manager.verify(b"payload", &[]).await.unwrap());
+    }
+
+    /// A signature of the wrong length is a signature that does not verify,
+    /// not a key error, as for ES384.
+    #[tokio::test]
+    async fn ed25519_verify_rejects_tampering_and_malformed_signatures() {
+        let pem = SigningKey::generate(&mut rand::rng())
+            .to_pkcs8_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF)
+            .unwrap();
+        let manager = LocalKeyManager::from_pem(pem.as_bytes(), "EdDSA", "k").unwrap();
+        let signature = manager.sign(b"payload").await.unwrap();
+        assert!(manager.verify(b"payload", &signature).await.unwrap());
+        assert!(!manager.verify(b"tampered", &signature).await.unwrap());
+        for malformed in [&signature[1..], &[][..], &[0u8; 65][..]] {
+            let verified = manager.verify(b"payload", malformed).await;
+            assert!(matches!(verified, Ok(false)), "{verified:?}");
+        }
     }
 
     #[test]
