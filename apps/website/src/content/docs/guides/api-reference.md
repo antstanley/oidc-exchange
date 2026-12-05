@@ -19,7 +19,7 @@ oidc-exchange provides public endpoints for token operations and internal endpoi
 | GET | `/authorize` | OAuth 2.1 authorization request (only when `oauth21.enabled = true`) |
 | GET | `/callback` | Upstream provider callback for OAuth 2.1 authorization (only when `oauth21.enabled = true`) |
 
-The three OAuth 2.1 routes are not mounted, and return `404`, unless the [OAuth 2.1 Authorization Server](/guides/configuration/#oauth-21-authorization-server) is enabled. Like `/token`, `/revoke` and `/nonce`, they count towards the [limits per address](/guides/configuration/#trusted-proxies-and-rate-limiting). `/keys`, `/health` and the discovery documents are not limited.
+The three OAuth 2.1 routes are not mounted, and return `404`, unless the [OAuth 2.1 Authorization Server](/guides/configuration/#oauth-21-authorization-server) is enabled. Like `/token`, `/revoke` and `/nonce`, they count towards the [limits per address](/guides/configuration/#trusted-proxies-and-rate-limiting). `/keys`, `/health` and the discovery documents have no limits per address.
 
 ### POST /token (authorization code exchange)
 

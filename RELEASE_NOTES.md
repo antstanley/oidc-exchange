@@ -11,9 +11,11 @@ adds P-384 (`ES384`) for local keys. Most of the rest fixes races between sign-i
 sign-outs and status changes that could leave a session live, or end one that should have stayed.
 
 Read **Before you upgrade** first. Three changes can refuse requests that 0.7.0 accepted: the
-failed sign-in limit, the per-address limits on Lambda, and DynamoDB actions that the 0.7.0 IAM
-policies left out. If you maintain your own store or key manager, read **Changes for custom
-adapters**, because the session store port changed.
+failed sign-in limit, which also caps how many requests one address can run at once, the
+per-address limits on Lambda, and DynamoDB actions that the 0.7.0 IAM policies left out. Behind a
+reverse proxy, the client address is now worked out differently. If you maintain your own store,
+key manager or rate limiter, read **Changes for custom adapters**, because the session store port
+changed.
 
 ### Before you upgrade
 
@@ -48,6 +50,25 @@ adapters**, because the session store port changed.
   they share its address: raise `per_ip_failures`, or set it to `0` for the old behaviour. Behind
   nginx or another reverse proxy, list it in `server.trusted_proxies`, or every client shares its
   address. The Linux and container guides now show this.
+- **The same limit caps requests running at once.** A request to one of those routes holds a unit
+  of `per_ip_failures` while it runs, so that requests sent together cannot fail more often than
+  the limit allows. One address can therefore run at most `per_ip_failures` (10) of them at the
+  same moment, fewer if failures were already counted in the window: at default settings the 11th
+  gets `429 slow_down` with `Retry-After: 1`, even if it is valid, and is not counted as a failure.
+  If your backend sends more requests than that in parallel from one address, raise
+  `per_ip_failures`.
+- **Behind a reverse proxy, check `trusted_proxy_hops`.** When the connecting address is in
+  `server.trusted_proxies`, the service now reads every `X-Forwarded-For` line in order and takes
+  the `trusted_proxy_hops`-th entry from the right-hand end, the part your proxies wrote, and reads
+  nothing to the left of it. 0.7.0 read only the first 1,024 characters of the first line, so a
+  client could choose the address it was limited and recorded under, and a header of more than 16
+  entries fell back to the proxy's address. Also, an IPv4-mapped peer such as `::ffff:10.0.0.5`
+  (a dual-stack listener reports IPv4 clients this way) now matches IPv4 ranges such as
+  `10.0.0.0/8`, and is recorded as `10.0.0.5`. If you listed IPv4 ranges for such a listener,
+  0.7.0 never matched them, so every client shared the proxy's address; 0.8.0 reads
+  `X-Forwarded-For` from those proxies. Make sure `trusted_proxies` names only your own proxies,
+  and that `trusted_proxy_hops` is the number of them that add an entry to `X-Forwarded-For`: with
+  a higher number, the service takes an entry the client wrote.
 - **AWS Lambda: the per-address limits now apply.** `@oidc-exchange/lambda` now passes the source
   address that API Gateway or a function URL reports, so `per_ip` (60 a minute) and
   `per_ip_failures` (10) apply there for the first time. Each running copy of the function counts
@@ -57,7 +78,9 @@ adapters**, because the session store port changed.
   behaviour, set both limits to `0`.
 - **Node.js: the per-address limits are opt-in.** `handleRequest` takes a new optional
   `peerAddress`. Without it nothing changes. Pass the address that connected to your server (for
-  example `req.socket.remoteAddress`) to turn on `per_ip` and `per_ip_failures`.
+  example `req.socket.remoteAddress`) to turn on `per_ip` and `per_ip_failures`. The Express,
+  Fastify, Hono and SvelteKit examples now pass it. A Next.js route handler cannot see the address,
+  and the Python binding takes none, so the limits per address do not apply there.
 - **Example configs need a P-384 key.** The shared example configs now use a local `ES384` key,
   which 0.7.0 cannot load. Both AWS examples now create a P-384 KMS key, so applying the updated
   stack to an existing deployment replaces the signing key. Read the upgrade section of each
@@ -70,14 +93,17 @@ adapters**, because the session store port changed.
 - **Signing-key rotation.** Public keys under `[key_manager.verification_keys.<name>]` are
   published at `/keys` and accepted for verification, but never used to sign. Tokens signed by
   the previous key keep working while you switch. See the "Rotate signing keys" guide. Each
-  published key is selected by its `kid` and algorithm together.
+  published key is selected by its `kid` and algorithm together. An EC key's PEM may hold the
+  point in compressed form; `/keys` publishes its full coordinates.
 - **Local P-384 keys (`ES384`).** Ed25519 and P-256 still sign as before, with a startup warning
   for each published key that uses them.
 - **`redirect_uri` on the consent page.** `GET /internal/oauth/transactions/{txId}` returns the
   verified `redirect_uri`. Update your copy of `schemas/internal-api.schema.json` if you validate
-  this response with it.
-- **In-memory SQLite.** `path = ":memory:"` under `[repository.sqlite]` now starts. The data is
-  lost when the process stops.
+  this response with it. The schema's `UserPatch` now also lists `claims`, which
+  `PATCH /internal/users/{id}` already accepted.
+- **In-memory SQLite.** `path = ":memory:"` under `[repository.sqlite]` now starts, and so does a
+  `file:` URI to an in-memory database, such as `file::memory:` or one with `mode=memory`. The
+  data is lost when the process stops.
 - **Revoke or narrow an OAuth session before it is redeemed.** `DELETE` and
   `PATCH .../scopes` on `/internal/users/{id}/sessions/{sessionId}` now act on an approved code
   that the client has not redeemed yet, and `DELETE /internal/users/{id}/sessions` cancels such
@@ -108,6 +134,13 @@ adapters**, because the session store port changed.
 - **Suspending or deleting a user cancels their unredeemed OAuth codes.**
   `POST /internal/oauth/transactions/{txId}/approve` answers `403 access_denied` for a suspended
   user and `404` for a deleted one.
+- **A repeated suspension finishes one that failed halfway.** Setting `"status": "suspended"` on a
+  user who is already suspended now cancels their codes and revokes their sessions again, instead
+  of answering `200` and doing nothing. If a suspension fails with a `5xx` error or a `408`
+  timeout, or you get no answer, send it again until it returns `200`. If you reactivate a user
+  while a suspension of them is still running, the user ends up active but can lose a session they
+  open at that moment, and has to sign in again. A first suspension could already do this; a
+  repeated one now can too.
 - **Overlapping status changes act in order.** A status change that loses to a deletion answers
   `400 invalid_request`, and so does a second deletion at the same moment, which used to answer
   `200`.
@@ -121,19 +154,46 @@ adapters**, because the session store port changed.
   `invalid_grant`.
 - **SQLite:** concurrent refreshes wait up to 5 s for their turn instead of failing with
   `database is locked`.
+- **PostgreSQL:** single-use records (nonces, assertions and code redemptions) are checked,
+  claimed and swept by the service's clock, not the database's, so a database clock that differs
+  can no longer make one record both expired and live, or let the sweep remove a live one. A
+  revocation that PostgreSQL aborts to break a deadlock is tried again instead of failing.
+- **Valkey:** the session cleanup no longer fails, or loses a session from its family's index,
+  when a sign-in, refresh or sign-out runs at the same moment. A `/revoke` that deleted the session
+  reports success even if updating the session counter or the user's index fails afterwards; the
+  next cleanup repairs those. A single-use record that expires in less than a second is stored to
+  the millisecond instead of being refused.
 - **AWS Lambda:** responses behind an API Gateway REST API are plain text, not base64, so no
   `binaryMediaTypes` setting is needed. Query parameters behind an Application Load Balancer are
-  no longer encoded twice.
+  no longer encoded twice. Response header names are lower-cased, so names that differ only in
+  case come back as one header. Hand-written events with a `null` `requestContext` or empty
+  multi-value maps are handled.
 - **DynamoDB:** a sign-in and refresh remove ended entries from the user's session list, which
-  could fill up and lock the user out. Several fixes read more: see the changelog entries for the
-  read units each one costs.
+  could fill up and lock the user out. A sign-in that collides with another write to the user's
+  session list, or a sign-up that collides with another sign-up, is tried again, up to 5 times,
+  instead of failing with `500`. Ending all of a user's sessions no longer leaves behind a token
+  that was replaced while it ran. Several fixes read more: see the changelog entries for the read
+  units each one costs.
+- **DynamoDB single-use records** gain `expires_at_precise`, the expiry to the nanosecond, next to
+  the whole-second `expires_at`, so that checking a record and claiming it again agree on whether
+  it has expired. 0.7.0 instances can read the new records and 0.8.0 reads theirs, so both can
+  share the table during a rolling upgrade or after a rollback.
+- **KMS:** a key whose curve does not match its configured algorithm is always refused by
+  `GET /keys`; 0.7.0 usually refused it too, but published about one such key in 256 as a key
+  that does not exist.
+- **Operator tokens:** when the key manager fails while an operator token's signature is checked,
+  for example because KMS cannot be reached, the error is now logged; the caller still gets `401`.
+- **Admin UI:** a published key that the admin UI cannot use, such as one whose `kid` has a space
+  or `/`, is left out with a logged warning, instead of stopping every admin sign-in. RSA keys
+  whose size is not a multiple of 8 bits are accepted.
 
 ### After you upgrade
 
 These fixes don't repair what the old version already left behind. The changelog entries say how
 to check:
 
-- sessions that survived a suspension or a sign-out that overlapped a refresh
+- sessions that survived a suspension (suspending the user again now removes them) or a sign-out
+  that overlapped a refresh
 - sessions of users who had more than 50, which `404` hid
 - users whose deletion was undone by an overlapping status change
 - deletions that failed halfway
@@ -142,7 +202,7 @@ Most fixes are complete only once every instance runs 0.8.0.
 
 ### Changes for custom adapters
 
-If you implement your own store or key manager, these changes apply. The contract tests named
+If you implement your own store, key manager or rate limiter, these changes apply. The contract tests named
 here are in `crates/test-utils`; run them against your adapter.
 
 - **`SessionRepository` no longer compiles unchanged.**
@@ -179,9 +239,24 @@ here are in `crates/test-utils`; run them against your adapter.
     the grace period runs from it. Checked by
     `grace_contract::assert_a_replaced_token_works_in_its_grace_period` and
     `assert_a_replaced_token_is_reuse_after_its_grace_period`.
+  - Single-use records: a record is live while its `expires_at` is after now and can be claimed
+    again once it is not, and `put_single_use`, `take_single_use` and `single_use_exists` agree on
+    which. A claim that expires in less than a second is accepted; one whose expiry has passed is
+    accepted while no live record holds the key, and leaves nothing behind. Checked by
+    `single_use_conformance::answers_agree_around_expiry` and
+    `short_and_past_expiries_are_accepted`.
 - **`KeyManager`** has four new provided methods: `public_jwks`, `published_algorithms`,
   `publishes` and `verify_with`. Their defaults describe the signing key alone, so an existing
-  key manager needs no change. One that publishes more keys overrides all four together.
+  key manager needs no change. One that publishes more keys overrides all four together. `verify`
+  and `verify_with` answer `Ok(false)` for a signature that does not verify, including a malformed
+  one, and `Err` only when the key store fails: the service now logs that error at error level
+  when it checks an operator token.
+- **`RateLimiter`** has two new provided methods, `reserve` and `release`. The service calls
+  `reserve` instead of `check` for the failed sign-in budget of the public routes, and `release` once each request
+  ends, so that requests still running count against the budget. The defaults keep the old
+  behaviour, `check` and nothing held, so an existing limiter compiles and works, but parallel
+  requests can still spend more than the budget. Implement both to hold units. A limiter that
+  wraps another must forward both methods, or the wrapped limiter holds nothing.
 
 ## 0.7.0
 
