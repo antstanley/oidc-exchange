@@ -39,7 +39,7 @@
     },
     "store_refresh_token": {
       "operation": "TransactWriteItems (Put + Update)",
-      "description": "Put of the session, conditioned on attribute_not_exists(pk), and Update of the user roster (pk USER#<user_id>, sk USER), which adds the session to sessions and its family to families. See prune_session_roster for what comes first in about 1 of 8 calls."
+      "description": "Put of the session, conditioned on attribute_not_exists(pk), and Update of the user roster (pk USER#<user_id>, sk USER), which adds the session to sessions and its family to families. See prune_session_roster for what comes first in about 1 of 8 calls. A TransactionConflict cancellation writes nothing and is retried with backoff, at most ROSTER_CAS_ATTEMPTS times in all."
     },
     "prune_session_roster": {
       "operation": "GetItem (consistent) + TransactGetItems + BatchWrite (delete, only if expired items are left) + UpdateItem (conditioned, only if something has ended)",
@@ -59,7 +59,7 @@
     },
     "update_session_scopes": {
       "operation": "UpdateItem (conditioned)",
-      "description": "SET scopes = :new on the live session item, conditioned on attribute_exists(pk) AND family_id = :family_id AND scopes = :expected (with OR attribute_not_exists(scopes) admitted on the last term only when the expected list is empty). A ConditionalCheckFailedException maps to Ok(false) and writes nothing; the user roster is untouched.",
+      "description": "SET scopes = :new on the live session item, conditioned on attribute_exists(pk) AND family_id = :family_id AND scopes = :expected (with OR attribute_not_exists(scopes) admitted on the last term only when the expected list is empty). A ConditionalCheckFailedException maps to Ok(false) and writes nothing; a TransactionConflictException (a refresh of the session committing) is retried with backoff, at most OAUTH21_CAS_MAX_ATTEMPTS times; the user roster is untouched.",
       "pk": "SESSION#<refresh_token_hash>",
       "sk": "SESSION"
     },
@@ -69,19 +69,19 @@
     },
     "put_single_use": {
       "operation": "PutItem (conditioned)",
-      "description": "One conditional PutItem is the whole claim: it succeeds only when attribute_not_exists(pk) OR expires_at < :now, so exactly one of N racing claims wins and an expired record's key is reusable without any sweep having run. A ConditionalCheckFailedException maps to Ok(false), not an error.",
+      "description": "One conditional PutItem is the whole claim: it succeeds only when attribute_not_exists(pk) OR expires_at_precise <= :now OR (attribute_not_exists(expires_at_precise) AND expires_at <= :now), so exactly one of N racing claims wins and an expired record's key is reusable without any sweep having run. A ConditionalCheckFailedException maps to Ok(false), not an error.",
       "pk": "SINGLEUSE#<namespaced digest>",
       "sk": "SINGLEUSE"
     },
     "take_single_use": {
       "operation": "DeleteItem (ReturnValues=ALL_OLD)",
-      "description": "One DeleteItem burns the key and returns the removed item; liveness is decided from the returned item's expires_at (re-validated on read), so absent, already-burned, and expired keys all report not-found.",
+      "description": "One DeleteItem burns the key and returns the removed item; liveness is decided from the returned item's expires_at_precise, or from its expires_at if it has none (re-validated on read), so absent, already-burned, and expired keys all report not-found.",
       "pk": "SINGLEUSE#<namespaced digest>",
       "sk": "SINGLEUSE"
     },
     "single_use_exists": {
       "operation": "GetItem (consistent)",
-      "description": "Whether a live record holds the key, decided from the item's expires_at. Writes nothing.",
+      "description": "Whether a live record holds the key, decided from the item's expires_at_precise, or from its expires_at if it has none. Writes nothing.",
       "pk": "SINGLEUSE#<namespaced digest>",
       "sk": "SINGLEUSE"
     },
@@ -217,8 +217,9 @@
       "sk": "SINGLEUSE",
       "description": "Presence-only record backing nonces and assertion-replay markers; the namespaced digest key is all the state there is — storage never holds raw nonce or raw assertion material. The numeric ttl lets DynamoDB reap the item natively after expiry.",
       "attributes": {
-        "expires_at": "N (epoch seconds; evaluated by both claim operations)",
-        "ttl": "N (epoch seconds, DynamoDB TTL)"
+        "expires_at_precise": "N (epoch seconds with nine fractional digits; the expiry that every operation compares; absent from records written by 0.7.0 and earlier)",
+        "expires_at": "N (whole epoch seconds, rounded down; what 0.7.0 and earlier read and wrote, and the expiry of a record that has no expires_at_precise)",
+        "ttl": "N (whole epoch seconds, rounded up, DynamoDB TTL)"
       }
     },
     "AuthTransaction": {
