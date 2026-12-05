@@ -763,6 +763,16 @@
         }
       }
     },
+    "UserPage": {
+      "type": "object",
+      "description": "One page of the user listing (GET /internal/users). next_cursor is opaque and issued by the store adapter: null only after the last page; a page can be shorter than the requested limit before then.",
+      "required": ["users", "next_cursor"],
+      "additionalProperties": false,
+      "properties": {
+        "users": { "type": "array", "items": { "$ref": "#/$defs/User" } },
+        "next_cursor": { "type": ["string", "null"] }
+      }
+    },
     "WebhookDelivery": {
       "type": "object",
       "description": "One user-sync webhook delivery. The body is the signed payload; the headers carry the material bound into the signature.",

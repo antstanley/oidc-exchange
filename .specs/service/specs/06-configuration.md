@@ -411,7 +411,8 @@ retries? }`. `url` must be `https` because the payload carries the full user rec
   [04-http-api.md](04-http-api.md) → Middleware stack). No default: an empty list is refused at
   load while the internal API is served. A single string is read as a one-item list, and the
   singular `auth_method` key from earlier versions is accepted as the same field (both in one file
-  are a duplicate-field error). `oidc` is parsed but cannot serve the gate, so startup fails with it.
+  are a duplicate-field error). Any other name is refused at load. `oidc` is parsed but cannot
+  serve the gate, so startup fails with it while the internal API is served.
 - `shared_secret` (a `Secret<String>`; it cannot be formatted): required, at least 32 bytes, while
   `shared_secret` is among `auth_methods` and the internal API is served. Compared in constant time
   via `subtle`.
@@ -423,10 +424,12 @@ retries? }`. `url` must be `https` because the payload carries the full user rec
 - `[internal_api.mtls] subject_header` (`x-client-cert-subject`): must be non-blank while `mtls` is
   enabled. A warning is logged when `mtls` is enabled on a listener that is not loopback, because
   anything that can reach it and set the header authenticates as anyone.
-- `max_auth_failures` (5, must be non-zero), `auth_failure_window` (`1m`), `auth_lockout` (`5m`):
-  the per-peer lockout on the admin listener.
-- `stats_cache_ttl` (`60s`, `1s..=1h`): how long the DynamoDB adapter serves cached dashboard
-  counts.
+- `max_auth_failures` (5, must be non-zero), `auth_failure_window` (`1m`), `auth_lockout` (`5m`),
+  both strictly positive durations: the per-peer lockout on the admin listener. A peer that
+  spends the budget inside one window is refused until `auth_lockout` after that window ends
+  ([04-http-api.md](04-http-api.md) → Middleware stack).
+- `stats_cache_ttl` (`60s`, `1s..=1h`): how long the DynamoDB adapter serves a cached count of
+  active sessions to `/internal/stats` before it scans the table again.
 
 A warning is logged at startup when `shared_secret` is the only mechanism, because it does not
 identify the operator.

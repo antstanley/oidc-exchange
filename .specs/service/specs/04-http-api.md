@@ -312,11 +312,14 @@ Internal routes mount only when `internal_api.enabled = true` and the role is `a
 turns the request into an `OperatorPrincipal` for the handlers:
 
 1. **Lockout first.** Before any credential is read, the layer consults the
-   `RateLimitKey::OperatorAuth(peer)` budget of the connection's own address. A peer that has failed
-   `internal_api.max_auth_failures` times (default 5) within `auth_failure_window` (default `1m`)
-   gets `429 slow_down` with `Retry-After` for `auth_lockout` (default `5m`) and one
-   `ThrottleExceeded` security event. Without a socket address (some embedded runtimes) there is no
-   lockout, and the bootstrap warns.
+   `RateLimitKey::OperatorAuth(peer)` budget of the connection's own address. A peer whose failed
+   authentications reach `internal_api.max_auth_failures` (default 5) inside one
+   `auth_failure_window` (a fixed window, default `1m`) is locked out from that failure until
+   `auth_lockout` (default `5m`) after the window ends, so for between `auth_lockout` and
+   `auth_failure_window` + `auth_lockout`. While it lasts, every request from the peer, a valid
+   credential included, gets `429 slow_down` with `Retry-After` (the seconds left) and one
+   `ThrottleExceeded` security event, and consumes nothing. Without a socket address (some
+   embedded runtimes) there is no lockout, and the bootstrap warns.
 2. **Mechanisms in order.** `internal_api.auth_methods` lists the mechanisms, tried in the order
    given; the first that succeeds wins:
 
@@ -344,7 +347,7 @@ adapters the bootstrap builds:
 | Role | Routes | Adapters built |
 |---|---|---|
 | `exchange` | public + `/health`; the public OAuth 2.1 routes (`/.well-known/oauth-authorization-server`, `/authorize`, `/callback`) when `oauth21.enabled = true` | user repo, session repo, key manager, providers, audit; client resolver → `StaticClientResolver` (`NoopClientResolver` when `oauth21.enabled = false`); user-sync → noop |
-| `admin` | `/internal/*` (only when `internal_api.enabled = true`; `/internal/oauth/transactions/*` only when `oauth21.enabled = true` as well) + `/health` | user repo, session repo, audit, user-sync; key manager → noop, client resolver → `NoopClientResolver`, no providers (`AuthTransaction` carries the snapshotted client metadata) |
+| `admin` | `/internal/*` (only when `internal_api.enabled = true`; `/internal/oauth/transactions/*` only when `oauth21.enabled = true` as well) + `/health` | user repo, session repo, audit, user-sync; key manager → noop unless `operator_token` is among `internal_api.auth_methods` (operator tokens are verified with the service's own keys), client resolver → `NoopClientResolver`, no providers (`AuthTransaction` carries the snapshotted client metadata) |
 | `all` | all of the above: public OAuth 2.1 routes on the public listener and internal OAuth 2.1 routes on the admin listener when both flags are enabled | all |
 
 This lets the latency-sensitive public exchange path and the low-traffic admin path scale and
@@ -359,7 +362,7 @@ be network-isolated independently from one binary.
 2. `bootstrap::load_config` — layer `config/default.toml`, the
    `config/{OIDC_EXCHANGE_ENV}.toml` overlay if set, and `OIDC_EXCHANGE__{section}__{key}` env
    overrides, then run the shared resolve: fail-closed `${VAR}` placeholder resolution followed
-   by validation (role, TTLs, allowlist, internal-API secret —
+   by validation (role, TTLs, allowlist, internal-API authentication —
    [06-configuration.md](06-configuration.md)).
 3. `telemetry::init_telemetry` — install the tracing subscriber first so all later spans are
    captured ([07-telemetry-and-audit.md](07-telemetry-and-audit.md)).
@@ -459,7 +462,7 @@ These mappings govern direct responses only. Errors delivered to a client by red
   budget grows with instance count; under Lambda it bounds each execution environment, so an
   API Gateway usage plan or WAF remains the global control.
 - The internal API is reachable only from trusted callers (admin UI, scripts) on a private
-  network; the shared secret is its only authentication.
+  network; operator authentication (Middleware stack) is its only gate.
 
 ### Decisions
 
@@ -472,8 +475,8 @@ These mappings govern direct responses only. Errors delivered to a client by red
   overshoot the budget, up to `per_ip`.
 - *Role-driven wiring.* **`server.role` selects routes and adapters together.** A single
   build artifact covers public-only, admin-only, and combined deployments.
-- *Constant-time secret compare.* **Internal auth uses `subtle`.** Avoids timing oracles on
-  the shared secret.
+- *Constant-time secret compare.* **The `shared_secret` mechanism uses `subtle`.** Avoids timing
+  oracles on the shared secret.
 - *200 for token state, 503 for infrastructure.* **`/revoke` returns 200 whether the token
   was revoked, invalid, or unknown, and 503 when the backend fails.** RFC 7009 forbids
   leaking whether a token existed (§2.2) but permits 503 when the server cannot handle the

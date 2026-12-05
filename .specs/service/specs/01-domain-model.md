@@ -462,6 +462,13 @@ Aggregate returned by `/internal/stats`: `users { total, active, suspended, dele
 `sessions { active }`, computed from `UserRepository::count_by_status` and
 `SessionRepository::count_active_sessions`.
 
+### UserPage (`domain/user.rs`)
+
+One page of the user listing, returned by `UserRepository::list_users` and `GET /internal/users`:
+`users` (at most the requested `limit`) and `next_cursor`, an opaque string issued by the store
+adapter and serialised as `null`, never omitted, after the last page. A page can be shorter than
+`limit` while `next_cursor` is set, so a caller pages until it is `null`.
+
 ### ResourceProfileConfig (`config.rs`)
 
 ```rust

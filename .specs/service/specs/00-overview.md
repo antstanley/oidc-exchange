@@ -65,7 +65,7 @@ client ──code/id_token──► POST /token ─► provider.validate_id_toke
                                        ◄─ { access_token, refresh_token, ... }
 
 downstream API ──verify JWT──► GET /keys (JWKS)   GET /.well-known/openid-configuration
-operator ──Bearer secret──► /internal/* (user CRUD, claims, stats)  ◄── admin-ui
+operator ──operator auth──► /internal/* (user CRUD, claims, stats)  ◄── admin-ui
 ```
 
 ## Detail pages

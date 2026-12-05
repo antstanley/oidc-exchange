@@ -408,7 +408,7 @@ Invoked by `GET /authorize`. Validation runs in two phases with different error 
 3. **Persist transaction** — mint `tx_id` (`tx_` + lowercase ULID), 32 random bytes base64url-no-pad for the state secret, and 32 random bytes base64url-no-pad for `upstream_nonce`. Form `upstream_state` by joining `tx_id` and `state_secret` with `.` (`<tx_id>.<state_secret>`). Store `AuthTransaction` in state `PendingUpstream` with `upstream_state_hash = SHA-256(upstream_state)`, `upstream_nonce_hash = SHA-256(upstream_nonce)`, client metadata snapshot, verified `redirect_uri`, `code_challenge`, `resource`, `requested_scopes`, `client_state`, and `expires_at = now + oauth21.tx_ttl`.
 4. **Audit and redirect** — build the upstream redirect URL through `provider.authorization_url(&oauth21.upstream_redirect_uri, &upstream_state, &upstream_nonce)`; an error here deletes the transaction and redirects to the verified `redirect_uri` with `error=server_error`, optional `state`, and `iss`. Then emit `SecurityEvent::OauthAuthorizeStarted` (`Info`, mandatory channel, `actor = None`, `provider = Some(upstream_provider)`, `detail = { client_id, audience: resource, scopes: requested_scopes }`). Under `audit.durability = "enforce"`, a failed emit deletes the transaction and returns the error directly. Otherwise return `302 Found` to the upstream URL.
 
-`GET /authorize` is unauthenticated and each valid request writes one `AuthTransaction` row and one mandatory audit event, so the route sits behind the same per-IP throttle, access log, and concurrency guard as every other public route ([04-http-api.md](04-http-api.md) → Middleware stack); a throttled request returns `429 slow_down` before any resolver call or store write. Phase-2 failures write nothing and emit no audit event.
+`GET /authorize` is unauthenticated and each valid request writes one `AuthTransaction` row and one mandatory audit event, so the route sits behind the per-IP throttle that `/token`, `/revoke`, `/nonce` and `/callback` share, and behind the access log and concurrency guard of every public route ([04-http-api.md](04-http-api.md) → Middleware stack); a throttled request returns `429 slow_down` before any resolver call or store write. Phase-2 failures write nothing and emit no audit event.
 
 ### 2. Upstream callback (`oauth_callback`)
 
@@ -647,7 +647,7 @@ client_id ──► 1. Static [oauth21.clients.*] match? ──yes──► stat
    - This step is the CIMD `redirect_uri` verification that step 1 of `oauth_authorize` defers to: the exact-string comparison and its `Error::InvalidRequest` outcome apply to static clients only, and step 1's ordering and `ResolvedClient` are unchanged. A missing `redirect_uri` parameter, or a `client_id` or `redirect_uri` longer than `2048` bytes, is still step 1's `Error::InvalidRequest` and is checked before the resolver is called, so it never triggers a fetch.
 9. **Audit emission on refusal.** `AppService` intercepts every `Err(Error::CimdRejected { reason, detail })` from steps 3–7 as well as step 8's `RedirectUriMismatch`, emits `SecurityEvent::CimdFetchRejected { reason }` through `emit_security_event_with_detail` (supplying `detail.reason` and `detail.client_id`) on the mandatory audit channel with the request's `ClientAddr` and bounded `user_agent`, and returns `Error::InvalidClient { reason: detail }`. Single-flight waiters each emit their own event, since each is a refused request. Under `audit.durability = "enforce"`, an audit-sink failure is recorded through the durability contract without replacing the terminal `400 invalid_client` response or permitting the blocked client: the `Error::SecurityAuditDurability` that `emit_security_event_with_detail` returns is logged and discarded here, never propagated.
 
-`GET /authorize` sits behind the public per-IP throttle like every public route ([04-http-api.md](04-http-api.md)), so the throttle, the single-flight gate, and the 32-permit semaphore together bound how many outbound fetches one caller can cause. Because failures are never cached (draft §4.4), a caller can still make the service re-request a failing URL once per admitted request; the throttle is the control for that.
+`GET /authorize` sits behind the public per-IP throttle ([04-http-api.md](04-http-api.md) → Middleware stack), so the throttle, the single-flight gate, and the 32-permit semaphore together bound how many outbound fetches one caller can cause. Because failures are never cached (draft §4.4), a caller can still make the service re-request a failing URL once per admitted request; the throttle is the control for that.
 
 ## Admin operations (`user_admin.rs`)
 
@@ -675,10 +675,10 @@ so an audit write failure follows `audit.durability`; their events have
 
 `find_live_session(user_id, session_id)` is the one lookup of a live session by its opaque `ses_…` id,
 shared by `admin_revoke_user_session`, `admin_narrow_user_session_scopes` (through
-`find_scope_holder`), the OAuth client branch of `/revoke`, a refresh with a token replaced more
-than once that is still within `token.refresh_rotation_grace` (`/token`, and the refresh-token arm
-of `/revoke`), and the `/revoke` retry that looks for a session refreshed while it was being
-deleted. It reads all of the user's live sessions with
+`find_scope_holder`), the OAuth client branch of `/revoke`, a refresh token that has been replaced
+more than once and is presented within `token.refresh_rotation_grace` (to `/token`, and to the
+refresh-token arm of `/revoke`), and the `/revoke` retry that looks for a session refreshed while
+it was being deleted. It reads all of the user's live sessions with
 `list_live_sessions(user_id, now, usize::MAX)` and returns the one whose
 `session_id_for_family(family_id)` equals `session_id`, skipping rows with an empty `family_id`. The cap
 of 50 applies only to `admin_list_user_sessions`, so a session too old to be listed can still be
