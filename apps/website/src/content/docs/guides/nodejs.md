@@ -349,7 +349,7 @@ export const handler = createHandler({
 });
 ```
 
-The handler converts Lambda events to HTTP requests and routes them through oidc-exchange. It converts each response to the format expected by Lambda.
+The handler converts Lambda events to HTTP requests and routes them through oidc-exchange. It converts each response to the format expected by Lambda. Text responses are sent as plain text, so an API Gateway REST API needs no `binaryMediaTypes` setting. If your own code calls the handler and reads `body`, check `isBase64Encoded` before decoding it.
 
 Behind API Gateway and function URLs, the [rate limits per address](/guides/configuration/#trusted-proxies-and-rate-limiting) use the source address that AWS reports. Each running copy of the function counts separately, so also limit requests in API Gateway or AWS WAF. A load balancer reports no address, so the limits per address do not apply there.
 

@@ -12,4 +12,4 @@ The service now reads everything that the answer depends on as of one moment. Wh
 
 A normal refresh reads the same as before. Looking up any other token takes as many requests as before but more read capacity: 5 units instead of 2 for an unknown token, and 11 instead of 3 for a token that has been replaced.
 
-Upgrading needs no new permissions, tables or indexes. The fix is complete once every instance runs the new version.
+Upgrading needs no new tables or indexes. **With DynamoDB, check your IAM policy.** This release needs every DynamoDB action listed under [IAM permissions](https://oidc-exchange.iamstan.dev/deployment/aws-lambda/#iam-permissions) in the AWS Lambda guide and [IAM roles](https://oidc-exchange.iamstan.dev/deployment/ecs-fargate/#iam-roles) in the ECS guide. The policies that the 0.7.0 docs gave left some out: the Lambda guide `dynamodb:BatchGetItem` and `dynamodb:Scan`, the ECS guide `dynamodb:BatchGetItem` and `dynamodb:Scan`, and the ECS Terraform example `dynamodb:BatchGetItem` and `dynamodb:BatchWriteItem`. If you copied one of them, add the missing actions. The fix is complete once every instance runs the new version.
