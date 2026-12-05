@@ -3824,6 +3824,12 @@ mod tests {
         conformance::expired_record_is_absent_to_put_and_take(&repo).await;
     }
 
+    #[tokio::test]
+    async fn single_use_short_and_past_expiries_are_accepted() {
+        let repo = create_test_repo().await;
+        conformance::short_and_past_expiries_are_accepted(&repo).await;
+    }
+
     /// Concurrency needs a multi-connection file-backed pool; `:memory:` would
     /// serialize the racers at the connection level.
     #[tokio::test]

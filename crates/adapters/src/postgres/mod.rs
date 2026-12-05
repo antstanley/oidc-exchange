@@ -3801,6 +3801,13 @@ mod tests {
 
     #[tokio::test]
     #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn single_use_short_and_past_expiries_are_accepted() {
+        let repo = create_test_repo().await;
+        conformance::short_and_past_expiries_are_accepted(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
     async fn single_use_concurrent_put_has_exactly_one_winner() {
         let repo = std::sync::Arc::new(create_test_repo().await);
         conformance::concurrent_put_has_exactly_one_winner(repo).await;

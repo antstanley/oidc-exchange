@@ -1999,6 +1999,43 @@ pub mod single_use_conformance {
         );
     }
 
+    /// A claim whose expiry is less than a second away is accepted. A claim whose
+    /// expiry has already passed is accepted when no live record holds the key,
+    /// and leaves nothing behind: neither `exists` nor `take` sees it, and a
+    /// later claim wins. While a live record holds the key, it loses.
+    pub async fn short_and_past_expiries_are_accepted(repo: &dyn SessionRepository) {
+        let short = scenario_key("sub_second");
+        let claimed = repo
+            .put_single_use(&short, Timestamp::now() + SignedDuration::from_millis(300))
+            .await
+            .expect("a claim that expires in less than a second");
+        assert!(claimed, "a fresh key is claimed");
+
+        let past = scenario_key("past");
+        let claimed = repo
+            .put_single_use(&past, Timestamp::now() - SignedDuration::from_secs(1))
+            .await
+            .expect("a claim whose expiry has passed");
+        assert!(claimed, "a fresh key is claimed");
+        assert!(!repo.single_use_exists(&past).await.expect("exists"));
+        assert!(!repo.take_single_use(&past).await.expect("take"));
+        let reclaimed = repo
+            .put_single_use(&past, Timestamp::now() + SignedDuration::from_mins(5))
+            .await
+            .expect("reclaim");
+        assert!(
+            reclaimed,
+            "the expired claim left nothing that holds the key"
+        );
+
+        let held = repo
+            .put_single_use(&past, Timestamp::now() - SignedDuration::from_secs(1))
+            .await
+            .expect("a past claim of a held key");
+        assert!(!held, "a live record keeps the key");
+        assert!(repo.single_use_exists(&past).await.expect("exists"));
+    }
+
     /// N concurrent `put_single_use` calls for one key produce exactly one success.
     pub async fn concurrent_put_has_exactly_one_winner(repo: Arc<dyn SessionRepository>) {
         let key = scenario_key("race_put");
