@@ -9075,6 +9075,13 @@ mod tests {
 
     #[tokio::test]
     #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn single_use_short_and_past_expiries_are_accepted() {
+        let repo = create_single_use_test_repo("short-and-past-expiries-are-accepted").await;
+        conformance::short_and_past_expiries_are_accepted(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn single_use_concurrent_put_has_exactly_one_winner() {
         let repo = std::sync::Arc::new(
             create_single_use_test_repo("concurrent-put-has-exactly-one-winner").await,
