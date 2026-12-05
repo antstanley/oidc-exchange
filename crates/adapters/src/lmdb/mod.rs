@@ -1903,6 +1903,12 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn answers_agree_around_expiry() {
+            let repo = create_test_repo().await;
+            single_use_conformance::answers_agree_around_expiry(&repo).await;
+        }
+
+        #[tokio::test]
         async fn expired_record_is_absent_to_put_and_take() {
             let repo = create_test_repo().await;
             single_use_conformance::expired_record_is_absent_to_put_and_take(&repo).await;

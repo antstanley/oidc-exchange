@@ -1939,6 +1939,51 @@ pub mod single_use_conformance {
         );
     }
 
+    /// The three single-use operations agree on when a record expires: until
+    /// then it exists, cannot be claimed again and can be taken; as soon as
+    /// `single_use_exists` reports it gone, it can be claimed again and no
+    /// longer taken; and it is not reported gone before its expiry.
+    pub async fn answers_agree_around_expiry(repo: &dyn SessionRepository) {
+        const LEFT_MS: i64 = 400;
+        let (a, b, c) = (
+            scenario_key("agree_a"),
+            scenario_key("agree_b"),
+            scenario_key("agree_c"),
+        );
+        let expires_at = Timestamp::now() + SignedDuration::from_millis(LEFT_MS);
+        for key in [&a, &b, &c] {
+            assert!(repo.put_single_use(key, expires_at).await.expect("put"));
+        }
+        let exists = repo.single_use_exists(&a).await.expect("exists");
+        let claimed = repo
+            .put_single_use(&a, expires_at)
+            .await
+            .expect("put again");
+        let taken = repo.take_single_use(&b).await.expect("take");
+        assert!(Timestamp::now() < expires_at, "the checks took too long");
+        assert!(exists, "a record exists until it expires");
+        assert!(!claimed, "a live record cannot be claimed again");
+        assert!(taken, "a live record can be taken");
+
+        let deadline = expires_at + SignedDuration::from_secs(3);
+        while repo.single_use_exists(&a).await.expect("exists") {
+            assert!(Timestamp::now() < deadline, "the record never expired");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let gone_at = Timestamp::now();
+        let taken = repo.take_single_use(&c).await.expect("take after expiry");
+        let reclaimed = repo
+            .put_single_use(&a, Timestamp::now() + SignedDuration::from_mins(5))
+            .await
+            .expect("claim after expiry");
+        assert!(
+            gone_at >= expires_at,
+            "reported gone {gone_at} before {expires_at}"
+        );
+        assert!(!taken, "a record reported gone cannot be taken");
+        assert!(reclaimed, "a record reported gone can be claimed again");
+    }
+
     /// An expired record is absent for both operations, without any sweep having run:
     /// `take` refuses it, and a fresh `put` reclaims the key.
     pub async fn expired_record_is_absent_to_put_and_take(repo: &dyn SessionRepository) {
