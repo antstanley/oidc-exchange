@@ -182,10 +182,18 @@ disagree, and a strongly consistent `GetItem` on the user item is a complete ros
 `revoke_family` and `revoke_all_user_sessions` read that roster with `consistent_read(true)`,
 delete exactly the hashes it names, and then drop them from the roster in an `UpdateItem` that fails if
 the roster names other live sessions by then: for `revoke_family` the family's `live` hash must be
-unchanged, and for `revoke_all_user_sessions` the whole `sessions` set. A refresh, or a sign-in in the
-second case, has come in between if it fails, and the revocation starts again from the new roster. The
-check is part of the write because a session stored between the two would disappear from the roster
-while it is live, and no listing or revocation would find it again.
+unchanged, and for `revoke_all_user_sessions` the whole `sessions` set and the whole `families` map. A
+refresh, or a sign-in in the second case, has come in between if it fails, and the revocation starts again
+from the new roster. The check is part of the write because a session stored between the two would
+disappear from the roster while it is live, and no listing or revocation would find it again.
+`revoke_all_user_sessions` compares `families` as well because `sessions` alone can return to what was
+read: a sign-in, a refresh of it and its sign-out leave `sessions` as it was, and add a family with no
+live session whose retirement record the revocation has not deleted. Clearing the roster then would leave
+that record where no revocation finds it until its TTL. The condition sends `families` exactly as the
+read returned it (`families = :read_families`, or `attribute_not_exists(families)` if the item had
+none), not rebuilt from the parsed roster, so a family stored before `session_kind` existed still
+matches. DynamoDB compares the map by value: the order of map keys and of set members does not matter,
+and any added, removed or changed family fails the condition.
 
 `revoke_family` gets only a family id, so it first scans the table for an item of that family to learn
 whose it is. The scan is not a snapshot. A refresh while it runs can delete the session that the scan has
