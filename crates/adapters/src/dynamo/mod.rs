@@ -259,6 +259,24 @@ fn counter_adjustment(
 /// silently overwriting the other writer's change.
 const UPDATE_MAX_ATTEMPTS: u32 = 5;
 
+/// Whether a single-use record that expires at `expires_at` still holds its
+/// key: until that instant, but not at it. `put_single_use` may claim the key
+/// exactly when this is `false` ([`SINGLE_USE_CLAIM_CONDITION`]), and
+/// `take_single_use` and `single_use_exists` use this, so that all three agree.
+fn single_use_live(expires_at: Timestamp) -> bool {
+    expires_at > Timestamp::now()
+}
+
+/// The condition of `put_single_use`: no record holds the key, or the one that
+/// does has expired, by the same expiry that
+/// [`schema::item_single_use_expiry`] reads. That is the precise
+/// `expires_at_precise` if the record has it, and otherwise the whole seconds
+/// of `expires_at`, which is all that a record written by 0.7.0 or earlier
+/// holds. A comparison with an attribute that the item lacks is false.
+const SINGLE_USE_CLAIM_CONDITION: &str = "attribute_not_exists(pk) \
+     OR expires_at_precise <= :now \
+     OR (attribute_not_exists(expires_at_precise) AND expires_at <= :now)";
+
 /// Drives `update_user`'s version-conditional read-modify-write. Calls `attempt` (1-indexed)
 /// up to `UPDATE_MAX_ATTEMPTS` times; `attempt` performs one full read-patch-`PutItem` cycle
 /// and returns `Ok(Some(user))` on a successful, version-conditioned write, or `Ok(None)`
@@ -266,14 +284,6 @@ const UPDATE_MAX_ATTEMPTS: u32 = 5;
 /// already advanced the item's `version` (retry against the fresh value). Returns
 /// `Error::Conflict` — not an unbounded loop — once the budget is exhausted without a
 /// successful write.
-/// Whether a single-use record that expires at `expires_at` still holds its
-/// key: until that instant, but not at it. `put_single_use` may claim the key
-/// exactly when this is `false` (its condition is `expires_at <= :now`), and
-/// `take_single_use` and `single_use_exists` use this, so that all three agree.
-fn single_use_live(expires_at: Timestamp) -> bool {
-    expires_at > Timestamp::now()
-}
-
 async fn retry_on_version_conflict<F, Fut>(user_id: &str, mut attempt: F) -> Result<User>
 where
     F: FnMut(u32) -> Fut,
@@ -3393,7 +3403,7 @@ impl SessionRepository for DynamoRepository {
             // exists at the key, or the one that does has already expired — so exactly
             // one of N racing claims can win, and an expired marker's key stays
             // reusable without any sweep having run.
-            .condition_expression("attribute_not_exists(pk) OR expires_at <= :now")
+            .condition_expression(SINGLE_USE_CLAIM_CONDITION)
             .expression_attribute_values(":now", epoch_precise_attribute(now))
             .send()
             .await;
@@ -9556,5 +9566,107 @@ mod tests {
             .put_single_use(a, Timestamp::now() + SignedDuration::from_mins(1))
             .await
             .expect("claim after expiry"));
+    }
+
+    /// During an upgrade, and after a rollback, instances of 0.7.0 and of this
+    /// version share the table. 0.7.0 reads `expires_at` as a whole number of
+    /// seconds, and fails on anything else after it has deleted the record, so
+    /// that is what this version still writes there. Each version honours a
+    /// record of the other: a live one holds its key, an expired one does not.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn single_use_records_are_shared_with_an_earlier_version() {
+        const TABLE: &str = "oidc-exchange-single-use-test-shared-with-an-earlier-version";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let repo = DynamoRepository::new(client.clone(), TABLE.to_string(), 3600);
+
+        // What 0.7.0's `put_single_use` sends.
+        let earlier_put = |key: &'static str, expires_at: Timestamp| {
+            let item = HashMap::from([
+                ("pk".to_string(), AttributeValue::S(single_use_pk(key))),
+                (
+                    "sk".to_string(),
+                    AttributeValue::S(schema::SINGLE_USE_SK.to_string()),
+                ),
+                (
+                    "expires_at".to_string(),
+                    AttributeValue::N(expires_at.as_second().to_string()),
+                ),
+                (
+                    "ttl".to_string(),
+                    AttributeValue::N(expires_at.as_second().to_string()),
+                ),
+            ]);
+            let put = client
+                .put_item()
+                .table_name(TABLE)
+                .set_item(Some(item))
+                .condition_expression("attribute_not_exists(pk) OR expires_at < :now")
+                .expression_attribute_values(
+                    ":now",
+                    AttributeValue::N(Timestamp::now().as_second().to_string()),
+                );
+            async move { put.send().await.is_ok() }
+        };
+        // What 0.7.0's `take_single_use` and `single_use_exists` make of the
+        // item they get: `Err` is its store error.
+        let earlier_expiry = |item: &HashMap<String, AttributeValue>| {
+            item["expires_at"]
+                .as_n()
+                .expect("a number")
+                .parse::<i64>()
+                .map(|seconds| Timestamp::from_second(seconds).expect("in range"))
+        };
+        let stored = |key: &'static str| {
+            let get = client
+                .get_item()
+                .table_name(TABLE)
+                .key("pk", AttributeValue::S(single_use_pk(key)))
+                .key("sk", AttributeValue::S(schema::SINGLE_USE_SK.to_string()))
+                .consistent_read(true);
+            async move { get.send().await.expect("get").item.expect("stored") }
+        };
+        let later = Timestamp::now() + SignedDuration::from_mins(5);
+        let earlier = Timestamp::now() - SignedDuration::from_secs(5);
+
+        // A record of this version, read and claimed by 0.7.0.
+        let (live, expired) = (
+            "single_use:shared:new-live",
+            "single_use:shared:new-expired",
+        );
+        assert!(repo.put_single_use(live, later).await.expect("put"));
+        assert!(repo.put_single_use(expired, earlier).await.expect("put"));
+        let read = earlier_expiry(&stored(live).await).expect("0.7.0 can read the record");
+        assert!(read > Timestamp::now(), "0.7.0 finds the record live");
+        assert!(
+            !earlier_put(live, later).await,
+            "0.7.0 does not claim a live key"
+        );
+        assert!(
+            earlier_put(expired, later).await,
+            "0.7.0 claims an expired key"
+        );
+        // 0.7.0 replaced the whole item, so nothing of the expired record is
+        // left to make this version think that the key is free.
+        assert!(repo.single_use_exists(expired).await.expect("exists"));
+        assert!(!repo.put_single_use(expired, later).await.expect("put"));
+        assert!(repo.take_single_use(expired).await.expect("take"));
+
+        // A record of 0.7.0, read and claimed by this version.
+        let (live, expired) = (
+            "single_use:shared:old-live",
+            "single_use:shared:old-expired",
+        );
+        assert!(earlier_put(live, later).await);
+        assert!(earlier_put(expired, earlier).await);
+        assert!(repo.single_use_exists(live).await.expect("exists"));
+        assert!(!repo.put_single_use(live, later).await.expect("put"));
+        assert!(repo.take_single_use(live).await.expect("take"));
+        assert!(!repo.single_use_exists(expired).await.expect("exists"));
+        assert!(repo.put_single_use(expired, later).await.expect("put"));
+        assert!(repo.single_use_exists(expired).await.expect("exists"));
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
     }
 }

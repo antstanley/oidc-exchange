@@ -69,19 +69,19 @@
     },
     "put_single_use": {
       "operation": "PutItem (conditioned)",
-      "description": "One conditional PutItem is the whole claim: it succeeds only when attribute_not_exists(pk) OR expires_at <= :now (expires_at in epoch seconds to the nanosecond, ttl rounded up), so exactly one of N racing claims wins and an expired record's key is reusable without any sweep having run. A ConditionalCheckFailedException maps to Ok(false), not an error.",
+      "description": "One conditional PutItem is the whole claim: it succeeds only when attribute_not_exists(pk) OR expires_at_precise <= :now OR (attribute_not_exists(expires_at_precise) AND expires_at <= :now), so exactly one of N racing claims wins and an expired record's key is reusable without any sweep having run. A ConditionalCheckFailedException maps to Ok(false), not an error.",
       "pk": "SINGLEUSE#<namespaced digest>",
       "sk": "SINGLEUSE"
     },
     "take_single_use": {
       "operation": "DeleteItem (ReturnValues=ALL_OLD)",
-      "description": "One DeleteItem burns the key and returns the removed item; liveness is decided from the returned item's expires_at (re-validated on read), so absent, already-burned, and expired keys all report not-found.",
+      "description": "One DeleteItem burns the key and returns the removed item; liveness is decided from the returned item's expires_at_precise, or from its expires_at if it has none (re-validated on read), so absent, already-burned, and expired keys all report not-found.",
       "pk": "SINGLEUSE#<namespaced digest>",
       "sk": "SINGLEUSE"
     },
     "single_use_exists": {
       "operation": "GetItem (consistent)",
-      "description": "Whether a live record holds the key, decided from the item's expires_at. Writes nothing.",
+      "description": "Whether a live record holds the key, decided from the item's expires_at_precise, or from its expires_at if it has none. Writes nothing.",
       "pk": "SINGLEUSE#<namespaced digest>",
       "sk": "SINGLEUSE"
     },
@@ -217,8 +217,9 @@
       "sk": "SINGLEUSE",
       "description": "Presence-only record backing nonces and assertion-replay markers; the namespaced digest key is all the state there is — storage never holds raw nonce or raw assertion material. The numeric ttl lets DynamoDB reap the item natively after expiry.",
       "attributes": {
-        "expires_at": "N (epoch seconds; evaluated by both claim operations)",
-        "ttl": "N (epoch seconds, DynamoDB TTL)"
+        "expires_at_precise": "N (epoch seconds with nine fractional digits; the expiry that every operation compares; absent from records written by 0.7.0 and earlier)",
+        "expires_at": "N (whole epoch seconds, rounded down; what 0.7.0 and earlier read and wrote, and the expiry of a record that has no expires_at_precise)",
+        "ttl": "N (whole epoch seconds, rounded up, DynamoDB TTL)"
       }
     },
     "AuthTransaction": {

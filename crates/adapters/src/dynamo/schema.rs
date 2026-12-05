@@ -433,10 +433,24 @@ pub fn single_use_pk(key: &str) -> String {
     format!("SINGLEUSE#{key}")
 }
 
-/// Builds the single-use-record item: `pk = SINGLEUSE#<key>`, `sk = SINGLEUSE`, with
-/// `expires_at` as epoch seconds (what the claim condition compares) and the duplicate
-/// numeric `ttl` attribute so DynamoDB's native expiry reaps the item. Storage holds
-/// only the namespaced digest and the expiry — never raw nonce/assertion material.
+/// The attribute of a single-use record that holds its expiry to the
+/// nanosecond, in the form of [`epoch_precise_attribute`]. Records written by
+/// 0.7.0 and earlier do not have it.
+pub const SINGLE_USE_PRECISE_EXPIRY: &str = "expires_at_precise";
+
+/// Builds the single-use-record item: `pk = SINGLEUSE#<key>`, `sk = SINGLEUSE`, the
+/// expiry, and the numeric `ttl` attribute so DynamoDB's native expiry reaps the item.
+/// Storage holds only the namespaced digest and the expiry — never raw nonce/assertion
+/// material.
+///
+/// The expiry is stored twice. `expires_at_precise` holds it to the nanosecond, so
+/// that the claim's condition and the reads compare the same instant.
+/// `expires_at` holds it in whole epoch seconds, rounded down, exactly as 0.7.0
+/// and earlier wrote it: an instance of such a version that runs beside this one
+/// during an upgrade, or after a rollback, parses `expires_at` as an integer and
+/// fails on anything else, after `take_single_use` has already deleted the
+/// record. `ttl` is rounded up, so DynamoDB never removes the record before it
+/// has expired.
 pub fn single_use_to_item(key: &str, expires_at: Timestamp) -> HashMap<String, AttributeValue> {
     let mut item = HashMap::new();
     item.insert("pk".to_string(), AttributeValue::S(single_use_pk(key)));
@@ -444,36 +458,42 @@ pub fn single_use_to_item(key: &str, expires_at: Timestamp) -> HashMap<String, A
         "sk".to_string(),
         AttributeValue::S(SINGLE_USE_SK.to_string()),
     );
-    // To the nanosecond, so that the claim's condition and the reads compare
-    // the same instant. `ttl` is rounded up, so DynamoDB never removes the
-    // record before it has expired.
     item.insert(
         "expires_at".to_string(),
+        AttributeValue::N(expires_at.as_second().to_string()),
+    );
+    item.insert(
+        SINGLE_USE_PRECISE_EXPIRY.to_string(),
         epoch_precise_attribute(expires_at),
     );
     item.insert("ttl".to_string(), epoch_ttl_attribute(expires_at));
     item
 }
 
-/// Reads back the numeric `expires_at` (epoch seconds) from a returned single-use item,
-/// re-validating stored data rather than trusting it (dev-guidelines §Store read).
+/// Reads back the expiry from a returned single-use item, re-validating stored data
+/// rather than trusting it (dev-guidelines §Store read): the precise
+/// `expires_at_precise` when the record has it, otherwise the whole epoch seconds
+/// of `expires_at`, which is all that a record written by 0.7.0 or earlier holds.
 pub fn item_single_use_expiry(item: &HashMap<String, AttributeValue>) -> Result<Timestamp> {
-    let raw = item
+    if let Some(precise) = item.get(SINGLE_USE_PRECISE_EXPIRY) {
+        return precise
+            .as_n()
+            .ok()
+            .and_then(|raw| parse_epoch_precise(raw))
+            .ok_or_else(|| Error::StoreError {
+                detail: format!("invalid attribute: {SINGLE_USE_PRECISE_EXPIRY}"),
+            });
+    }
+    let epoch = item
         .get("expires_at")
         .and_then(|v| v.as_n().ok())
         .ok_or_else(|| Error::StoreError {
             detail: "missing or invalid attribute: expires_at".to_string(),
+        })?
+        .parse::<i64>()
+        .map_err(|e| Error::StoreError {
+            detail: format!("invalid expires_at epoch seconds: {e}"),
         })?;
-    // Records written by earlier versions hold whole epoch seconds, later ones
-    // the precise form of `epoch_precise_attribute`.
-    if raw.contains('.') {
-        return parse_epoch_precise(raw).ok_or_else(|| Error::StoreError {
-            detail: format!("invalid expires_at epoch: {raw}"),
-        });
-    }
-    let epoch = raw.parse::<i64>().map_err(|e| Error::StoreError {
-        detail: format!("invalid expires_at epoch seconds: {e}"),
-    })?;
 
     Timestamp::from_second(epoch)
         .ok()
@@ -1871,18 +1891,35 @@ mod tests {
         let whole = expires_at.subsec_nanosecond() == 0;
         assert_eq!(ttl, expires_at.as_second() + i64::from(!whole));
 
-        // A record written before the expiry was stored precisely still reads.
+        // `expires_at` is what 0.7.0 and earlier wrote and read: whole epoch
+        // seconds, rounded down. Such an instance parses it as an integer, and
+        // fails on a fraction only after it has deleted the record.
+        let whole_seconds: i64 = item
+            .get("expires_at")
+            .unwrap()
+            .as_n()
+            .unwrap()
+            .parse()
+            .expect("an earlier version reads expires_at as an integer");
+        assert_eq!(whole_seconds, expires_at.as_second());
+
+        // A record written by such a version has no precise expiry, and still
+        // reads.
         let mut legacy = item.clone();
-        legacy.insert(
-            "expires_at".to_string(),
-            AttributeValue::N(expires_at.as_second().to_string()),
-        );
+        legacy.remove(SINGLE_USE_PRECISE_EXPIRY);
         assert_eq!(
-            item_single_use_expiry(&legacy)
-                .expect("whole seconds")
-                .as_second(),
-            expires_at.as_second()
+            item_single_use_expiry(&legacy).expect("whole seconds"),
+            Timestamp::from_second(expires_at.as_second()).expect("in range")
         );
+
+        // A precise expiry that does not parse is an error; the whole seconds
+        // beside it are not used in its place.
+        let mut corrupt = item.clone();
+        corrupt.insert(
+            SINGLE_USE_PRECISE_EXPIRY.to_string(),
+            AttributeValue::N("1.2.3".to_string()),
+        );
+        assert!(item_single_use_expiry(&corrupt).is_err());
     }
 
     /// Negative-space: a missing or malformed `expires_at` must be a typed StoreError,
