@@ -10,7 +10,7 @@ use oidc_exchange_core::domain::{
 use oidc_exchange_core::time::{Rfc3339, Timestamp};
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Row, SqlitePool};
+use sqlx::{ConnectOptions, Connection, Row, SqlitePool};
 use tracing::instrument;
 
 use oidc_exchange_core::cursor::KeysetCursor;
@@ -162,13 +162,29 @@ impl SqliteRepository {
     }
 }
 
-/// The path that opens a database in memory instead of a file.
-const IN_MEMORY_PATH: &str = ":memory:";
+/// Whether a database opened with `options` has no file behind it, so that it lasts only
+/// as long as a connection to it stays open: `:memory:`, a `file:` URI that SQLite opens
+/// in memory, or the private temporary database of an empty path.
+///
+/// SQLite is asked, on a connection that is then closed, instead of the path being
+/// parsed here: SQLite decodes percent-escapes, ignores a `#fragment`, and takes the
+/// last `mode=` of several, and a parser that disagreed on any of these would give a
+/// file the in-memory pool or an in-memory database the file pool.
+async fn has_no_file(options: &SqliteConnectOptions) -> std::result::Result<bool, sqlx::Error> {
+    let mut conn = options.connect().await?;
+    let file: Option<String> =
+        sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+            .fetch_one(&mut conn)
+            .await?;
+    conn.close().await?;
+    Ok(file.unwrap_or_default().is_empty())
+}
 
 /// Creates a SQLite connection pool, runs pragmas and migrations.
 ///
-/// With [`IN_MEMORY_PATH`], every call creates a separate, empty database that lasts as long
-/// as the returned pool.
+/// With `:memory:` or a `file:` URI to memory, every call creates a separate, empty
+/// database that lasts as long as the returned pool. The exception is a URI with
+/// `cache=shared`: pools opened with the same such URI in one process share one database.
 pub async fn create_pool(path: &str) -> std::result::Result<SqlitePool, Error> {
     let options = SqliteConnectOptions::new()
         .filename(path)
@@ -176,11 +192,15 @@ pub async fn create_pool(path: &str) -> std::result::Result<SqlitePool, Error> {
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .foreign_keys(true);
 
-    // Each connection to `:memory:` opens its own empty database, and closing the connection
-    // deletes it. So an in-memory pool holds one connection and never closes it. The pool
-    // must not test the connection before handing it out: sqlx closes a connection whose
-    // caller is cancelled during that test, for example when a client disconnects.
-    let pool_options = if path == IN_MEMORY_PATH {
+    // Each connection to a database without a file opens its own empty database (or, with
+    // `cache=shared`, shares one that is deleted when its last connection closes). So such
+    // a pool holds one connection and never closes it. The pool must not test the
+    // connection before handing it out: sqlx closes a connection whose caller is
+    // cancelled during that test, for example when a client disconnects.
+    let in_memory = has_no_file(&options).await.map_err(|e| Error::StoreError {
+        detail: e.to_string(),
+    })?;
+    let pool_options = if in_memory {
         SqlitePoolOptions::new()
             .max_connections(1)
             .idle_timeout(None)
@@ -1515,13 +1535,14 @@ impl SessionRepository for SqliteRepository {
         assert!(!key.is_empty(), "single-use key must be non-empty");
 
         // Insert-if-absent, with a live conflicting row overwritten only when it has
-        // already expired (`WHERE single_use.expires_at < ?now`): rows_affected is 1 for
+        // already expired (`WHERE single_use.expires_at <= ?now`, the complement of the
+        // `expires_at > ?now` that take and exists use): rows_affected is 1 for
         // exactly the winning claim, 0 when a live record holds the key. The unique
         // primary key makes check-and-insert one atomic statement.
         let result = sqlx::query(
             "INSERT INTO single_use (key, expires_at) VALUES (?1, ?2) \
              ON CONFLICT(key) DO UPDATE SET expires_at = excluded.expires_at \
-             WHERE single_use.expires_at < ?3",
+             WHERE single_use.expires_at <= ?3",
         )
         .bind(key)
         .bind(expires_at.to_rfc3339())
@@ -1935,6 +1956,9 @@ mod tests {
     /// positive per the constructor's precondition.
     const TEST_REUSE_RETENTION_SECS: u64 = 3600;
 
+    /// The path that opens a database in memory instead of a file.
+    const IN_MEMORY_PATH: &str = ":memory:";
+
     async fn create_test_repo() -> SqliteRepository {
         let pool = create_pool(IN_MEMORY_PATH).await.expect("create_pool");
         SqliteRepository::new(pool, TEST_REUSE_RETENTION_SECS)
@@ -2123,6 +2147,117 @@ mod tests {
             .await
             .expect("get")
             .is_none());
+    }
+
+    /// Every path that SQLite opens without a file gets the single-connection pool,
+    /// including the forms that only SQLite's own URI parsing recognises.
+    #[tokio::test]
+    async fn paths_without_a_file_get_the_in_memory_pool() {
+        for path in [
+            ":memory:",
+            "file::memory:",
+            "file::memory:?cache=shared",
+            "file:rem13_in_memory?mode=memory",
+            "file:rem13_in_memory?cache=shared&mode=memory",
+            // Percent-escapes are decoded and a fragment is ignored.
+            "file:%3Amemory%3A",
+            "file:rem13_in_memory?mode=%6Demory",
+            "file::memory:#fragment",
+            // The last `mode=` wins.
+            "file:rem13_in_memory?mode=rwc&mode=memory",
+            // An empty path is a private temporary database, one per connection.
+            "",
+            "file:",
+        ] {
+            let pool = create_pool(path).await.expect(path);
+            assert_eq!(pool.options().get_max_connections(), 1, "{path}");
+            assert!(pool.options().get_idle_timeout().is_none(), "{path}");
+            assert!(pool.options().get_max_lifetime().is_none(), "{path}");
+            assert!(
+                path.is_empty() || !std::path::Path::new(path).exists(),
+                "{path} was created as a file"
+            );
+            assert!(
+                !std::path::Path::new("rem13_in_memory").exists(),
+                "{path} created a file"
+            );
+            let repo = SqliteRepository::new(pool, TEST_REUSE_RETENTION_SECS);
+            assert_eq!(
+                repo.count_active_sessions().await.expect("count"),
+                0,
+                "{path}"
+            );
+        }
+    }
+
+    /// A database with a file gets the file pool, also when its path or URI
+    /// only looks like one to memory.
+    #[tokio::test]
+    async fn paths_to_a_file_get_the_file_pool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_path = dir.path().to_str().expect("utf8 path");
+        for (path, file) in [
+            (format!("{dir_path}/memory.sqlite3"), "memory.sqlite3"),
+            (format!("file:{dir_path}/uri.sqlite3"), "uri.sqlite3"),
+            (
+                format!("file:{dir_path}/rwc.sqlite3?mode=rwc"),
+                "rwc.sqlite3",
+            ),
+            // The query is part of the fragment, which SQLite ignores.
+            (
+                format!("file:{dir_path}/fragment.sqlite3#?mode=memory"),
+                "fragment.sqlite3",
+            ),
+            // The last `mode=` wins.
+            (
+                format!("file:{dir_path}/last.sqlite3?mode=memory&mode=rwc"),
+                "last.sqlite3",
+            ),
+        ] {
+            let pool = create_pool(&path).await.expect("create_pool");
+            assert_eq!(pool.options().get_max_connections(), 5, "{path}");
+            assert!(pool.options().get_idle_timeout().is_some(), "{path}");
+            let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(&pool)
+                .await
+                .expect("journal_mode");
+            assert_eq!(journal_mode, "wal", "{path}");
+            assert!(dir.path().join(file).exists(), "{path} created no file");
+            pool.close().await;
+        }
+    }
+
+    /// Pools opened with one `cache=shared` URI to memory share a database;
+    /// without it each pool has its own.
+    #[tokio::test]
+    async fn only_shared_cache_uris_share_an_in_memory_database() {
+        for (path, shared) in [
+            ("file:rem13_shared?mode=memory&cache=shared", true),
+            ("file:rem13_private?mode=memory", false),
+            (":memory:", false),
+        ] {
+            let first = SqliteRepository::new(
+                create_pool(path).await.expect("first pool"),
+                TEST_REUSE_RETENTION_SECS,
+            );
+            let second = SqliteRepository::new(
+                create_pool(path).await.expect("second pool"),
+                TEST_REUSE_RETENTION_SECS,
+            );
+            let expires_at = Timestamp::now() + SignedDuration::from_mins(5);
+            assert!(first
+                .put_single_use("nonce:shared", expires_at)
+                .await
+                .expect("put"));
+            assert_eq!(
+                second
+                    .single_use_exists("nonce:shared")
+                    .await
+                    .expect("exists"),
+                shared,
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3816,6 +3951,12 @@ mod tests {
     async fn single_use_consume_live_record_exactly_once() {
         let repo = create_test_repo().await;
         conformance::consume_live_record_exactly_once(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn single_use_answers_agree_around_expiry() {
+        let repo = create_test_repo().await;
+        conformance::answers_agree_around_expiry(&repo).await;
     }
 
     #[tokio::test]
