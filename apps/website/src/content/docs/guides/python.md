@@ -41,6 +41,14 @@ The method returns a dictionary with `status` (`int`), `headers` (a list of name
 
 ## Framework integration
 
+The snippets below mount the service at `/auth` and pass it paths that still start with `/auth`. Tell the service where it is mounted with `base_path`, and include the same path in `issuer`, so that the discovery document lists working URLs. Without `base_path`, every request under `/auth` gets a 404:
+
+```toml
+[server]
+issuer = "https://auth.example.com/auth"
+base_path = "/auth"
+```
+
 ### FastAPI
 
 ```python
@@ -84,16 +92,18 @@ def oidc_view(request, oidc_path=""):
         if key.startswith("HTTP_"):
             header_name = key[5:].replace("_", "-").lower()
             headers.append((header_name, value))
-    if "CONTENT_TYPE" in request.META:
+    # Skip empty values: `runserver` sets CONTENT_LENGTH to "" when a request has no body,
+    # and the service answers an empty content-length with a 400.
+    if request.META.get("CONTENT_TYPE"):
         headers.append(("content-type", request.META["CONTENT_TYPE"]))
-    if "CONTENT_LENGTH" in request.META:
+    if request.META.get("CONTENT_LENGTH"):
         headers.append(("content-length", request.META["CONTENT_LENGTH"]))
 
-    # Django hands you an already-decoded path segment, so mark path_is_raw False
-    # and pass the raw query string separately.
+    # request.path is decoded and still starts with /auth, which base_path removes.
+    # Mark path_is_raw False and pass the raw query string separately.
     response = oidc.handle_request_sync({
         "method": request.method,
-        "raw_path": f"/{oidc_path}".encode("utf-8"),
+        "raw_path": request.path.encode("utf-8"),
         "query": request.META.get("QUERY_STRING", "").encode("latin-1"),
         "headers": headers,
         "body": request.body,
@@ -101,8 +111,10 @@ def oidc_view(request, oidc_path=""):
     })
 
     django_response = HttpResponse(content=response["body"], status=response["status"])
+    del django_response.headers["Content-Type"]
+    # A Django response holds one value per header name; the service sends each name once.
     for name, value in response["headers"]:
-        django_response[name] = value
+        django_response.headers[name] = value
     return django_response
 
 urlpatterns = [

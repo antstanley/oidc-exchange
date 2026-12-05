@@ -2,6 +2,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Hono } from 'hono'
 import { serve } from '@hono/node-server'
+import { getConnInfo } from '@hono/node-server/conninfo'
 import { OidcExchange } from '@oidc-exchange/node'
 import { BodyTooLargeError, payloadTooLargeResponse, readBoundedRequestBody } from '../body-limit.js'
 
@@ -45,6 +46,10 @@ app.all('/auth/*', async (c) => {
     headers,
     body,
     pathIsRaw: true,
+    // The address that connected, for the per-address rate limits. Never take it from a header:
+    // list your proxies in `server.trusted_proxies` instead, and the service reads
+    // X-Forwarded-For itself.
+    peerAddress: getConnInfo(c).remote.address,
   })
 
   const responseHeaders = new Headers()

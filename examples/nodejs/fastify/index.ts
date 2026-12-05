@@ -49,10 +49,20 @@ app.all("/auth/*", async (request, reply) => {
     headers,
     body,
     pathIsRaw: true,
+    // The address that connected, for the per-address rate limits. Not `request.ip`, which reads
+    // X-Forwarded-For once `trustProxy` is set: list your proxies in `server.trusted_proxies`
+    // instead, and the service reads that header itself.
+    peerAddress: request.socket.remoteAddress,
   });
 
+  // `reply.header` replaces a header set earlier, except `set-cookie`, so pass each name once
+  // with all its values.
+  const responseHeaders = new Map<string, string[]>();
   for (const { name, value } of response.headers) {
-    reply.header(name, value);
+    responseHeaders.set(name, [...(responseHeaders.get(name) ?? []), value]);
+  }
+  for (const [name, values] of responseHeaders) {
+    reply.header(name, values.length === 1 ? values[0] : values);
   }
 
   reply.status(response.status).send(response.body);

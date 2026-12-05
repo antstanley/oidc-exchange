@@ -36,6 +36,10 @@ async function handler(request: Request) {
     headers,
     body,
     pathIsRaw: true,
+    // No `peerAddress`: a route handler cannot see the address that connected, and every header
+    // can be set by the client. Without it the per-address rate limits (`per_ip` and
+    // `per_ip_failures`) do not apply, so limit requests to /auth in the proxy, load balancer or
+    // firewall in front of Next.js. See README.md.
   })
 
   const responseHeaders = new Headers()
