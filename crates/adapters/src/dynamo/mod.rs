@@ -259,6 +259,24 @@ fn counter_adjustment(
 /// silently overwriting the other writer's change.
 const UPDATE_MAX_ATTEMPTS: u32 = 5;
 
+/// Whether a single-use record that expires at `expires_at` still holds its
+/// key: until that instant, but not at it. `put_single_use` may claim the key
+/// exactly when this is `false` ([`SINGLE_USE_CLAIM_CONDITION`]), and
+/// `take_single_use` and `single_use_exists` use this, so that all three agree.
+fn single_use_live(expires_at: Timestamp) -> bool {
+    expires_at > Timestamp::now()
+}
+
+/// The condition of `put_single_use`: no record holds the key, or the one that
+/// does has expired, by the same expiry that
+/// [`schema::item_single_use_expiry`] reads. That is the precise
+/// `expires_at_precise` if the record has it, and otherwise the whole seconds
+/// of `expires_at`, which is all that a record written by 0.7.0 or earlier
+/// holds. A comparison with an attribute that the item lacks is false.
+const SINGLE_USE_CLAIM_CONDITION: &str = "attribute_not_exists(pk) \
+     OR expires_at_precise <= :now \
+     OR (attribute_not_exists(expires_at_precise) AND expires_at <= :now)";
+
 /// Drives `update_user`'s version-conditional read-modify-write. Calls `attempt` (1-indexed)
 /// up to `UPDATE_MAX_ATTEMPTS` times; `attempt` performs one full read-patch-`PutItem` cycle
 /// and returns `Ok(Some(user))` on a successful, version-conditioned write, or `Ok(None)`
@@ -411,6 +429,10 @@ enum RosterSwap {
     Contended,
     /// The user's roster has no room for another hash. Nothing was written.
     RosterFull,
+    /// The roster does not name the live generation, which a second read still
+    /// finds. Nothing was written. Either a transaction was caught while it
+    /// committed, or the roster is corrupt; read both again to tell.
+    Unlisted,
 }
 
 /// The slice of a user's roster that one `SessionKind` selects: every family
@@ -824,15 +846,12 @@ impl DynamoRepository {
             // removes the item and its roster hash in one transaction, so a
             // fresh read now finds the item gone and this caller lost the
             // CAS with nothing written. An item that is still present while
-            // the roster omits it is corruption, never a lost race.
+            // the roster omits it is either a transaction caught half-visible
+            // or corruption; the caller tells them apart.
             if self.get_session_item(live_hash).await?.is_none() {
                 return Ok(RosterSwap::LostRace);
             }
-            return Err(Error::StoreError {
-                detail: "rotate_refresh_token: roster does not name the live generation it \
-                         rotates"
-                    .to_string(),
-            });
+            return Ok(RosterSwap::Unlisted);
         }
         let mut new_sessions: Vec<String> = roster
             .sessions
@@ -1736,36 +1755,43 @@ impl UserRepository for DynamoRepository {
         // rest of the aborted transaction.
         let counter_adjust = counter_adjustment(&self.table_name, None, &UserStatus::Active)?;
 
-        self.client
+        let create = self
+            .client
             .transact_write_items()
             .transact_items(TransactWriteItem::builder().put(user_put).build())
             .transact_items(TransactWriteItem::builder().put(guard_put).build())
             .transact_items(TransactWriteItem::builder().put(roster_seed).build())
-            .transact_items(counter_adjust)
-            .send()
-            .await
-            .map_err(|err| {
-                let is_uniqueness_conflict = match err.as_service_error() {
-                    Some(TransactWriteItemsError::TransactionCanceledException(tce)) => tce
-                        .cancellation_reasons()
-                        .iter()
-                        .any(|reason| reason.code() == Some(CONDITIONAL_CHECK_FAILED_CODE)),
-                    _ => false,
-                };
-
-                if is_uniqueness_conflict {
-                    Error::Conflict {
-                        detail: format!(
-                            "user already exists for external_id={} provider={}",
-                            user.external_id, user.provider
-                        ),
-                    }
-                } else {
-                    Self::store_err(err)
-                }
-            })?;
-
-        Ok(full_user)
+            .transact_items(counter_adjust);
+        // Every sign-up and status change writes the user counters, so two at
+        // the same moment collide there, and DynamoDB refuses one with nothing
+        // written. Wait and try again.
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let Err(err) = create.clone().send().await else {
+                return Ok(full_user);
+            };
+            let is_uniqueness_conflict = match err.as_service_error() {
+                Some(TransactWriteItemsError::TransactionCanceledException(tce)) => tce
+                    .cancellation_reasons()
+                    .iter()
+                    .any(|reason| reason.code() == Some(CONDITIONAL_CHECK_FAILED_CODE)),
+                _ => false,
+            };
+            if is_uniqueness_conflict {
+                return Err(Error::Conflict {
+                    detail: format!(
+                        "user already exists for external_id={} provider={}",
+                        user.external_id, user.provider
+                    ),
+                });
+            }
+            if attempt < UPDATE_MAX_ATTEMPTS && Self::transaction_contended(&err) {
+                Self::oauth21_backoff(attempt + 1).await;
+                continue;
+            }
+            return Err(Self::store_err(err));
+        }
     }
 
     #[instrument(skip(self, patch), fields(user_id))]
@@ -1777,12 +1803,12 @@ impl UserRepository for DynamoRepository {
         // of letting this write silently clobber the other writer's change; the loop
         // re-reads and retries against the new version, up to `UPDATE_MAX_ATTEMPTS`.
         retry_on_version_conflict(user_id, |attempt_number| async move {
-            let mut user = self
-                .get_user_by_id(user_id)
-                .await?
-                .ok_or_else(|| Error::StoreError {
-                    detail: format!("user not found: {user_id}"),
-                })?;
+            let mut user =
+                self.get_user_by_id(user_id)
+                    .await?
+                    .ok_or_else(|| Error::StoreError {
+                        detail: format!("user not found: {user_id}"),
+                    })?;
             let read_version = user.version;
             // The pre-patch status, for the counter adjustment below.
             let status_before = user.status.clone();
@@ -1876,14 +1902,11 @@ impl UserRepository for DynamoRepository {
                         )
                         .key("sk", AttributeValue::S(GUARD_SK.to_string()))
                         .condition_expression("user_id = :user_id")
-                        .expression_attribute_values(
-                            ":user_id",
-                            AttributeValue::S(user.id.clone()),
-                        )
+                        .expression_attribute_values(":user_id", AttributeValue::S(user.id.clone()))
                         .build()
                         .map_err(Self::store_err)?;
-                    transaction =
-                        transaction.transact_items(TransactWriteItem::builder().delete(guard_delete).build());
+                    transaction = transaction
+                        .transact_items(TransactWriteItem::builder().delete(guard_delete).build());
                 }
 
                 let outcome = transaction.send().await;
@@ -1891,21 +1914,23 @@ impl UserRepository for DynamoRepository {
                 match outcome {
                     Ok(_) => Ok(Some(user)),
                     Err(err) => {
-                        // `TransactionConflict`: another write to the user or to the
-                        // counters is in progress, and nothing was written here.
                         let is_version_conflict = match err.as_service_error() {
-                            Some(TransactWriteItemsError::TransactionCanceledException(tce)) => {
-                                tce.cancellation_reasons().iter().any(|reason| {
-                                    matches!(
-                                        reason.code(),
-                                        Some(CONDITIONAL_CHECK_FAILED_CODE | TRANSACTION_CONFLICT_CODE)
-                                    )
-                                })
-                            }
+                            Some(TransactWriteItemsError::TransactionCanceledException(tce)) => tce
+                                .cancellation_reasons()
+                                .iter()
+                                .any(|reason| reason.code() == Some(CONDITIONAL_CHECK_FAILED_CODE)),
                             _ => false,
                         };
-                        if !is_version_conflict {
+                        if !is_version_conflict && !Self::transaction_contended(&err) {
                             return Err(Self::store_err(err));
+                        }
+                        // `TransactionConflict`: another write to the user or to the
+                        // counters is still in progress, and nothing was written here.
+                        // Give it time to commit, or the next attempt only collides
+                        // again. A failed condition means that the other write has
+                        // committed, so that is read again at once.
+                        if !is_version_conflict && attempt_number < UPDATE_MAX_ATTEMPTS {
+                            Self::oauth21_backoff(attempt_number + 1).await;
                         }
                         tracing::debug!(
                             attempt = attempt_number,
@@ -1934,15 +1959,16 @@ impl UserRepository for DynamoRepository {
                 match outcome {
                     Ok(_) => Ok(Some(user)),
                     Err(err) => {
-                        let is_version_conflict = matches!(
-                            err.as_service_error(),
-                            Some(
-                                aws_sdk_dynamodb::operation::put_item::PutItemError::ConditionalCheckFailedException(_)
-                                | aws_sdk_dynamodb::operation::put_item::PutItemError::TransactionConflictException(_)
-                            )
-                        );
-                        if !is_version_conflict {
-                            return Err(Self::store_err(err));
+                        use aws_sdk_dynamodb::operation::put_item::PutItemError;
+                        match err.as_service_error() {
+                            Some(PutItemError::ConditionalCheckFailedException(_)) => {}
+                            // As above: wait for the other write to commit.
+                            Some(PutItemError::TransactionConflictException(_)) => {
+                                if attempt_number < UPDATE_MAX_ATTEMPTS {
+                                    Self::oauth21_backoff(attempt_number + 1).await;
+                                }
+                            }
+                            _ => return Err(Self::store_err(err)),
                         }
                         tracing::debug!(
                             attempt = attempt_number,
@@ -2400,13 +2426,28 @@ impl SessionRepository for DynamoRepository {
             .transact_items(TransactWriteItem::builder().put(session_put).build())
             .transact_items(roster_arm);
         self.prune_roster_in_turn(session).await;
-        let mut stored = store.clone().send().await;
-        if stored.as_ref().is_err_and(|err| Self::roster_full(err, 1)) {
-            self.prune_roster(&session.user_id).await;
-            stored = store.send().await;
+        // A refresh, sign-out or pruning of another of the user's sessions can
+        // write the roster at the same moment, and DynamoDB then refuses this
+        // transaction with nothing written. Wait and try again, as a rotation
+        // does: the caller may have used up a single-use code or assertion
+        // already, so its client cannot simply send the request again.
+        let mut pruned = false;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let Err(err) = store.clone().send().await else {
+                return Ok(());
+            };
+            let again = attempt < ROSTER_CAS_ATTEMPTS;
+            if again && Self::transaction_contended(&err) {
+                Self::oauth21_backoff(attempt + 1).await;
+            } else if again && !pruned && Self::roster_full(&err, 1) {
+                pruned = true;
+                self.prune_roster(&session.user_id).await;
+            } else {
+                return Err(Self::store_err(err));
+            }
         }
-        stored.map_err(Self::store_err)?;
-        Ok(())
     }
 
     #[instrument(skip(self, token_hash), fields(token_hash))]
@@ -2556,17 +2597,6 @@ impl SessionRepository for DynamoRepository {
             "rotate_refresh_token: user mismatch between live and replacement"
         );
 
-        let now = Timestamp::now();
-        let retired_record = (!legacy_row).then(|| {
-            retirement_record(
-                live_hash,
-                &live,
-                replacement,
-                self.reuse_retention_secs,
-                now,
-            )
-        });
-
         self.prune_roster_in_turn(replacement).await;
 
         // The roster arm is optimistic (see `rotate_against_roster`): when
@@ -2574,8 +2604,21 @@ impl SessionRepository for DynamoRepository {
         // between the roster read and the transaction, nothing is written
         // and the read is repeated.
         let mut roster_full = false;
+        let mut unlisted = false;
         for attempt in 1..=ROSTER_CAS_ATTEMPTS {
             let roster = self.get_user_roster(&replacement.user_id).await?;
+            // Dated by each attempt, just before it writes. The grace period
+            // runs from here, so a pruning or a wait before this point must not
+            // shorten it.
+            let retired_record = (!legacy_row).then(|| {
+                retirement_record(
+                    live_hash,
+                    &live,
+                    replacement,
+                    self.reuse_retention_secs,
+                    Timestamp::now(),
+                )
+            });
             match self
                 .rotate_against_roster(
                     live_hash,
@@ -2590,6 +2633,21 @@ impl SessionRepository for DynamoRepository {
                 RosterSwap::LostRace => return Ok(false),
                 RosterSwap::RosterMoved => {}
                 RosterSwap::Contended => Self::oauth21_backoff(attempt + 1).await,
+                // Separate reads can see a transaction that is committing in
+                // part: the roster already without the hash, the session not yet
+                // deleted. Read both again once; if they still disagree, the
+                // roster is corrupt.
+                RosterSwap::Unlisted if unlisted => {
+                    return Err(Error::StoreError {
+                        detail: "rotate_refresh_token: roster does not name the live \
+                                 generation it rotates"
+                            .to_string(),
+                    });
+                }
+                RosterSwap::Unlisted => {
+                    unlisted = true;
+                    Self::oauth21_backoff(attempt + 1).await;
+                }
                 RosterSwap::RosterFull if roster_full => {
                     return Err(Error::StoreError {
                         detail: "rotate_refresh_token: the user's session roster is full; revoke \
@@ -3294,7 +3352,8 @@ impl SessionRepository for DynamoRepository {
             "update_session_scopes: token_hash must not be empty"
         );
 
-        let outcome = self
+        use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
+        let update = self
             .client
             .update_item()
             .table_name(&self.table_name)
@@ -3308,24 +3367,26 @@ impl SessionRepository for DynamoRepository {
             .expression_attribute_names("#scopes", "scopes")
             .expression_attribute_values(":new", scopes_attribute(new_scopes))
             .expression_attribute_values(":scopes", scopes_attribute(expected_scopes))
-            .expression_attribute_values(":family_id", AttributeValue::S(family_id.to_string()))
-            .send()
-            .await;
-
-        match outcome {
-            Ok(_) => Ok(true),
-            Err(err) => {
-                let lost_race = matches!(
-                    err.as_service_error(),
-                    Some(aws_sdk_dynamodb::operation::update_item::UpdateItemError::ConditionalCheckFailedException(_))
-                );
-                if lost_race {
-                    Ok(false)
-                } else {
-                    Err(Self::store_err(err))
-                }
+            .expression_attribute_values(":family_id", AttributeValue::S(family_id.to_string()));
+        // A refresh of this session that is committing refuses the update with
+        // `TransactionConflict` and nothing written. Wait and try again, as
+        // `update_authorization_code_scopes` does; the condition then decides.
+        for attempt in 1..=OAUTH21_CAS_MAX_ATTEMPTS {
+            Self::oauth21_backoff(attempt).await;
+            let Err(err) = update.clone().send().await else {
+                return Ok(true);
+            };
+            match err.as_service_error() {
+                Some(UpdateItemError::ConditionalCheckFailedException(_)) => return Ok(false),
+                Some(UpdateItemError::TransactionConflictException(_)) => {}
+                _ => return Err(Self::store_err(err)),
             }
         }
+        Err(Error::StoreError {
+            detail: format!(
+                "update_session_scopes: still contested after {OAUTH21_CAS_MAX_ATTEMPTS} attempts"
+            ),
+        })
     }
 
     #[instrument(skip(self, key))]
@@ -3342,8 +3403,8 @@ impl SessionRepository for DynamoRepository {
             // exists at the key, or the one that does has already expired — so exactly
             // one of N racing claims can win, and an expired marker's key stays
             // reusable without any sweep having run.
-            .condition_expression("attribute_not_exists(pk) OR expires_at < :now")
-            .expression_attribute_values(":now", AttributeValue::N(now.as_second().to_string()))
+            .condition_expression(SINGLE_USE_CLAIM_CONDITION)
+            .expression_attribute_values(":now", epoch_precise_attribute(now))
             .send()
             .await;
 
@@ -3407,16 +3468,15 @@ impl SessionRepository for DynamoRepository {
                 // Re-validate the stored expiry (store reads never trust stored data),
                 // then report liveness: an item whose expiry has passed but which TTL
                 // has not yet reaped counts as absent.
-                let expires_at = item_single_use_expiry(&item)?;
-                Ok(expires_at > Timestamp::now())
+                Ok(single_use_live(item_single_use_expiry(&item)?))
             }
             None => Ok(false),
         }
     }
 
     /// Strongly consistent `GetItem`. An expired record that TTL has not yet
-    /// removed counts as absent, by the same whole-second comparison that lets
-    /// `put_single_use` claim its key again.
+    /// removed counts as absent, by the same comparison that lets
+    /// `put_single_use` claim its key again ([`single_use_live`]).
     #[instrument(skip(self, key))]
     async fn single_use_exists(&self, key: &str) -> Result<bool> {
         assert!(!key.is_empty(), "single-use key must be non-empty");
@@ -3432,7 +3492,7 @@ impl SessionRepository for DynamoRepository {
             .await
             .map_err(Self::store_err)?;
         match result.item {
-            Some(item) => Ok(item_single_use_expiry(&item)? > Timestamp::now()),
+            Some(item) => Ok(single_use_live(item_single_use_expiry(&item)?)),
             None => Ok(false),
         }
     }
@@ -9089,5 +9149,524 @@ mod tests {
             create_single_use_test_repo("concurrent-take-has-exactly-one-winner").await,
         );
         conformance::concurrent_take_has_exactly_one_winner(repo).await;
+    }
+
+    // -- Retries, and dates written at the right moment ------------------------
+
+    /// `item` in the JSON form of the DynamoDB API, for a mocked answer.
+    fn item_json(item: &HashMap<String, AttributeValue>) -> serde_json::Value {
+        fn value(attribute: &AttributeValue) -> serde_json::Value {
+            match attribute {
+                AttributeValue::S(text) => serde_json::json!({ "S": text }),
+                AttributeValue::N(number) => serde_json::json!({ "N": number }),
+                AttributeValue::Ss(set) => serde_json::json!({ "SS": set }),
+                AttributeValue::Ns(set) => serde_json::json!({ "NS": set }),
+                AttributeValue::Bool(flag) => serde_json::json!({ "BOOL": flag }),
+                AttributeValue::Null(_) => serde_json::json!({ "NULL": true }),
+                AttributeValue::L(list) => {
+                    serde_json::json!({ "L": list.iter().map(value).collect::<Vec<_>>() })
+                }
+                AttributeValue::M(map) => serde_json::json!({ "M": item_json(map) }),
+                other => panic!("no JSON form for {other:?} in these tests"),
+            }
+        }
+        serde_json::Value::Object(
+            item.iter()
+                .map(|(name, attribute)| (name.clone(), value(attribute)))
+                .collect(),
+        )
+    }
+
+    /// The answer to a `TransactWriteItems` that collided with another write on
+    /// statement `statement` of `statements`.
+    fn collided(statements: usize, statement: usize) -> wiremock::ResponseTemplate {
+        let reasons: Vec<_> = (0..statements)
+            .map(|index| {
+                let code = if index == statement {
+                    "TransactionConflict"
+                } else {
+                    "None"
+                };
+                serde_json::json!({ "Code": code })
+            })
+            .collect();
+        wiremock::ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "__type": "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+            "message": "Transaction cancelled",
+            "CancellationReasons": reasons,
+        }))
+    }
+
+    /// A first-generation session whose hash makes `prune_roster_in_turn` prune
+    /// (`prune`) or not.
+    fn session_that_prunes(tag: &str, prune: bool) -> Session {
+        let mut session = session_contract::family_chain(tag, 0, "usr_retry").gen0;
+        let hash = (0..)
+            .map(|n| session_contract::fixture_hash(&format!("{tag}:{n}")))
+            .find(|hash| hash.ends_with(['0', '1']) == prune)
+            .expect("some hash");
+        session.refresh_token_hash = Secret::new(hash);
+        session
+    }
+
+    /// A sign-in that collides in DynamoDB with another write to the user's
+    /// roster is tried again, and fails if that goes on.
+    #[tokio::test]
+    async fn a_sign_in_that_collides_is_retried() {
+        use wiremock::{MockServer, ResponseTemplate};
+
+        let session = session_that_prunes("dynamo:sign-in-collision", false);
+        for (collisions, succeeds) in [
+            (u64::from(ROSTER_CAS_ATTEMPTS) - 1, true),
+            (u64::from(ROSTER_CAS_ATTEMPTS), false),
+        ] {
+            let server = MockServer::start().await;
+            calls("TransactWriteItems")
+                .respond_with(collided(2, 1))
+                .up_to_n_times(collisions)
+                .expect(collisions)
+                .mount(&server)
+                .await;
+            calls("TransactWriteItems")
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+                .expect(u64::from(succeeds))
+                .mount(&server)
+                .await;
+
+            let stored = repo_at(&server).store_refresh_token(&session).await;
+            assert_eq!(stored.is_ok(), succeeds, "{collisions}: {stored:?}");
+        }
+    }
+
+    /// A sign-up that collides on the user counters with another sign-up is
+    /// tried again. A sign-up that finds the identity taken is not.
+    #[tokio::test]
+    async fn a_sign_up_that_collides_is_retried() {
+        use wiremock::{MockServer, ResponseTemplate};
+
+        let new_user = NewUser {
+            external_id: "ext-collision".to_string(),
+            provider: "google".to_string(),
+            email: None,
+            display_name: None,
+        };
+        for (collisions, succeeds) in [
+            (u64::from(UPDATE_MAX_ATTEMPTS) - 1, true),
+            (u64::from(UPDATE_MAX_ATTEMPTS), false),
+        ] {
+            let server = MockServer::start().await;
+            calls("TransactWriteItems")
+                .respond_with(collided(4, 3))
+                .up_to_n_times(collisions)
+                .expect(collisions)
+                .mount(&server)
+                .await;
+            calls("TransactWriteItems")
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+                .expect(u64::from(succeeds))
+                .mount(&server)
+                .await;
+
+            let created = repo_at(&server).create_user(&new_user).await;
+            assert_eq!(created.is_ok(), succeeds, "{collisions}: {created:?}");
+            if !succeeds {
+                assert!(matches!(created, Err(Error::StoreError { .. })));
+            }
+        }
+
+        let server = MockServer::start().await;
+        let taken = serde_json::json!({
+            "__type": "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+            "message": "Transaction cancelled",
+            "CancellationReasons": [
+                { "Code": "None" },
+                { "Code": "ConditionalCheckFailed" },
+                { "Code": "None" },
+                { "Code": "None" },
+            ],
+        });
+        calls("TransactWriteItems")
+            .respond_with(ResponseTemplate::new(400).set_body_json(taken))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let created = repo_at(&server).create_user(&new_user).await;
+        assert!(
+            matches!(created, Err(Error::Conflict { .. })),
+            "{created:?}"
+        );
+    }
+
+    /// A status change that collides with another write to the user or the
+    /// counters waits before it tries again, instead of colliding again at once.
+    #[tokio::test]
+    async fn a_status_change_that_collides_waits_before_it_tries_again() {
+        use wiremock::{MockServer, ResponseTemplate};
+
+        let user = User {
+            id: "usr_wait".to_string(),
+            external_id: "ext-wait".to_string(),
+            provider: "google".to_string(),
+            email: None,
+            display_name: None,
+            metadata: HashMap::new(),
+            claims: HashMap::new(),
+            status: UserStatus::Active,
+            version: 1,
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
+        };
+        let server = MockServer::start().await;
+        calls("GetItem")
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "Item": item_json(&user_to_item(&user)) })),
+            )
+            .mount(&server)
+            .await;
+        calls("TransactWriteItems")
+            .respond_with(collided(2, 1))
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        calls("TransactWriteItems")
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let patch = UserPatch {
+            email: None,
+            display_name: None,
+            metadata: None,
+            claims: None,
+            status: Some(UserStatus::Suspended),
+        };
+        let started = std::time::Instant::now();
+        let updated = repo_at(&server)
+            .update_user(&user.id, &patch)
+            .await
+            .expect("the third attempt is written");
+        assert_eq!(updated.status, UserStatus::Suspended);
+        // The waits before attempts 2 and 3.
+        let waited = Duration::from_millis(BATCH_WRITE_BACKOFF_BASE_MS * 3);
+        assert!(
+            started.elapsed() >= waited,
+            "tried again after {:?}, sooner than {waited:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Narrowing the scopes of a session that a refresh is writing at that
+    /// moment is tried again, as narrowing a code is.
+    #[tokio::test]
+    async fn narrowing_scopes_that_collides_is_retried() {
+        use wiremock::{MockServer, ResponseTemplate};
+
+        let collision = serde_json::json!({
+            "__type": "com.amazonaws.dynamodb.v20120810#TransactionConflictException",
+            "message": "Transaction is ongoing for the item",
+        });
+        let session = session_that_prunes("dynamo:narrow-collision", false);
+        let server = MockServer::start().await;
+        calls("UpdateItem")
+            .respond_with(ResponseTemplate::new(400).set_body_json(collision))
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        calls("UpdateItem")
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let narrowed = repo_at(&server)
+            .update_session_scopes(
+                &session.refresh_token_hash,
+                &session.family_id,
+                &["read".to_string(), "write".to_string()],
+                &["read".to_string()],
+            )
+            .await;
+        assert!(narrowed.expect("narrowed once the refresh has committed"));
+    }
+
+    /// A roster read can catch a refresh or sign-out of the session while it
+    /// commits: the roster no longer names the session, which is still there.
+    /// The rotation reads again instead of reporting corruption, and does so
+    /// only if the two still disagree.
+    #[tokio::test]
+    async fn a_rotation_reads_a_roster_again_that_omits_its_session_once() {
+        use wiremock::matchers::body_string_contains;
+        use wiremock::{MockServer, ResponseTemplate};
+
+        let chain = session_contract::family_chain("dynamo:half-visible", 0, "usr_half");
+        let mut replacement = chain.gen1.clone();
+        replacement.refresh_token_hash =
+            session_that_prunes("dynamo:half-visible", false).refresh_token_hash;
+        let roster = |sessions: &[&Session]| {
+            let mut item = HashMap::from([
+                (
+                    "pk".to_string(),
+                    AttributeValue::S("USER#usr_half".to_string()),
+                ),
+                ("sk".to_string(), AttributeValue::S("USER".to_string())),
+                (
+                    "families".to_string(),
+                    AttributeValue::M(HashMap::from([(
+                        chain.family_id.clone(),
+                        FamilyRoster::new(
+                            chain.gen0.refresh_token_hash.expose().clone(),
+                            vec![chain.gen0.refresh_token_hash.expose().clone()],
+                            SessionKind::FirstParty,
+                        )
+                        .to_attribute(),
+                    )])),
+                ),
+            ]);
+            if !sessions.is_empty() {
+                item.insert(
+                    "sessions".to_string(),
+                    AttributeValue::Ss(
+                        sessions
+                            .iter()
+                            .map(|session| session.refresh_token_hash.expose().clone())
+                            .collect(),
+                    ),
+                );
+            }
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "Item": item_json(&item) }))
+        };
+
+        for (omissions, succeeds) in [(1, true), (2, false)] {
+            let server = MockServer::start().await;
+            calls("GetItem")
+                .and(body_string_contains("SESSION#"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(found(&chain.gen0)))
+                .mount(&server)
+                .await;
+            calls("GetItem")
+                .and(body_string_contains("USER#usr_half"))
+                .respond_with(roster(&[]))
+                .up_to_n_times(omissions)
+                .expect(omissions)
+                .mount(&server)
+                .await;
+            calls("GetItem")
+                .and(body_string_contains("USER#usr_half"))
+                .respond_with(roster(&[&chain.gen0]))
+                .mount(&server)
+                .await;
+            calls("TransactWriteItems")
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+                .expect(u64::from(succeeds))
+                .mount(&server)
+                .await;
+
+            let rotated = repo_at(&server)
+                .rotate_refresh_token(chain.gen0.refresh_token_hash.expose(), &replacement)
+                .await;
+            if succeeds {
+                assert!(rotated.expect("rotated after one more read"));
+            } else {
+                let error = rotated.expect_err("a roster that keeps omitting it is corrupt");
+                assert!(
+                    error.to_string().contains("roster does not name"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    /// A pruning that takes a while runs before the rotation is written. The
+    /// retirement record is dated when it is written, so the grace period of
+    /// the replaced token is not shortened by the pruning.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_slow_pruning_does_not_date_the_replacement_early() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-slow-pruning";
+        const PRUNING: Duration = Duration::from_millis(1_500);
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let user = "usr_slow_pruning";
+        seed_fixture_users(&client, TABLE, &[user]).await;
+        let chain = session_contract::family_chain("dynamo:slow-pruning", 0, user);
+        let mut replacement = chain.gen1.clone();
+        replacement.refresh_token_hash =
+            session_that_prunes("dynamo:slow-pruning", true).refresh_token_hash;
+
+        // The rotation reads the session with `GetItem`; everything the
+        // pruning reads comes after that.
+        let repo = repo_with_hook(TABLE, |operation, earlier| {
+            if (operation, earlier) == ("GetItem", 1) {
+                std::thread::sleep(PRUNING);
+            }
+        })
+        .await;
+        let plain =
+            DynamoRepository::new(client.clone(), TABLE.to_string(), TEST_REUSE_RETENTION_SECS);
+        plain.store_refresh_token(&chain.gen0).await.expect("store");
+
+        let started = Timestamp::now();
+        assert!(repo
+            .rotate_refresh_token(chain.gen0.refresh_token_hash.expose(), &replacement)
+            .await
+            .expect("rotate"));
+        let retired_at = match plain
+            .resolve_refresh_token(chain.gen0.refresh_token_hash.expose())
+            .await
+            .expect("resolve")
+        {
+            RefreshResolution::Superseded { retired_at, .. } => retired_at,
+            other => panic!("expected the replaced token, got {other:?}"),
+        };
+        let earliest = started + SignedDuration::try_from(PRUNING).expect("duration");
+        assert!(
+            retired_at >= earliest,
+            "dated {retired_at}, before the pruning ended at {earliest}"
+        );
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
+    /// `put_single_use`, `take_single_use` and `single_use_exists` agree about
+    /// a record that expires within the current second: it holds its key until
+    /// it expires, and not after.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn single_use_answers_agree_within_a_second_of_expiry() {
+        let repo = create_single_use_test_repo("answers-agree-within-a-second").await;
+        const LEFT: Duration = Duration::from_millis(400);
+        // Start early in a second, so that the record expires within it.
+        while Timestamp::now().subsec_nanosecond() > 300_000_000 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let expires_at = Timestamp::now() + SignedDuration::try_from(LEFT).expect("duration");
+        let (a, b) = (
+            "single_use:within-a-second:a",
+            "single_use:within-a-second:b",
+        );
+        for key in [a, b] {
+            assert!(repo.put_single_use(key, expires_at).await.expect("put"));
+        }
+        let exists = repo.single_use_exists(a).await.expect("exists");
+        let claimed = repo.put_single_use(a, expires_at).await.expect("put again");
+        let taken = repo.take_single_use(b).await.expect("take");
+        assert!(Timestamp::now() < expires_at, "the checks took too long");
+        assert!(exists, "a record holds its key until it expires");
+        assert!(!claimed, "a live record cannot be claimed again");
+        assert!(taken, "a live record can be taken");
+
+        tokio::time::sleep(LEFT).await;
+        assert!(!repo.single_use_exists(a).await.expect("exists"));
+        assert!(repo
+            .put_single_use(a, Timestamp::now() + SignedDuration::from_mins(1))
+            .await
+            .expect("claim after expiry"));
+    }
+
+    /// During an upgrade, and after a rollback, instances of 0.7.0 and of this
+    /// version share the table. 0.7.0 reads `expires_at` as a whole number of
+    /// seconds, and fails on anything else after it has deleted the record, so
+    /// that is what this version still writes there. Each version honours a
+    /// record of the other: a live one holds its key, an expired one does not.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn single_use_records_are_shared_with_an_earlier_version() {
+        const TABLE: &str = "oidc-exchange-single-use-test-shared-with-an-earlier-version";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let repo = DynamoRepository::new(client.clone(), TABLE.to_string(), 3600);
+
+        // What 0.7.0's `put_single_use` sends.
+        let earlier_put = |key: &'static str, expires_at: Timestamp| {
+            let item = HashMap::from([
+                ("pk".to_string(), AttributeValue::S(single_use_pk(key))),
+                (
+                    "sk".to_string(),
+                    AttributeValue::S(schema::SINGLE_USE_SK.to_string()),
+                ),
+                (
+                    "expires_at".to_string(),
+                    AttributeValue::N(expires_at.as_second().to_string()),
+                ),
+                (
+                    "ttl".to_string(),
+                    AttributeValue::N(expires_at.as_second().to_string()),
+                ),
+            ]);
+            let put = client
+                .put_item()
+                .table_name(TABLE)
+                .set_item(Some(item))
+                .condition_expression("attribute_not_exists(pk) OR expires_at < :now")
+                .expression_attribute_values(
+                    ":now",
+                    AttributeValue::N(Timestamp::now().as_second().to_string()),
+                );
+            async move { put.send().await.is_ok() }
+        };
+        // What 0.7.0's `take_single_use` and `single_use_exists` make of the
+        // item they get: `Err` is its store error.
+        let earlier_expiry = |item: &HashMap<String, AttributeValue>| {
+            item["expires_at"]
+                .as_n()
+                .expect("a number")
+                .parse::<i64>()
+                .map(|seconds| Timestamp::from_second(seconds).expect("in range"))
+        };
+        let stored = |key: &'static str| {
+            let get = client
+                .get_item()
+                .table_name(TABLE)
+                .key("pk", AttributeValue::S(single_use_pk(key)))
+                .key("sk", AttributeValue::S(schema::SINGLE_USE_SK.to_string()))
+                .consistent_read(true);
+            async move { get.send().await.expect("get").item.expect("stored") }
+        };
+        let later = Timestamp::now() + SignedDuration::from_mins(5);
+        let earlier = Timestamp::now() - SignedDuration::from_secs(5);
+
+        // A record of this version, read and claimed by 0.7.0.
+        let (live, expired) = (
+            "single_use:shared:new-live",
+            "single_use:shared:new-expired",
+        );
+        assert!(repo.put_single_use(live, later).await.expect("put"));
+        assert!(repo.put_single_use(expired, earlier).await.expect("put"));
+        let read = earlier_expiry(&stored(live).await).expect("0.7.0 can read the record");
+        assert!(read > Timestamp::now(), "0.7.0 finds the record live");
+        assert!(
+            !earlier_put(live, later).await,
+            "0.7.0 does not claim a live key"
+        );
+        assert!(
+            earlier_put(expired, later).await,
+            "0.7.0 claims an expired key"
+        );
+        // 0.7.0 replaced the whole item, so nothing of the expired record is
+        // left to make this version think that the key is free.
+        assert!(repo.single_use_exists(expired).await.expect("exists"));
+        assert!(!repo.put_single_use(expired, later).await.expect("put"));
+        assert!(repo.take_single_use(expired).await.expect("take"));
+
+        // A record of 0.7.0, read and claimed by this version.
+        let (live, expired) = (
+            "single_use:shared:old-live",
+            "single_use:shared:old-expired",
+        );
+        assert!(earlier_put(live, later).await);
+        assert!(earlier_put(expired, earlier).await);
+        assert!(repo.single_use_exists(live).await.expect("exists"));
+        assert!(!repo.put_single_use(live, later).await.expect("put"));
+        assert!(repo.take_single_use(live).await.expect("take"));
+        assert!(!repo.single_use_exists(expired).await.expect("exists"));
+        assert!(repo.put_single_use(expired, later).await.expect("put"));
+        assert!(repo.single_use_exists(expired).await.expect("exists"));
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
     }
 }
