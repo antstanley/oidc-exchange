@@ -1909,6 +1909,12 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn short_and_past_expiries_are_accepted() {
+            let repo = create_test_repo().await;
+            single_use_conformance::short_and_past_expiries_are_accepted(&repo).await;
+        }
+
+        #[tokio::test]
         async fn concurrent_put_has_exactly_one_winner() {
             let repo = std::sync::Arc::new(create_test_repo().await);
             single_use_conformance::concurrent_put_has_exactly_one_winner(repo).await;

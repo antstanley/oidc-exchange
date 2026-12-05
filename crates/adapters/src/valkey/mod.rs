@@ -10,7 +10,7 @@ use oidc_exchange_core::error::{Error, Result};
 use oidc_exchange_core::ports::repository::AUTH_CODE_LOOKBACK_MAX;
 use oidc_exchange_core::ports::SessionRepository;
 use oidc_exchange_core::secret::Secret;
-use oidc_exchange_core::time::{parse_rfc3339, saturating_add, Rfc3339, Timestamp};
+use oidc_exchange_core::time::{parse_rfc3339, saturating_add, Rfc3339, SignedDuration, Timestamp};
 use tracing::instrument;
 
 /// The minimum TTL, in seconds, a session may be stored with. `store_refresh_token` computes
@@ -18,11 +18,6 @@ use tracing::instrument;
 /// strictly in the future, so the write is rejected before any key is created (no immortal or
 /// already-expired Valkey key is ever written).
 const SESSION_TTL_SECONDS_MIN: i64 = 1;
-
-/// The same floor for single-use records: a `put_single_use` whose `expires_at` is not
-/// strictly in the future would need `SET … EX 0` (rejected server-side) or worse, so it
-/// is refused before any key is created rather than writing a born-dead record.
-const SINGLE_USE_TTL_SECONDS_MIN: i64 = 1;
 
 /// The `COUNT` hint, in keys per page, passed to every `SCAN` issued by `cleanup_expired_sessions`.
 /// This only advises the server on page size; it does not bound the total number of keys
@@ -361,7 +356,8 @@ return 1
 /// ARGV[6] the code's TTL in milliseconds · ARGV[7] the code's index member
 /// ([`code_index_member`]) · ARGV[8] the index key's TTL in seconds · ARGV[9]
 /// epoch seconds before which an indexed `expires_at` is out of every
-/// listing's reach; those members are dropped. Returns `{0, ''}` (absent,
+/// listing's reach; those members are dropped, and so is a member that does
+/// not start with a number, which no listing could read. Returns `{0, ''}` (absent,
 /// expired, or wrong state), `{1, ''}` (nonce mismatch), `{3, ''}` (a code
 /// already exists under the hash) — all having written nothing — or `{2,
 /// row}` with the transaction as it stood before deletion.
@@ -379,7 +375,8 @@ end
 redis.call('DEL', KEYS[1])
 redis.call('SET', KEYS[2], ARGV[5], 'PX', ARGV[6])
 for _, member in ipairs(redis.call('SMEMBERS', KEYS[3])) do
-  if tonumber(string.match(member, '^%d+')) < tonumber(ARGV[9]) then
+  local expires = tonumber(string.match(member, '^-?%d+'))
+  if expires == nil or expires < tonumber(ARGV[9]) then
     redis.call('SREM', KEYS[3], member)
   end
 end
@@ -885,6 +882,22 @@ impl ValkeySessionRepository {
         Ok(())
     }
 
+    /// Log a failure of the bookkeeping that follows a committed delete: the
+    /// counter decrement or an index-set removal. The delete stands, so the
+    /// revocation is reported as done. The counter is reconciled state that
+    /// `cleanup_expired_sessions` repairs, and a set member whose session is
+    /// gone is skipped by every reader and pruned by the same cleanup.
+    fn log_after_delete(step: &'static str, result: Result<()>) {
+        if let Err(error) = result {
+            tracing::warn!(
+                step,
+                %error,
+                "a session was deleted, but the bookkeeping after it failed; \
+                 cleanup_expired_sessions repairs it"
+            );
+        }
+    }
+
     /// Fetch one retirement record by hash, if it is still retained. Inherent
     /// helper (not a port method): `resolve_refresh_token` needs the raw
     /// record to evaluate the successor pointer, while `/revoke`'s liveness
@@ -927,38 +940,15 @@ impl ValkeySessionRepository {
         }))
     }
 
-    /// Delete `set_key` once it holds no members, so an emptied index set
-    /// does not linger as an empty key.
-    async fn drop_set_if_empty(&self, set_key: &str) -> Result<()> {
-        let remaining: u64 = self
-            .client
-            .scard(set_key)
-            .await
-            .map_err(|e| Error::StoreError {
-                detail: e.to_string(),
-            })?;
-        if remaining == 0 {
-            self.client
-                .del::<(), _>(set_key)
-                .await
-                .map_err(|e| Error::StoreError {
-                    detail: e.to_string(),
-                })?;
-        }
-        Ok(())
-    }
-
-    /// Remove `token_hash` from `{prefix}family:{family_id}`, dropping the
-    /// set if that emptied it.
+    /// Remove `token_hash` from `{prefix}family:{family_id}`. Valkey deletes
+    /// the set with its last member.
     async fn remove_family_member(&self, family_id: &str, token_hash: &str) -> Result<()> {
-        let family_key = self.family_key(family_id);
         self.client
-            .srem::<(), _, _>(&family_key, token_hash)
+            .srem::<(), _, _>(self.family_key(family_id), token_hash)
             .await
             .map_err(|e| Error::StoreError {
                 detail: e.to_string(),
-            })?;
-        self.drop_set_if_empty(&family_key).await
+            })
     }
 
     /// One `EVAL` of [`REVOKE_USER_SESSIONS_SCRIPT`] for `user_id`, with
@@ -990,7 +980,10 @@ impl ValkeySessionRepository {
                 })?;
             // Reconciled state, not an invariant: clamped, never asserted
             // (see `decr_counter_clamped`).
-            self.decr_counter_clamped(deleted_count_i64).await?;
+            Self::log_after_delete(
+                "decrement the session counter",
+                self.decr_counter_clamped(deleted_count_i64).await,
+            );
         }
         Ok(deleted_count)
     }
@@ -1433,20 +1426,27 @@ impl SessionRepository for ValkeySessionRepository {
             "DEL of a single key must return 0 or 1, got {deleted_count}"
         );
 
+        // The session is gone from here on, so nothing after this fails the
+        // revocation (see `log_after_delete`).
         if deleted_count == 1 {
             // Reconciled state, not an invariant: a decrement landing below
             // zero is drift that cleanup repairs — clamped to zero with one
             // structured warning, never an assert (see `decr_counter_clamped`).
-            self.decr_counter_clamped(1).await?;
+            Self::log_after_delete(
+                "decrement the session counter",
+                self.decr_counter_clamped(1).await,
+            );
         }
 
         if let Some(user_id) = user_id {
-            self.client
+            let removed = self
+                .client
                 .srem::<(), _, _>(self.user_sessions_key(&user_id), token_hash)
                 .await
                 .map_err(|e| Error::StoreError {
                     detail: e.to_string(),
-                })?;
+                });
+            Self::log_after_delete("remove the session from the user's set", removed);
         }
 
         Ok(deleted_count == 1)
@@ -1494,7 +1494,10 @@ impl SessionRepository for ValkeySessionRepository {
 
         // One clamped decrement for the whole family, not per delete.
         if live_deleted > 0 {
-            self.decr_counter_clamped(live_deleted).await?;
+            Self::log_after_delete(
+                "decrement the session counter",
+                self.decr_counter_clamped(live_deleted).await,
+            );
         }
 
         Ok(removed.unsigned_abs())
@@ -1670,23 +1673,9 @@ impl SessionRepository for ValkeySessionRepository {
                 removed_members += srem_count;
             }
 
-            // Delete the set once it holds no members, so a fully-revoked or
-            // naturally-expired family's set does not linger forever.
-            let remaining: u64 =
-                self.client
-                    .scard(&set_key)
-                    .await
-                    .map_err(|e| Error::StoreError {
-                        detail: e.to_string(),
-                    })?;
-            if remaining == 0 {
-                self.client
-                    .del::<(), _>(&set_key)
-                    .await
-                    .map_err(|e| Error::StoreError {
-                        detail: e.to_string(),
-                    })?;
-            }
+            // Valkey deletes a set with its last member. Deleting it here as well could
+            // drop a session that was stored in the family meanwhile, which
+            // revoking the family would then miss.
         }
 
         // Pass 2: reconcile the counter. INCR (on store) and DECR (on explicit revoke) never
@@ -1704,6 +1693,8 @@ impl SessionRepository for ValkeySessionRepository {
             })?;
         let live_count = live_keys.len() as u64;
 
+        // A sign-in or revocation may change the counter as soon as it is set,
+        // so it is not read back: it is reconciled state, not an invariant.
         let active_sessions_key = self.active_sessions_key();
         self.client
             .set::<(), _, _>(&active_sessions_key, live_count, None, None, false)
@@ -1711,19 +1702,6 @@ impl SessionRepository for ValkeySessionRepository {
             .map_err(|e| Error::StoreError {
                 detail: e.to_string(),
             })?;
-
-        let reconciled: Option<u64> =
-            self.client
-                .get(&active_sessions_key)
-                .await
-                .map_err(|e| Error::StoreError {
-                    detail: e.to_string(),
-                })?;
-        assert_eq!(
-            reconciled.unwrap_or(0),
-            live_count,
-            "the reconciled active_sessions counter must equal the counted live session keys"
-        );
 
         Ok(removed_members)
     }
@@ -1913,18 +1891,26 @@ impl SessionRepository for ValkeySessionRepository {
     async fn put_single_use(&self, key: &str, expires_at: Timestamp) -> Result<bool> {
         assert!(!key.is_empty(), "single-use key must be non-empty");
 
-        let ttl_seconds = (expires_at - Timestamp::now()).as_secs();
-        if ttl_seconds < SINGLE_USE_TTL_SECONDS_MIN {
-            return Err(Error::StoreError {
-                detail: format!(
-                    "refusing to store single-use record with non-future expires_at \
-                     (ttl_seconds={ttl_seconds})"
-                ),
-            });
+        // A record whose expiry has passed is absent as soon as it is written,
+        // so such a claim writes nothing. Like the other stores, it wins exactly
+        // when no live record holds the key.
+        let ttl = expires_at - Timestamp::now();
+        if ttl <= SignedDuration::ZERO {
+            let present: i64 = self
+                .client
+                .exists(self.single_use_key(key))
+                .await
+                .map_err(|e| Error::StoreError {
+                    detail: e.to_string(),
+                })?;
+            return Ok(present == 0);
         }
-        debug_assert!(ttl_seconds >= SINGLE_USE_TTL_SECONDS_MIN);
+        // Rounded up to the millisecond, so the key never expires before the
+        // record does.
+        let ttl_millis = i64::try_from((ttl.as_nanos() + 999_999) / 1_000_000).unwrap_or(i64::MAX);
+        debug_assert!(ttl_millis >= 1);
 
-        // SET … NX EX is one atomic server-side operation: it writes only when the key
+        // SET … NX PX is one atomic server-side operation: it writes only when the key
         // is absent and arms the native TTL in the same breath, so a lost race leaves
         // no partial state and an unswept record can never outlive its expiry.
         let value = expires_at.to_rfc3339();
@@ -1933,7 +1919,7 @@ impl SessionRepository for ValkeySessionRepository {
             .set(
                 self.single_use_key(key),
                 value,
-                Some(Expiration::EX(ttl_seconds)),
+                Some(Expiration::PX(ttl_millis)),
                 Some(SetOptions::NX),
                 false,
             )
@@ -2367,7 +2353,7 @@ impl SessionRepository for ValkeySessionRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oidc_exchange_core::time::SignedDuration;
+
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -2863,32 +2849,128 @@ mod tests {
         );
     }
 
+    /// Replace `key` with a list, so that every set or counter command on it
+    /// fails with `WRONGTYPE`.
+    async fn break_key(repo: &ValkeySessionRepository, key: &str) {
+        let _: () = repo.client.del(key).await.expect("del");
+        let _: () = repo
+            .client
+            .rpush(key, "not a set or a counter")
+            .await
+            .expect("rpush");
+    }
+
+    /// A revocation that has deleted the session reports success, even if the
+    /// bookkeeping after the delete fails: the session is gone, and a client
+    /// that is told otherwise retries and is answered as if its token were
+    /// unknown. The counter is repaired by the next cleanup.
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn a_revocation_that_deleted_the_session_succeeds() {
+        let repo = create_test_repo().await;
+        let user = "usr_revoked_with_broken_bookkeeping";
+        let user_set = repo.user_sessions_key(user);
+        let counter = repo.active_sessions_key();
+        let hash = |case: usize| format!("hash_broken_bookkeeping_{case}");
+        let fresh = async |case: usize| {
+            let session = sample_session(user, &hash(case), 600);
+            repo.store_refresh_token(&session).await.expect("store");
+            session.refresh_token_hash
+        };
+
+        for (case, broken) in [counter.clone(), user_set.clone()].iter().enumerate() {
+            let token_hash = fresh(case).await;
+            break_key(&repo, broken).await;
+            let revoked = repo.revoke_session(&token_hash).await;
+            assert!(matches!(revoked, Ok(true)), "{broken}: {revoked:?}");
+            let found = repo.get_session_by_refresh_token(&token_hash).await;
+            assert!(matches!(found, Ok(None)), "{broken}: {found:?}");
+            let _: () = repo.client.del(broken).await.expect("repair");
+        }
+
+        fresh(2).await;
+        break_key(&repo, &counter).await;
+        let revoked = repo.revoke_family("fam_0000000000000000000000000a").await;
+        assert!(matches!(revoked, Ok(1)), "{revoked:?}");
+        let _: () = repo.client.del(&counter).await.expect("repair");
+
+        fresh(3).await;
+        break_key(&repo, &counter).await;
+        let revoked = repo.revoke_all_user_sessions(user).await;
+        assert!(matches!(revoked, Ok(1)), "{revoked:?}");
+        let live = repo
+            .list_live_sessions(user, Timestamp::now(), usize::MAX)
+            .await;
+        assert!(live.expect("list").is_empty());
+
+        repo.cleanup_expired_sessions().await.expect("cleanup");
+        assert_eq!(repo.count_active_sessions().await.expect("count"), 0);
+        cleanup_prefix(&repo).await;
+    }
+
+    /// A session is stored in a family while the cleanup prunes that family's
+    /// set of an expired member. Revoking the family afterwards must still end
+    /// the session: the cleanup must not drop the set once it looked empty.
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn a_session_stored_during_cleanup_stays_in_its_family() {
+        let repo = create_test_repo().await;
+        let family = "fam_0000000000000000000000000a";
+        for round in 0..24_usize {
+            let _: () = repo
+                .client
+                .sadd(repo.family_key(family), "hash_of_an_expired_session")
+                .await
+                .expect("seed a family set that only names an expired session");
+
+            let user = format!("usr_cleanup_family_{round}");
+            let hash = format!("hash_family_{round}");
+            let sign_in = async {
+                for _ in 0..round % 12 {
+                    repo.count_active_sessions().await.expect("round trip");
+                }
+                repo.store_refresh_token(&sample_session(&user, &hash, 60))
+                    .await
+            };
+            let (cleaned, stored) = tokio::join!(repo.cleanup_expired_sessions(), sign_in);
+            cleaned.expect("cleanup");
+            stored.expect("store");
+
+            let revoked = repo.revoke_family(family).await.expect("revoke");
+            let found = repo
+                .get_session_by_refresh_token(&Secret::new(hash))
+                .await
+                .expect("read");
+            assert!(
+                found.is_none(),
+                "round {round}: the session outlived its family"
+            );
+            assert_eq!(revoked, 1, "round {round}");
+        }
+        cleanup_prefix(&repo).await;
+    }
+
     /// A user whose sessions have all expired signs in while the cleanup is
-    /// emptying their set. The set must still name the new session afterwards:
-    /// otherwise no listing finds it and no bulk revocation ends it.
+    /// emptying their set, or while it resets the session counter. The set
+    /// must still name the new session afterwards: otherwise no listing finds
+    /// it and no bulk revocation ends it. And the cleanup must not fail
+    /// because the counter changed after it reset it.
     #[tokio::test]
     #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
     async fn a_sign_in_during_cleanup_stays_listed() {
         let repo = create_test_repo().await;
-        for round in 0..40_usize {
+        for round in 0..48_usize {
             let user = format!("usr_cleanup_sign_in_{round}");
-            // The family set keeps the cleanup busy after the user's set, so
-            // that the sign-in is over before the cleanup resets the counter.
-            for set_key in [
-                repo.user_sessions_key(&user),
-                repo.family_key("fam_of_an_expired_session"),
-            ] {
-                let _: () = repo
-                    .client
-                    .sadd(set_key, "hash_of_an_expired_session")
-                    .await
-                    .expect("seed a set that only names an expired session");
-            }
+            let _: () = repo
+                .client
+                .sadd(repo.user_sessions_key(&user), "hash_of_an_expired_session")
+                .await
+                .expect("seed a set that only names an expired session");
 
             // Both sides share one connection and advance one round trip at a
             // time, so this places the sign-in after each step of the cleanup.
             let sign_in = async {
-                for _ in 0..round % 8 {
+                for _ in 0..round % 12 {
                     repo.count_active_sessions().await.expect("round trip");
                 }
                 repo.store_refresh_token(&sample_session(&user, &format!("hash_{round}"), 60))
@@ -3154,6 +3236,42 @@ mod tests {
             members().await,
             HashSet::from([code_index_member(&first), code_index_member(&third)])
         );
+        cleanup_prefix(&repo).await;
+    }
+
+    /// A user's code index that names a member the approval cannot date, such
+    /// as one written by hand or before 1970, does not make approvals fail:
+    /// the approval drops it with the expired members and stores the code.
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn an_undatable_code_index_member_does_not_stop_an_approval() {
+        use oidc_exchange_test_utils::oauth21_contract as oauth;
+
+        let repo = create_test_repo().await;
+        let tag = "valkey-undatable-member";
+        let base = oauth::oauth21_base_instant();
+        let index = repo.user_codes_key(&oauth::fixture_oauth_user_id(tag));
+        let _: () = repo
+            .client
+            .sadd(&index, vec!["not-a-date:hash", "-5:hash_from_before_1970"])
+            .await
+            .expect("seed the index");
+
+        let tx = oauth::seed_awaiting_consent(&repo, tag, "approve", base).await;
+        let code = oauth::fixture_code(&format!("{tag}:approve"), &tx, base);
+        let outcome = repo
+            .approve_auth_transaction(&tx.tx_id, &oauth::fixture_nonce_hash(&tx), &code, base)
+            .await;
+        assert!(
+            matches!(outcome, Ok(AuthTxDecisionResult::Applied(_))),
+            "{outcome:?}"
+        );
+        let listed = repo
+            .list_authorization_codes(&code.user_id, base)
+            .await
+            .expect("the index can be listed again");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].code_hash.expose(), code.code_hash.expose());
         cleanup_prefix(&repo).await;
     }
 
@@ -4202,6 +4320,13 @@ mod tests {
 
     #[tokio::test]
     #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn single_use_short_and_past_expiries_are_accepted() {
+        let repo = create_test_repo().await;
+        conformance::short_and_past_expiries_are_accepted(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
     async fn single_use_concurrent_put_has_exactly_one_winner() {
         let repo = std::sync::Arc::new(create_test_repo().await);
         conformance::concurrent_put_has_exactly_one_winner(repo).await;
@@ -4214,26 +4339,44 @@ mod tests {
         conformance::concurrent_take_has_exactly_one_winner(repo).await;
     }
 
-    /// Negative-space specific to the native-TTL store: a put whose expiry is not
-    /// strictly ahead of now must be refused before any key exists, so no born-dead or
-    /// TTL-less record is ever written.
+    /// Valkey arms the record's lifetime to the millisecond: a claim that
+    /// expires in less than a second is live until then and gone afterwards,
+    /// and a claim whose expiry has passed writes no key at all.
     #[tokio::test]
     #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
-    async fn single_use_put_rejects_non_future_expiry_without_creating_a_key() {
+    async fn single_use_lives_to_the_millisecond() {
         let repo = create_test_repo().await;
 
-        let err = repo
+        let claimed = repo
+            .put_single_use(
+                "nonce:short",
+                Timestamp::now() + SignedDuration::from_millis(400),
+            )
+            .await
+            .expect("claim");
+        assert!(claimed);
+        assert!(repo.single_use_exists("nonce:short").await.expect("exists"));
+        let pttl: i64 = repo
+            .client
+            .pttl(repo.single_use_key("nonce:short"))
+            .await
+            .expect("pttl");
+        assert!((1..=400).contains(&pttl), "pttl {pttl}");
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(!repo.single_use_exists("nonce:short").await.expect("exists"));
+
+        let claimed = repo
             .put_single_use(
                 "nonce:past",
                 Timestamp::now() - SignedDuration::from_secs(1),
             )
             .await
-            .expect_err("a past-expiry put must be refused");
-        assert!(matches!(err, Error::StoreError { .. }));
-
+            .expect("a past claim is answered");
+        assert!(claimed);
         let key = repo.single_use_key("nonce:past");
         let exists: bool = repo.client.exists(&key).await.expect("exists probe");
-        assert!(!exists, "a refused put must not leave any key behind");
+        assert!(!exists, "a past claim must not leave any key behind");
+        cleanup_prefix(&repo).await;
     }
 
     // ---------------------------------------------------------------
