@@ -590,6 +590,20 @@ impl RateLimiter for CompositeRateLimiter {
     ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::RateLimitDecision> {
         self.route(key).consume(key).await
     }
+
+    async fn reserve(
+        &self,
+        key: &oidc_exchange_core::domain::RateLimitKey,
+    ) -> oidc_exchange_core::error::Result<oidc_exchange_core::domain::RateLimitDecision> {
+        self.route(key).reserve(key).await
+    }
+
+    async fn release(
+        &self,
+        key: &oidc_exchange_core::domain::RateLimitKey,
+    ) -> oidc_exchange_core::error::Result<()> {
+        self.route(key).release(key).await
+    }
 }
 
 /// Whether this process serves `/internal/*`: the role binds the admin

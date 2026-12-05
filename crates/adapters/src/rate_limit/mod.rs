@@ -268,14 +268,25 @@ impl RateLimiter for AdminAuthRateLimiter {
     }
 }
 
-/// Seconds of `lifetime` still ahead at `elapsed`, floored at one so a
-/// boundary hit never advertises an immediate retry.
+/// Seconds of `lifetime` still ahead at `elapsed`, rounded up so that a peer
+/// that waits that long is not refused again, and at least one so a boundary
+/// hit never advertises an immediate retry.
 fn remaining_secs(lifetime: Duration, elapsed: Duration) -> u64 {
-    lifetime.saturating_sub(elapsed).as_secs().max(1)
+    let rest = lifetime.saturating_sub(elapsed);
+    (rest.as_secs() + u64::from(rest.subsec_nanos() > 0)).max(1)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remaining_seconds_are_rounded_up() {
+        let minute = std::time::Duration::from_secs(60);
+        let elapsed = std::time::Duration::from_millis(30_001);
+        assert_eq!(super::remaining_secs(minute, elapsed), 30);
+        assert_eq!(super::remaining_secs(minute, minute / 2), 30);
+        assert_eq!(super::remaining_secs(minute, minute), 1);
+    }
+
     use super::*;
     use std::time::Duration;
 

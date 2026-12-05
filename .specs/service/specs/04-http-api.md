@@ -278,11 +278,15 @@ Applied to the router, outermost first:
 
 Public routes additionally use, in route-layer execution order, the per-IP throttle, access
 log, and concurrency guard. The throttle runs before handler/provider work; only `Peer`,
-`Forwarded` and `Reported` values become rate-limit keys. It first consults the address's
-`per_ip_failures` budget without consuming it, and refuses the request when that budget is spent;
-otherwise the request consumes one unit of `per_ip`. A response that is a `401`, a `403`, or a
-`400 invalid_grant` then consumes one unit of `per_ip_failures`. A denial returns `429 slow_down` and
-`Retry-After`; every direct per-IP denial also emits the mandatory `ThrottleExceeded`
+`Forwarded` and `Reported` values become rate-limit keys. It first reserves one unit of the
+address's `per_ip_failures` budget (`RateLimiter::reserve`), and refuses the request when the
+failures counted and the requests from that address still running would spend it; otherwise the
+request consumes one unit of `per_ip`. A response that is a `401`, a `403`, or a
+`400 invalid_grant` then consumes one unit of `per_ip_failures`, and the reserved unit is given
+back (also when the request is dropped). So parallel requests from one address cannot fail more
+often than `per_ip_failures` allows. A denial returns `429 slow_down` and
+`Retry-After`, the rest of the window rounded up to whole seconds, or `1` when only requests
+still running fill the budget; every direct per-IP denial also emits the mandatory `ThrottleExceeded`
 `SecurityEvent` using the resolved `ClientAddr` and bounded User-Agent. Audit-sink failure is
 recorded through the mandatory-channel durability contract but cannot replace or otherwise alter
 the safe throttle `429`. Asserted or unknown addresses are not throttled. The access log records
@@ -444,8 +448,13 @@ These mappings govern direct responses only. Errors delivered to a client by red
   told from a valid request without evaluating it, and evaluating it answers the guess. Refusals
   consume nothing, so they do not extend the window. The cost is that users behind one address
   (a NAT gateway, an application backend) share the lockout, bounded by `window`; `0` disables it.
-  The check and the later consumption are separate steps, so requests already in flight can
-  overshoot the budget, up to `per_ip`.
+- *A running request holds a unit of the failure budget.* **At most `per_ip_failures` throttled
+  requests from one address run at once, until a failure is counted.** Checking the budget before
+  the request and charging it after let any number of parallel guesses run at once, up to
+  `per_ip`. Holding a unit while the request runs is exact. The cost is that one address cannot
+  run more than `per_ip_failures` throttled requests at the same moment; the next one gets `429`
+  with `Retry-After: 1`. Bounding parallel requests per address instead would leave the overspend
+  smaller but not gone.
 - *Role-driven wiring.* **`server.role` selects routes and adapters together.** A single
   build artifact covers public-only, admin-only, and combined deployments.
 - *Constant-time secret compare.* **Internal auth uses `subtle`.** Avoids timing oracles on

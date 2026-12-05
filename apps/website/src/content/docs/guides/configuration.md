@@ -195,7 +195,7 @@ enabled = true
 store = "in_process"                   # "in_process" or "none"
 window = "1m"
 per_ip = 60
-per_ip_failures = 10                    # failed sign-ins and refreshes; 0 disables it
+per_ip_failures = 10                    # failed sign-ins and refreshes, and requests at once; 0 disables it
 per_subject = 10
 per_provider = 600
 max_concurrent_requests = 256
@@ -632,10 +632,16 @@ Each address has two budgets per `window`:
 - `per_ip_failures` counts only requests that fail authentication, such as a bad code or an
   expired refresh token. An address that spends it gets `429 slow_down` on all of those routes,
   including for valid requests, until the window that began with its first failure ends.
+  A request that is still running holds one unit of this budget until it ends, so that requests
+  sent at the same moment cannot fail more often than the budget allows. One address can
+  therefore run at most `per_ip_failures` of these requests at once, less the failures already
+  counted in the window. A request beyond that gets `429 slow_down` with `Retry-After: 1`,
+  whether or not it is valid, and is not counted as a failure.
 
 If your application's backend calls the service for its users, all of them share the backend's
 address and both budgets. A few failed requests could then block sign-in and token refresh for
-everyone until the window ends. Raise both values to suit your traffic, or set
+everyone until the window ends, and no more than `per_ip_failures` of their requests run at the
+same moment. Raise both values to suit your traffic, or set
 `per_ip_failures = 0` and limit failed sign-ins in your application. Setting `per_ip = 0` as well
 turns off both limits per address.
 

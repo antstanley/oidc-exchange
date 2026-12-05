@@ -9,6 +9,7 @@ use axum::Json;
 use oidc_exchange_core::domain::{
     AuditFailure, AuditOutcome, RateLimitDecision, RateLimitKey, SecurityEvent,
 };
+use oidc_exchange_core::ports::RateLimiter;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -52,10 +53,45 @@ pub fn public_concurrency_layer(
     }
 }
 
+/// A unit of an address's failure budget that a running request holds, given
+/// back when the request ends. If the request is dropped before that, by a
+/// timeout or a closed connection, the unit is given back from a new task.
+struct HeldFailure {
+    limiter: Arc<dyn RateLimiter>,
+    key: Option<RateLimitKey>,
+}
+
+impl HeldFailure {
+    async fn release(mut self) {
+        if let Some(key) = self.key.take() {
+            if let Err(error) = self.limiter.release(&key).await {
+                tracing::warn!(error = %error, "could not give back a held failure unit");
+            }
+        }
+    }
+}
+
+impl Drop for HeldFailure {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let limiter = Arc::clone(&self.limiter);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = limiter.release(&key).await;
+            });
+        }
+    }
+}
+
 /// Applies the per-IP budgets before any public handler or provider work: an
 /// address whose failed authentications spent `per_ip_failures` is refused until
 /// that window ends, and every other request consumes one unit of `per_ip`.
-/// A limiter error never refuses a request.
+/// A request that runs holds one unit of the failure budget until it ends, so
+/// parallel requests from one address cannot fail more often than the budget
+/// allows: once the failures counted and the requests running reach it, the
+/// next request is refused. A limiter error never refuses a request.
 pub async fn public_throttle_layer(
     State(state): State<AppState>,
     request: Request<axum::body::Body>,
@@ -81,24 +117,36 @@ pub async fn public_throttle_layer(
         return next.run(request).await;
     };
     let failure_key = RateLimitKey::ClientAddrFailure(address);
-    let decision = match state.rate_limiter.check(&failure_key).await {
-        Ok(RateLimitDecision::Allow) | Err(_) => {
-            state
-                .rate_limiter
-                .check_and_consume(&RateLimitKey::ClientAddr(address))
-                .await
+    let per_ip = RateLimitKey::ClientAddr(address);
+    let (decision, held) = match state.rate_limiter.reserve(&failure_key).await {
+        Ok(RateLimitDecision::Allow) => {
+            let held = HeldFailure {
+                limiter: Arc::clone(&state.rate_limiter),
+                key: Some(failure_key.clone()),
+            };
+            let decision = state.rate_limiter.check_and_consume(&per_ip).await;
+            (decision, Some(held))
         }
-        locked_out => locked_out,
+        Err(_) => (state.rate_limiter.check_and_consume(&per_ip).await, None),
+        locked_out => (locked_out, None),
     };
     match decision {
         Ok(RateLimitDecision::Allow) | Err(_) => {
             let mut response = next.run(request).await;
+            // Count the failure before giving the held unit back, so that the
+            // two together never fall below what was spent.
             if is_public_authentication_failure(&mut response).await {
                 let _ = state.rate_limiter.check_and_consume(&failure_key).await;
+            }
+            if let Some(held) = held {
+                held.release().await;
             }
             response
         }
         Ok(RateLimitDecision::Deny { retry_after_secs }) => {
+            if let Some(held) = held {
+                held.release().await;
+            }
             // The throttle response is terminal: audit durability must not turn a safe 429
             // into a different response. `emit_security_event` still records sink degradation
             // and applies the configured mandatory-channel contract internally.
