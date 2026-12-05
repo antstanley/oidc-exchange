@@ -522,10 +522,11 @@ User 1 ──────< AuthorizationCode   (AuthorizationCode.user_id → Us
   user, and a later first login for the same `(provider, external_id)` re-registers as a
   brand-new user with no claims or sessions carried over.
 
-A status patch equal to the user's current status is not a transition: it is accepted as a
-no-op with no side effects — in particular, a `Suspended → Suspended` patch does not
-re-trigger session revocation or code cancellation. The one exception is `Deleted`, which
-admits no status patch at all (see above): `Deleted → Deleted` is rejected, not a no-op.
+A status patch equal to the user's current status is not a transition: it is accepted and leaves
+the status as it is. A `Suspended → Suspended` patch still cancels the user's codes and revokes
+their sessions, which finishes a suspension that failed after it wrote the status. The one
+exception is `Deleted`, which admits no status patch at all (see above): `Deleted → Deleted` is
+rejected.
 
 These rules apply to the status that a patch replaces when it is written, not to the one the service
 read before. When two requests overlap, the second to be written is checked and answered as if it had
