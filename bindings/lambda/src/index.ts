@@ -106,8 +106,9 @@ export function translateResponse(
     const headers: Record<string, string> = {};
     const cookies: string[] = [];
     for (const { name, value } of response.headers) {
-      if (name.toLowerCase() === "set-cookie") cookies.push(value);
-      else headers[name] = name in headers ? `${headers[name]}, ${value}` : value;
+      const key = name.toLowerCase();
+      if (key === "set-cookie") cookies.push(value);
+      else headers[key] = key in headers ? `${headers[key]}, ${value}` : value;
     }
     return {
       statusCode: response.status,
@@ -118,9 +119,11 @@ export function translateResponse(
   }
   const headers: Record<string, string> = {};
   const multiValueHeaders: Record<string, string[]> = {};
+  // Header names are case-insensitive, so names that differ only in case are one header.
   for (const { name, value } of response.headers) {
-    (multiValueHeaders[name] ??= []).push(value);
-    if (!(name in headers)) headers[name] = value;
+    const key = name.toLowerCase();
+    (multiValueHeaders[key] ??= []).push(value);
+    if (!(key in headers)) headers[key] = value;
   }
   return { statusCode: response.status, headers, multiValueHeaders, ...encodedBody };
 }

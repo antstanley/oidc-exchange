@@ -348,3 +348,67 @@ describe("peerAddress", () => {
     ).toBeUndefined();
   });
 });
+
+// ---------------------------------------------------------------------------
+// Events sent by hand
+// ---------------------------------------------------------------------------
+
+describe("events that are not what they claim", () => {
+  it.each([null, undefined, 42, "event", true])("are none of the shapes: %s", (event) => {
+    expect(isApiGatewayV1(event)).toBe(false);
+    expect(isApiGatewayV2(event)).toBe(false);
+    expect(isAlbEvent(event)).toBe(false);
+  });
+
+  it("detects a v1 event whose requestContext is null", () => {
+    const event = {
+      httpMethod: "GET",
+      resource: "/{proxy+}",
+      path: "/health",
+      requestContext: null,
+      headers: null,
+      multiValueHeaders: null,
+      queryStringParameters: null,
+      body: null,
+    };
+    expect(isAlbEvent(event)).toBe(false);
+    expect(isApiGatewayV1(event)).toBe(true);
+    const req = fromApiGatewayV1(event as unknown as APIGatewayProxyEvent);
+    expect(req.method).toBe("GET");
+    expect(req.peerAddress).toBeUndefined();
+  });
+
+  it("reads the single-value maps when the multi-value maps are empty", () => {
+    const event = {
+      httpMethod: "GET",
+      resource: "/{proxy+}",
+      path: "/health",
+      headers: { accept: "text/html" },
+      multiValueHeaders: {},
+      queryStringParameters: { a: "1" },
+      multiValueQueryStringParameters: {},
+      body: null,
+      isBase64Encoded: false,
+    } as unknown as APIGatewayProxyEvent;
+    const req = fromApiGatewayV1(event);
+    expect(req.headers).toEqual([{ name: "accept", value: "text/html" }]);
+    expect(Buffer.from(req.query!).toString()).toBe("a=1");
+  });
+
+  it("skips null values in the multi-value maps", () => {
+    const event = {
+      httpMethod: "GET",
+      path: "/health",
+      requestContext: { elb: { targetGroupArn: "arn:..." } },
+      headers: null,
+      multiValueHeaders: { accept: [null, "text/html"] },
+      queryStringParameters: null,
+      multiValueQueryStringParameters: { a: [null, "1"] },
+      body: null,
+      isBase64Encoded: false,
+    } as unknown as ALBEvent;
+    const req = fromAlbEvent(event);
+    expect(req.headers).toEqual([{ name: "accept", value: "text/html" }]);
+    expect(Buffer.from(req.query!).toString()).toBe("a=1");
+  });
+});
