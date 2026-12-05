@@ -197,8 +197,9 @@ prefixes). `base_path` is normalised at config load: `""` and `"/"`
 mean unset, one trailing `/` is trimmed, and a value that does not start with `/` is a startup
 error. `trusted_proxies` (CIDR list, default empty) and `trusted_proxy_hops`
 (default `1`, at most `16`) govern client-address resolution: the hop is counted from the
-right of `X-Forwarded-For` only when the observed peer is in `trusted_proxies`; with the
-default empty list, forwarding headers are not trusted.
+right of `X-Forwarded-For` (all of its lines, joined in wire order) only when the observed peer is
+in `trusted_proxies`, and nothing to the left of the selected hop is read; with the default empty
+list, forwarding headers are not trusted.
 
 ### `[registration]`
 
