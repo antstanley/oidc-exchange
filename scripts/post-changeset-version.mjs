@@ -20,7 +20,9 @@
 // Cargo.toml stays the canonical source of the number. Idempotent: a no-op when the
 // versions already agree (e.g. no pending changesets). Every manifest and doc edit is
 // planned and checked before any is written, so a drifted file stops the script with
-// nothing changed, and running it again after the fix projects everything.
+// nothing changed, and running it again after the fix projects everything. Cargo.lock
+// and uv.lock are regenerated whenever they do not hold the new version, so running it
+// again also finishes a run whose `cargo update` or `uv lock` failed or was missing.
 
 import { readFileSync, writeFileSync, existsSync, copyFileSync, readdirSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
@@ -119,6 +121,12 @@ function run(label, cmd, args, cwd) {
   }
 }
 
+// Whether a lockfile already records the package `name` at the new version.
+function lockIsCurrent(relPath, name) {
+  if (!existsSync(R(relPath))) return false
+  return readFileSync(R(relPath), 'utf8').includes(`\nname = "${name}"\nversion = "${newVersion}"\n`)
+}
+
 if (oldVersion !== newVersion) {
   console.log(`Projecting ${oldVersion} -> ${newVersion} onto Rust + Python:\n`)
   sub('Cargo.toml', `\nversion = "${oldVersion}"\n`, `\nversion = "${newVersion}"\n`)
@@ -137,10 +145,18 @@ if (oldVersion !== newVersion) {
     writeFileSync(R(relPath), planned.get(relPath))
     console.log(`  ✓ ${relPath}`)
   }
-  run('Cargo.lock', 'cargo', ['update', '--workspace'], repoRoot)
-  run('bindings/python/uv.lock', 'uv', ['lock'], R('bindings/python'))
 } else {
   console.log(`Rust/Python already at ${newVersion}; skipping manifest projection.`)
+}
+
+// The lockfiles follow the manifests just written. They are checked on every run, not
+// only the one that bumped the manifests: if a lock command failed or was missing, the
+// manifests are already at the new version, and the next run has to finish the job.
+if (!lockIsCurrent('Cargo.lock', 'oidc-exchange-adapters')) {
+  run('Cargo.lock', 'cargo', ['update', '--workspace'], repoRoot)
+}
+if (!lockIsCurrent('bindings/python/uv.lock', 'oidc-exchange')) {
+  run('bindings/python/uv.lock', 'uv', ['lock'], R('bindings/python'))
 }
 
 // Changesets writes CHANGELOG.md unformatted; CI runs `format:check` in these packages.
