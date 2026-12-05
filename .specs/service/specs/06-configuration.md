@@ -403,11 +403,37 @@ retries? }`. `url` must be `https` because the payload carries the full user rec
 `service_name`, `sample_rate` (default 1.0), and `protocol`.
 
 ### `[internal_api]`
-`enabled` (false — internal routes are not mounted unless true, regardless of `server.role`;
-a `role = "admin"` instance with the flag off serves only `/health`), `auth_method`
-(`shared_secret`), `shared_secret` (a `Secret<String>`; it cannot be formatted, must be
-non-empty when the internal API is served, and internal auth compares it in constant time via
-`subtle`).
+- `enabled` (false — internal routes are not mounted unless true, regardless of `server.role`;
+  a `role = "admin"` instance with the flag off serves only `/health`).
+- `host` (`127.0.0.1`) and `port` (`8081`): the dedicated admin listener. Under `role = "all"` it
+  must not be the public socket.
+- `auth_methods`: the operator authentication mechanisms, tried in the order given, each at most
+  once: `operator_token`, `mtls`, `shared_secret` (see
+  [04-http-api.md](04-http-api.md) → Middleware stack). No default: an empty list is refused at
+  load while the internal API is served. A single string is read as a one-item list, and the
+  singular `auth_method` key from earlier versions is accepted as the same field (both in one file
+  are a duplicate-field error). Any other name is refused at load. `oidc` is parsed but cannot
+  serve the gate, so startup fails with it while the internal API is served.
+- `shared_secret` (a `Secret<String>`; it cannot be formatted): required, at least 32 bytes, while
+  `shared_secret` is among `auth_methods` and the internal API is served. Compared in constant time
+  via `subtle`.
+- `token_audience` (`internal`), `required_claim` (`role`), `required_value` (`admin`): what an
+  operator token must carry. While `operator_token` is enabled, all three must be non-blank,
+  `token_audience` must differ from `token.audience` and from every `oauth21.resources.*.uri`, and
+  `key_manager.adapter` must be `local` or `kms`, because the tokens are verified with this
+  service's own keys.
+- `[internal_api.mtls] subject_header` (`x-client-cert-subject`): must be non-blank while `mtls` is
+  enabled. A warning is logged when `mtls` is enabled on a listener that is not loopback, because
+  anything that can reach it and set the header authenticates as anyone.
+- `max_auth_failures` (5, must be non-zero), `auth_failure_window` (`1m`), `auth_lockout` (`5m`),
+  both strictly positive durations: the per-peer lockout on the admin listener. A peer that
+  spends the budget inside one window is refused until `auth_lockout` after that window ends
+  ([04-http-api.md](04-http-api.md) → Middleware stack).
+- `stats_cache_ttl` (`60s`, `1s..=1h`): how long the DynamoDB adapter serves a cached count of
+  active sessions to `/internal/stats` before it scans the table again.
+
+A warning is logged at startup when `shared_secret` is the only mechanism, because it does not
+identify the operator.
 
 ### `[providers.<name>]`
 
@@ -467,7 +493,7 @@ The closed domains:
 | `audit.adapter` | `AuditAdapter` | `noop` \| `stdout` \| `stderr` \| `auto` \| `sqs` |
 | `audit.blocking_threshold`, `audit.emit_threshold` | `AuditSeverity` | syslog severity name |
 | `telemetry.exporter` | `TelemetryExporter` | `none` \| `stdout` \| `otlp` \| `xray` \| `prometheus` |
-| `internal_api.auth_method` | `InternalAuthMethod` | `shared_secret` |
+| `internal_api.auth_methods[]` (alias `auth_method`) | `InternalAuthMethod` | `operator_token` \| `mtls` \| `shared_secret` (`oidc` parses but fails at startup); no repeats |
 | `user_sync.webhook.url` | `HttpsUrl` | `https` only |
 | `providers.<name>.{issuer,authorization_endpoint,jwks_uri,token_endpoint,revocation_endpoint}` | `HttpsUrl` | `https` only |
 | `providers.<name>.adapter` | `ProviderAdapter` | `oidc` \| `apple` |
@@ -491,9 +517,13 @@ The closed domains:
 
 These cross-field checks run in the same pass:
 
-- **Internal-API secret.** When the internal API will be served (`server.role` is `admin` or
-  `all` and `internal_api.enabled = true`), `internal_api.shared_secret` must be present and
-  non-empty.
+- **Internal-API authentication.** When the internal API will be served (`server.role` is `admin`
+  or `all` and `internal_api.enabled = true`), `auth_methods` must be non-empty; `shared_secret`,
+  when it is listed, must be at least 32 bytes; `operator_token`, when it is listed, needs a `local`
+  or `kms` key manager, non-blank `token_audience`, `required_claim` and `required_value`, and a
+  `token_audience` that differs from `token.audience` and every `oauth21.resources.*.uri`; `mtls`,
+  when it is listed, needs a non-blank `mtls.subject_header`; and `max_auth_failures` must be
+  non-zero. See `[internal_api]` above.
 - **Session location headers.** Each `session.location.*_header` that is non-empty must be a valid
   HTTP header name, and the named headers must be distinct. `trust_headers_from_any_peer = true`
   with no header named is rejected.

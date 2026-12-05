@@ -462,6 +462,13 @@ Aggregate returned by `/internal/stats`: `users { total, active, suspended, dele
 `sessions { active }`, computed from `UserRepository::count_by_status` and
 `SessionRepository::count_active_sessions`.
 
+### UserPage (`domain/user.rs`)
+
+One page of the user listing, returned by `UserRepository::list_users` and `GET /internal/users`:
+`users` (at most the requested `limit`) and `next_cursor`, an opaque string issued by the store
+adapter and serialised as `null`, never omitted, after the last page. A page can be shorter than
+`limit` while `next_cursor` is set, so a caller pages until it is `null`.
+
 ### ResourceProfileConfig (`config.rs`)
 
 ```rust
@@ -599,7 +606,7 @@ An operator who revokes the session named by an unredeemed code, or suspends or 
 | Look up a user by internal id | `UserRepository::get_user_by_id` |
 | Look up a user by provider subject | `UserRepository::get_user_by_external_id(external_id, provider)` |
 | Count users by status | `UserRepository::count_by_status` |
-| List users (paged) | `UserRepository::list_users(offset, limit)` |
+| List users (paged) | `UserRepository::list_users(cursor, limit)` |
 | Classify a presented refresh token | `SessionRepository::resolve_refresh_token(hash)` |
 | Rotate the live generation | `SessionRepository::rotate_refresh_token(live_hash, replacement)` |
 | Revoke one family | `SessionRepository::revoke_family(family_id)` |

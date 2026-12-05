@@ -52,11 +52,14 @@ Single-table design with one global secondary index (`GSI1`). Keys `pk`/`sk`, GS
 | OAuth 2.1 transaction | `AUTH_TX#<tx_id>` | `AUTH_TX` | — | — |
 | OAuth 2.1 auth code | `AUTH_CODE#<code_hash>` | `AUTH_CODE` | — | — |
 | A user's recent auth codes | `USER#<user_id>` | `AUTH_CODES` | — | — |
+| A user's session roster | `USER#<user_id>` | `USER` | — | — |
+| User counts by status | `STATS#USERS` | `COUNTS` | — | — |
+| Single-use record | `SINGLEUSE#<key>` | `SINGLEUSE` | — | — |
 
-GSI1 is retired for the User item; it remains for the admin listing paths, where a stale
-read is a cosmetic defect rather than a surviving credential — the revocation paths read
-the per-user roster on the user item instead (below), and a user is never looked up through
-GSI1.
+No code path queries GSI1 any more: listings and revocations read the per-user roster
+(below), and a user is looked up through the guard item. Session and retirement items still
+carry GSI1 keys, and the reference tables still define the index. `schemas/dynamodb/table-design.json`
+lists every item and access pattern.
 
 Access patterns:
 
@@ -72,7 +75,9 @@ Access patterns:
 | `revoke_family` / `revoke_all_user_sessions` / `revoke_user_sessions_by_kind` | strongly consistent `GetItem` of the user item's roster, `BatchWrite` deletes (unprocessed items retried), and roster `UpdateItem` conditioned on the deleted sessions still being the live ones there (for `revoke_user_sessions_by_kind`, removing only matching families and their live hashes); a failed condition, or a conflict with a transaction on the roster, starts again, bounded by `REVOCATION_MAX_ATTEMPTS`. `revoke_family` first finds the family's owner with a strongly consistent `Scan`, repeated once if it finds nothing |
 | `update_session_scopes` | one `UpdateItem` on `SESSION#<hash>` / `SESSION` setting `scopes`, conditioned on `attribute_exists(pk) AND family_id = :family_id AND scopes = :expected`; a `TransactionConflictException` (a refresh of the session committing) writes nothing and is retried with backoff, bounded by `OAUTH21_CAS_MAX_ATTEMPTS` |
 | `list_live_sessions` | strongly consistent `GetItem` of the user item's `families` roster, then `BatchGetItem` of the live generations; if any are missing, `TransactGetItems` of the user item and the missing ones, at most 99 at a time; GSI1 is never queried |
-| `count_by_status` / `count_active_sessions` | table scans / counts |
+| `count_by_status` | strongly consistent `GetItem` on `STATS#USERS` / `COUNTS`; a missing item reads as no users |
+| `count_active_sessions` | paginated `Scan` filtered on `sk = SESSION`, counting the sessions that have not expired; the count is cached in the process for `internal_api.stats_cache_ttl` |
+| `list_users` | one `Scan` for each page, filtered on `sk = PROFILE`, with the page size as its `Limit` and the cursor (the previous page's `LastEvaluatedKey` as base64url JSON) as its `ExclusiveStartKey`. `Limit` counts items before the filter, so a page can be short or empty while `next_cursor` is set. The order is the table's scan order, not `created_at` |
 | `put_auth_transaction` | `PutItem` on `AUTH_TX#<tx_id>` / `AUTH_TX` conditioned on `attribute_not_exists(pk)`, numeric `expires_at` (decimal epoch seconds, nanosecond-exact) and `ttl` (whole epoch seconds, rounded up) |
 | `claim_auth_transaction_for_callback` | `UpdateItem` conditioned on `state = :pending AND upstream_state_hash = :hash AND expires_at > :now`, setting `state = :exchanging`, `ReturnValues=ALL_NEW` |
 | `set_auth_transaction_awaiting_consent` | `UpdateItem` conditioned on `state = :exchanging AND expires_at > :now`, setting `state = :awaiting`, user fields, `nonce_hash`, numeric `expires_at`, and `ttl` |
@@ -156,10 +161,13 @@ invalid, and the transaction can fail for that instead of for the condition on t
 reports it so).
 
 `rotate_refresh_token` is one `TransactWriteItems`: a `Delete` of the live session item
-conditioned on `attribute_exists(pk)`, a `Put` of the retirement item, and a `Put` of the
-replacement session conditioned on `attribute_not_exists(pk)`. A `TransactionCanceledException`
-whose reasons include `ConditionalCheckFailed` means the live generation moved and maps to a
-`false` return, not an error; any other transaction failure maps to `Error::StoreError`.
+conditioned on `attribute_exists(pk)`, a `Put` of the replacement session and a `Put` of the
+retirement item, each conditioned on `attribute_not_exists(pk)`, and the roster `Update` (see the
+table above). A session from before rotation has no family, and its refresh writes no retirement
+item. A `ConditionalCheckFailed` on the `Delete` means the live generation moved and maps to a
+`false` return, not an error. One on the roster `Update` alone, a `TransactionConflict`, and a
+full roster are handled as the table describes; any other transaction failure maps to
+`Error::StoreError`.
 Retirement items carry the same numeric `ttl` attribute as sessions, so DynamoDB reaps them
 natively. `revoke_family` deletes by family id from the same roster (below). The `Delete` of the live session item in `TransactWriteItems` additionally conditions on the stored `scopes` list matching `replacement.scopes` (treating an absent `scopes` attribute as empty when `replacement.scopes` is empty), so a concurrent `update_session_scopes` cancels the rotation with `ConditionalCheckFailed` (`Ok(false)`) instead of resurrecting narrowed scopes. `update_session_scopes` issues one `UpdateItem` on `pk = SESSION#<hash>, sk = SESSION` setting `scopes = :new_scopes` conditioned on `attribute_exists(pk) AND family_id = :family_id AND scopes = :expected` (with `OR attribute_not_exists(scopes)` admitted on the last term only when `expected_scopes` is empty, mirroring the rotation condition), mapping `ConditionalCheckFailedException` to `Ok(false)` (the per-user roster item is untouched because neither the live hash nor family membership changes).
 
@@ -248,8 +256,8 @@ about 6,000 refreshes by one user within `refresh_reuse_retention`. Sign-ins and
 then fail with `Error::StoreError` until sessions expire or are revoked. The revocations work on a full
 roster.
 
-`metadata` and `claims` are stored as DynamoDB maps; `created_at`/`updated_at`/`expires_at`
-are ISO-8601 strings. Sessions carry a numeric `ttl` (epoch seconds) so DynamoDB expires them
+`metadata` and `claims` are stored as JSON in string attributes; `created_at`/`updated_at`, and
+`expires_at` on sessions and retirement items, are ISO-8601 strings. Sessions carry a numeric `ttl` (epoch seconds) so DynamoDB expires them
 natively — `cleanup_expired_sessions` batch-deletes whatever TTL has not yet reaped, retrying
 any `BatchWriteItem` `unprocessed_items` with capped exponential backoff until the batch drains
 or a bounded retry budget is exhausted (then error), so a successful return means every expired
@@ -258,8 +266,10 @@ means every targeted session item was deleted. The provider prefix that keeps th
 id from two providers from colliding now lives on the guard item's `pk` (`EXT#<provider>#<external_id>`),
 since the User item no longer carries a GSI1 key.
 
-`create_user` is a `TransactWriteItems` of two `Put`s — the user item and a uniqueness-guard
-item (`EXT#<provider>#<external_id>` / `UNIQUE`, attribute `user_id`) — each conditioned on
+`create_user` is one `TransactWriteItems` of four statements: `Put`s of the user item, a uniqueness-guard
+item (`EXT#<provider>#<external_id>` / `UNIQUE`, attribute `user_id`) and an empty session roster
+(`USER#<id>` / `USER`, `families = {}`), and an `Update` that adds 1 to `active` on the
+`STATS#USERS` / `COUNTS` counters. The three `Put`s are each conditioned on
 `attribute_not_exists(pk)`, making `(provider, external_id)` unique at write time. A
 `TransactionCanceledException` whose cancellation reasons include `ConditionalCheckFailed`
 means the guard already existed (a racing duplicate `create_user`) and is mapped to
@@ -591,16 +601,18 @@ mirror it.
   expiry; long-lived runtimes schedule their own sweeps regardless (the session reaper,
   [04-http-api.md](04-http-api.md) → Bootstrap), and Lambda deployments drive
   `POST /internal/sessions/cleanup` from an external scheduler.
-- The DynamoDB table and GSI1 exist before the service starts (created by the deployment's IaC,
-  not by the adapter).
+- The DynamoDB table exists before the service starts (created by the deployment's IaC, not by
+  the adapter). The reference deployments also create GSI1 and grant `dynamodb:Query`, but the
+  adapter makes no `Query` call and reads no index, so it runs without either.
 
 ### Decisions
 
-- *Single-table DynamoDB.* **Users and sessions share one table with GSI1.** Direct `GetItem`
-  on the token hash for refresh, one query for revoke-all, and TTL-driven cleanup with no extra
-  infrastructure.
+- *Single-table DynamoDB.* **Users and sessions share one table.** Direct `GetItem`
+  on the token hash for refresh, a strongly consistent read of the user's roster for revoke-all,
+  and TTL-driven cleanup with no extra infrastructure. GSI1 is still defined and its keys are still
+  written, but nothing reads it.
 - *JSON columns for extensible maps.* **`metadata`/`claims` are JSONB (Postgres) / TEXT JSON
-  (SQLite) / maps (DynamoDB).** Schema-less extension fields without migrations per claim.
+  (SQLite) / JSON strings (DynamoDB).** Schema-less extension fields without migrations per claim.
 - *SQLite write lock before the first read.* **A SQLite transaction that reads before it writes
   opens with `BEGIN IMMEDIATE`; one that opens with a write uses plain `BEGIN`.** SQLite does not
   apply the busy timeout when a read transaction upgrades to a write: if another connection is
@@ -621,5 +633,8 @@ mirror it.
 
 ### Open questions
 
-- `count_by_status` / `count_active_sessions` on DynamoDB rely on scans; at large table sizes a
-  maintained counter item or a stream-fed aggregate may be needed. Not yet addressed.
+- `count_active_sessions` on DynamoDB relies on a scan, cached for `internal_api.stats_cache_ttl`;
+  at large table sizes a maintained counter item or a stream-fed aggregate may be needed. Not yet
+  addressed. (`count_by_status` reads the `STATS#USERS` counters. They count only users written
+  since the counters existed; a table from an earlier version needs a one-off backfill, which the
+  adapter does not provide.)

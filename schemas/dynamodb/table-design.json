@@ -28,6 +28,24 @@
       "pk": "EXT#<provider>#<external_id>",
       "sk": "UNIQUE"
     },
+    "create_user": {
+      "operation": "TransactWriteItems (Put + Put + Put + Update)",
+      "description": "Put of the User item, Put of the UserUniquenessGuard item and Put of an empty SessionRoster item (families = {}), each conditioned on attribute_not_exists(pk), and an Update of the UserStatsCounter item (ADD active 1). A cancellation with a ConditionalCheckFailed reason is a Conflict: the identity already has a user. Any other failure is a StoreError."
+    },
+    "update_user": {
+      "operation": "GetItem (consistent) + PutItem (conditioned), or TransactWriteItems (Put + Update [+ Delete]) when the status changes",
+      "description": "Read the User item, apply the patch and write it back with version raised by one, conditioned on version = :read_version OR attribute_not_exists(version). A patch that changes the status writes it in a transaction together with an Update of the UserStatsCounter item (ADD -1 to the old status and 1 to the new one); a change to Deleted adds the guard Delete (see delete_user). A failed version condition or a TransactionConflict writes nothing and starts again from the read, at most UPDATE_MAX_ATTEMPTS times in all, then Conflict. A status change that the user lifecycle does not allow is refused on every attempt, before any write."
+    },
+    "count_by_status": {
+      "operation": "GetItem (consistent)",
+      "description": "Reads the three counts from the UserStatsCounter item. A missing item reads as no users.",
+      "pk": "STATS#USERS",
+      "sk": "COUNTS"
+    },
+    "list_users": {
+      "operation": "Scan (one per page, filter sk = PROFILE, Limit = page size)",
+      "description": "The cursor is the previous page's LastEvaluatedKey (pk and sk) as base64url JSON, sent as ExclusiveStartKey; one that does not decode is an InvalidRequest. Limit counts items before the filter, so a page can be short or empty while next_cursor is set; next_cursor is null only when the scan returns no LastEvaluatedKey. The order is the table's scan order."
+    },
     "get_session_by_refresh_token": {
       "operation": "GetItem",
       "pk": "SESSION#<refresh_token_hash>",
@@ -49,6 +67,18 @@
       "operation": "GetItem (consistent) + BatchGetItem (consistent) + TransactGetItems (only if a session is missing)",
       "description": "Read the user roster (pk USER#<user_id>, sk USER), then the live session of each family it names. Sessions that are missing have expired or have just been refreshed: read them again together with the roster, at most 99 in one transaction. A session that is missing there while the roster still names it has ended; if the roster names another one for its family, read that one in the same way. Bounded retries, then an error."
     },
+    "rotate_refresh_token": {
+      "operation": "GetItem (consistent) x2 + TransactWriteItems (Delete + Put + Put + Update)",
+      "description": "Read the live session (pk SESSION#<live_hash>, sk SESSION); if it is not there, return Ok(false). In about 1 of 8 calls, and when the roster is full, prune_session_roster runs first. Then read the user roster (pk USER#<user_id>, sk USER) and send one transaction: Delete of the live session, conditioned on attribute_exists(pk) and scopes equal to the replacement's; Put of the replacement session and Put of the retirement item (pk RETIRED#<live_hash>, sk RETIRED) naming the successor, each conditioned on attribute_not_exists(pk); and Update of the roster that swaps the hashes, conditioned on its sessions set still equalling the one that was read. A session from before rotation has no family_id, and its refresh writes no retirement item. A failure of the roster condition alone writes nothing and is tried again from the roster read, and so is a TransactionConflict cancellation, after a backoff; at most ROSTER_CAS_ATTEMPTS transactions in all. A failed condition on the live session returns Ok(false)."
+    },
+    "revoke_session": {
+      "operation": "GetItem (consistent) + TransactWriteItems (Delete + Update)",
+      "description": "Read the session (pk SESSION#<hash>, sk SESSION), then in one transaction delete it, conditioned on attribute_exists(pk), and remove its hash from the user roster's sessions set, leaving its family with an empty live hash. The family's RETIRED# items stay. Returns false when the session is not there, for example because a refresh replaced it. A TransactionConflict is tried again, at most REVOCATION_MAX_ATTEMPTS times in all."
+    },
+    "revoke_family": {
+      "operation": "Scan (consistent, filter family_id = :fid, projection user_id) + GetItem (consistent) + BatchWrite (delete) + UpdateItem (conditioned)",
+      "description": "The family id does not name its user, so a strongly consistent Scan of the whole table finds the users whose items carry it, repeated once if it finds none, because a refresh during the scan can move the family's items past it. For each user, read the roster, batch delete the SESSION# and RETIRED# items it names for the family, and remove the family and its live hash from the roster on condition that the live hash is unchanged; a failed condition, or a conflict with a transaction on the roster, starts again from the read, at most REVOCATION_MAX_ATTEMPTS times. Returns the number of items the roster named: the live session and each retirement item, each counted once across retries."
+    },
     "revoke_all_user_sessions": {
       "operation": "GetItem (consistent) + BatchWrite (delete) + UpdateItem (conditioned)",
       "description": "Read the user roster, batch delete the live and retired items it names, then clear the roster on condition that its sessions set and its families map are both unchanged (families is compared with the value as read, or attribute_not_exists(families) if there was none; a refresh, a sign-in, or a sign-in refreshed and signed out again in between fails the condition, and the revocation starts again, bounded). Returns the number of sessions removed: families with a live generation (plus any pre-rotation live hash no family claims), each counted once across retries, not the number of hashes deleted"
@@ -64,8 +94,8 @@
       "sk": "SESSION"
     },
     "delete_user": {
-      "operation": "TransactWriteItems (Put + Delete)",
-      "description": "A patch that transitions status to Deleted writes the versioned User item (Put, conditioned on version) and removes the UserUniquenessGuard item (Delete, pk EXT#<provider>#<external_id> / sk UNIQUE) in the same transaction — both succeed or neither does. Removing the guard frees (provider, external_id) for re-registration: get_user_by_external_id returns None for the identity, and a later create_user for the same pair writes a fresh guard instead of losing to attribute_not_exists(pk). Any other update_user patch (no status change, or a change to Active/Suspended) stays a plain versioned PutItem and never touches the guard."
+      "operation": "TransactWriteItems (Put + Update + Delete)",
+      "description": "A patch that transitions status to Deleted writes the versioned User item (Put, conditioned on version), moves the UserStatsCounter item (Update) and removes the UserUniquenessGuard item (Delete, pk EXT#<provider>#<external_id> / sk UNIQUE, conditioned on user_id = :user_id) in the same transaction — all succeed or none does. Removing the guard frees (provider, external_id) for re-registration: get_user_by_external_id returns None for the identity, and a later create_user for the same pair writes a fresh guard instead of losing to attribute_not_exists(pk). No other update_user patch touches the guard: one that leaves the status unchanged stays a plain versioned PutItem, and a change to Active or Suspended is a transaction of the Put and the counter Update (see update_user)."
     },
     "put_single_use": {
       "operation": "PutItem (conditioned)",
@@ -151,6 +181,10 @@
       "pk": "AUTH_CODE#<code_hash>",
       "sk": "AUTH_CODE"
     },
+    "count_active_sessions": {
+      "operation": "Scan (paginated, filter sk = SESSION)",
+      "description": "Counts the SESSION# items whose expires_at is after now. The count is cached in the process for internal_api.stats_cache_ttl, so a call within that time makes no request."
+    },
     "cleanup_expired_sessions": {
       "operation": "Scan (paginated, projection pk, sk) + BatchWrite (delete)",
       "description": "Manual sweep for items DynamoDB TTL has not yet reaped, in one scan filtered on (sk = SESSION AND expires_at < :now ISO 8601) OR (sk = AUTH_TX AND expires_at < :now epoch seconds) OR (sk = AUTH_CODE AND retain_until < :now epoch seconds). Consumed codes inside retain_until (replay evidence) and live transactions are kept. Returns the combined number of items deleted. SINGLEUSE and RETIRED items rely on TTL alone."
@@ -169,6 +203,7 @@
         "metadata": "S (JSON string, optional)",
         "claims": "S (JSON string, optional)",
         "status": "S",
+        "version": "N (raised by one on every write; every update is conditioned on it; absent on items from before versioning, read as 1)",
         "created_at": "S (ISO 8601)",
         "updated_at": "S (ISO 8601)"
       }
@@ -177,15 +212,19 @@
       "pk": "SESSION#<refresh_token_hash>",
       "sk": "SESSION",
       "GSI1pk": "USER#<user_id>",
-      "GSI1sk": "SESSION#<created_at>",
+      "GSI1sk": "FAM#<family_id>#SESSION#<created_at>",
       "attributes": {
         "user_id": "S",
         "refresh_token_hash": "S",
+        "family_id": "S (the sign-in this session belongs to, kept across refreshes; absent on items from before rotation)",
+        "generation": "N (0 at sign-in, raised by one on each refresh; absent on items from before rotation, read as 0)",
+        "rotated_at": "S (ISO 8601; when this generation replaced the previous one; absent on generation 0)",
         "provider": "S",
         "expires_at": "S (ISO 8601)",
         "device_id": "S (optional)",
         "user_agent": "S (optional)",
         "ip_address": "S (optional)",
+        "location": "M of S (optional; city, region and country, each optional)",
         "created_at": "S (ISO 8601)",
         "session_kind": "S (\"first_party\" | \"oauth_client\"; absent on pre-migration items, read as first_party)",
         "audience": "S (absent on pre-migration items, read as \"\")",
@@ -193,6 +232,33 @@
         "client_name": "S (optional)",
         "scopes": "L of S (canonical sorted order; absent on pre-migration items, read as [])",
         "ttl": "N (epoch seconds, DynamoDB TTL)"
+      }
+    },
+    "RetiredRefreshToken": {
+      "pk": "RETIRED#<refresh_token_hash>",
+      "sk": "RETIRED",
+      "GSI1pk": "USER#<user_id>",
+      "GSI1sk": "FAM#<family_id>#RETIRED#<retired_at>",
+      "description": "Written by rotate_refresh_token in the same transaction that deletes the session it replaces. Names the successor, so that a replaced token presented again within token.refresh_rotation_grace is answered from the live generation, and one presented later is recognised as reuse for as long as the item is kept: its expires_at (and ttl) is retired_at + token.refresh_reuse_retention, or the session's expires_at if that is earlier. A refresh of a session from before rotation (no family_id) writes none.",
+      "attributes": {
+        "refresh_token_hash": "S",
+        "family_id": "S",
+        "user_id": "S",
+        "successor_hash": "S (the hash of the generation that replaced this one)",
+        "retired_at": "S (ISO 8601)",
+        "expires_at": "S (ISO 8601)",
+        "session_kind": "S",
+        "ttl": "N (epoch seconds, DynamoDB TTL)"
+      }
+    },
+    "UserStatsCounter": {
+      "pk": "STATS#USERS",
+      "sk": "COUNTS",
+      "description": "How many users have each status. Every create_user and every status change moves it with an ADD in the same TransactWriteItems call as the user write, so it never counts a write that did not commit. The first write creates it. No GSI keys and no TTL. Users written before the counters existed are not in them.",
+      "attributes": {
+        "active": "N",
+        "suspended": "N",
+        "deleted": "N"
       }
     },
     "SessionRoster": {
