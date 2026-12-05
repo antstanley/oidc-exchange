@@ -70,6 +70,7 @@ let cachedMaterial: CachedVerificationMaterial | undefined;
 let materialRequest: Promise<CachedVerificationMaterial> | undefined;
 let lastRefreshAt = Number.NEGATIVE_INFINITY;
 const negativeKids = new Map<string, number>();
+let lastSkippedKeysWarning: string | undefined;
 
 function requireEnvironment(name: string, maxChars: number): string {
   const value = env[name]?.trim();
@@ -256,7 +257,11 @@ function validateJwkForAlgorithm(
   if (key.kty !== "RSA") throw new Error("JWKS key type is invalid");
   const modulus = decodeBase64url(key.n, "JWKS modulus");
   decodeBase64url(key.e, "JWKS exponent");
-  if (modulus.byteLength < 256 || (modulus[0]! & 0x80) === 0) {
+  // The bit length need not be a multiple of 8: the service accepts any modulus
+  // from 2048 bits. A leading zero byte is not a minimal encoding.
+  const top = modulus[0] ?? 0;
+  const bits = top === 0 ? 0 : (modulus.byteLength - 1) * 8 + (32 - Math.clz32(top));
+  if (bits < 2048) {
     throw new Error("JWKS RSA modulus is too weak");
   }
 }
@@ -278,21 +283,50 @@ function parseJwks(value: unknown, algorithms: readonly SupportedAlgorithm[]): J
   ) {
     throw new Error("JWKS is invalid");
   }
+  // A key the admin UI cannot use is left out, so that one such key does not stop
+  // every sign-in. A token signed with a key that was left out finds no key and
+  // is refused. A kid that appears twice still refuses the whole set, because the
+  // admin UI could not tell which of the two keys signed a token.
   const kids = new Set<string>();
-  const keys = value.keys.map((rawKey) => {
-    if (!isRecord(rawKey)) throw new Error("JWKS key is invalid");
-    const kid = requireBoundedString(rawKey.kid, "JWKS kid", MAX_KID_CHARS);
-    if (!KID_PATTERN.test(kid) || kids.has(kid)) throw new Error("JWKS kid is invalid");
-    kids.add(kid);
-    const algorithm = requireBoundedString(rawKey.alg, "JWKS alg", MAX_JOSE_NAME_CHARS);
-    if (!isSupportedAlgorithm(algorithm) || !algorithms.includes(algorithm)) {
-      throw new Error("JWKS algorithm is invalid");
+  const keys: Record<string, unknown>[] = [];
+  const skipped: string[] = [];
+  for (const [index, rawKey] of value.keys.entries()) {
+    if (isRecord(rawKey) && typeof rawKey.kid === "string") {
+      if (kids.has(rawKey.kid)) throw new Error("JWKS kid is invalid");
+      kids.add(rawKey.kid);
     }
-    validateKeyOperations(rawKey);
-    validateJwkForAlgorithm(rawKey, algorithm);
-    return rawKey;
-  });
+    try {
+      keys.push(parseJwk(rawKey, algorithms));
+    } catch (error) {
+      skipped.push(`key ${index}: ${error instanceof Error ? error.message : "invalid"}`);
+    }
+  }
+  // The JWKS is loaded again at least every five minutes, and on every request
+  // while no key is usable, so the same finding is logged once, not once per load.
+  const warning =
+    skipped.length > 0
+      ? `Admin UI ignores ${skipped.length} JWKS key(s) it cannot use: ${skipped.join("; ")}`
+      : undefined;
+  if (warning !== undefined && warning !== lastSkippedKeysWarning) console.warn(warning);
+  lastSkippedKeysWarning = warning;
+  if (keys.length === 0) throw new Error("JWKS has no usable key");
   return { keys } as JSONWebKeySet;
+}
+
+function parseJwk(
+  rawKey: unknown,
+  algorithms: readonly SupportedAlgorithm[],
+): Record<string, unknown> {
+  if (!isRecord(rawKey)) throw new Error("JWKS key is invalid");
+  const kid = requireBoundedString(rawKey.kid, "JWKS kid", MAX_KID_CHARS);
+  if (!KID_PATTERN.test(kid)) throw new Error("JWKS kid is invalid");
+  const algorithm = requireBoundedString(rawKey.alg, "JWKS alg", MAX_JOSE_NAME_CHARS);
+  if (!isSupportedAlgorithm(algorithm) || !algorithms.includes(algorithm)) {
+    throw new Error("JWKS algorithm is invalid");
+  }
+  validateKeyOperations(rawKey);
+  validateJwkForAlgorithm(rawKey, algorithm);
+  return rawKey;
 }
 
 async function loadVerificationMaterial(): Promise<CachedVerificationMaterial> {
@@ -436,4 +470,5 @@ export function resetAuthCacheForTesting(): void {
   materialRequest = undefined;
   lastRefreshAt = Number.NEGATIVE_INFINITY;
   negativeKids.clear();
+  lastSkippedKeysWarning = undefined;
 }
