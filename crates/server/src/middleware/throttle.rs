@@ -84,7 +84,8 @@ struct Bucket {
     consumed: u64,
     /// Units that [`RateLimiter::reserve`] holds for attempts still running.
     /// They outlive the window, because the attempts do: a bucket that holds
-    /// any is kept, and a new window keeps them.
+    /// any is kept, and a new window keeps them. Holding a unit opens no
+    /// window: `started_at` counts from the first unit consumed.
     held: u64,
 }
 
@@ -128,6 +129,12 @@ impl FixedWindowRateLimiter {
 
         let mut state = self.lock()?;
         let bucket = self.bucket_at(&mut state, key, now);
+        if bucket.consumed == 0 {
+            // A window opens with the first unit consumed in it. A bucket that
+            // so far only held units for running attempts is older than that,
+            // and must not end the lockout early.
+            bucket.started_at = now;
+        }
         if bucket.consumed < budget {
             bucket.consumed += 1;
             return Ok(RateLimitDecision::Allow);
@@ -386,6 +393,35 @@ mod tests {
         limiter.release_unit(&failure).unwrap();
         limiter.release_unit(&failure).unwrap();
         assert_eq!(limiter.entry_count(), 0);
+    }
+
+    /// The window of a failure budget opens with the first failure counted in
+    /// it, not with a request that was already running: an attempt held for
+    /// most of a window must not shorten the lockout that follows.
+    #[test]
+    fn a_window_opens_with_its_first_failure_not_with_a_held_unit() {
+        let limiter = FixedWindowRateLimiter::new(Duration::from_secs(60), budgets(1), 4).unwrap();
+        let start = Instant::now();
+        let failure = RateLimitKey::ClientAddrFailure(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)));
+        assert_eq!(
+            limiter.reserve_at(&failure, start).unwrap(),
+            RateLimitDecision::Allow
+        );
+        let failed_at = start + Duration::from_secs(50);
+        limiter.check_at(&failure, failed_at).unwrap();
+        limiter.release_unit(&failure).unwrap();
+        assert_eq!(
+            limiter.reserve_at(&failure, failed_at).unwrap(),
+            RateLimitDecision::Deny {
+                retry_after_secs: 60
+            }
+        );
+        assert!(matches!(
+            limiter
+                .reserve_at(&failure, start + Duration::from_secs(61))
+                .unwrap(),
+            RateLimitDecision::Deny { .. }
+        ));
     }
 
     #[test]
