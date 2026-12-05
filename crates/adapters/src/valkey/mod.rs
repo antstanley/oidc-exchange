@@ -356,8 +356,9 @@ return 1
 /// ARGV[6] the code's TTL in milliseconds · ARGV[7] the code's index member
 /// ([`code_index_member`]) · ARGV[8] the index key's TTL in seconds · ARGV[9]
 /// epoch seconds before which an indexed `expires_at` is out of every
-/// listing's reach; those members are dropped, and so is a member that does
-/// not start with a number, which no listing could read. Returns `{0, ''}` (absent,
+/// listing's reach; those members are dropped, and so is a member that is
+/// not a whole number followed by `:`, which `list_authorization_codes` would
+/// refuse to read. Returns `{0, ''}` (absent,
 /// expired, or wrong state), `{1, ''}` (nonce mismatch), `{3, ''}` (a code
 /// already exists under the hash) — all having written nothing — or `{2,
 /// row}` with the transaction as it stood before deletion.
@@ -375,7 +376,7 @@ end
 redis.call('DEL', KEYS[1])
 redis.call('SET', KEYS[2], ARGV[5], 'PX', ARGV[6])
 for _, member in ipairs(redis.call('SMEMBERS', KEYS[3])) do
-  local expires = tonumber(string.match(member, '^-?%d+'))
+  local expires = tonumber(string.match(member, '^(-?%d+):'))
   if expires == nil or expires < tonumber(ARGV[9]) then
     redis.call('SREM', KEYS[3], member)
   end
@@ -885,15 +886,16 @@ impl ValkeySessionRepository {
     /// Log a failure of the bookkeeping that follows a committed delete: the
     /// counter decrement or an index-set removal. The delete stands, so the
     /// revocation is reported as done. The counter is reconciled state that
-    /// `cleanup_expired_sessions` repairs, and a set member whose session is
-    /// gone is skipped by every reader and pruned by the same cleanup.
+    /// `cleanup_expired_sessions` repairs, and a set member whose session or
+    /// retirement record is gone is skipped by every reader and pruned by the
+    /// same cleanup.
     fn log_after_delete(step: &'static str, result: Result<()>) {
         if let Err(error) = result {
             tracing::warn!(
                 step,
                 %error,
-                "a session was deleted, but the bookkeeping after it failed; \
-                 cleanup_expired_sessions repairs it"
+                "a session or retirement record was deleted, but the bookkeeping \
+                 after it failed; cleanup_expired_sessions repairs it"
             );
         }
     }
@@ -1754,13 +1756,14 @@ impl SessionRepository for ValkeySessionRepository {
                 "DEL of a single key must return 0 or 1, got {deleted}"
             );
             if deleted == 1 {
-                if let Some(family_id) = fields.get("family_id") {
-                    self.client
-                        .srem::<(), _, _>(self.family_key(family_id), &record_hash)
-                        .await
-                        .map_err(|e| Error::StoreError {
-                            detail: e.to_string(),
-                        })?;
+                if let Some(family_id) = fields.get("family_id").filter(|f| !f.is_empty()) {
+                    // The record is gone, so this no longer fails the
+                    // revocation, and the sweep goes on to the user's other
+                    // records (see `log_after_delete`).
+                    Self::log_after_delete(
+                        "remove the retirement record from its family's set",
+                        self.remove_family_member(family_id, &record_hash).await,
+                    );
                 }
             }
         }
@@ -1840,7 +1843,10 @@ impl SessionRepository for ValkeySessionRepository {
             );
             if deleted == 1 {
                 if let Some(family_id) = fields.get("family_id").filter(|f| !f.is_empty()) {
-                    self.remove_family_member(family_id, &record_hash).await?;
+                    Self::log_after_delete(
+                        "remove the retirement record from its family's set",
+                        self.remove_family_member(family_id, &record_hash).await,
+                    );
                 }
             }
         }
@@ -2908,6 +2914,61 @@ mod tests {
         cleanup_prefix(&repo).await;
     }
 
+    /// The bulk revocations also delete the user's retirement records. Once
+    /// one is deleted, failing to take it out of its family's set does not
+    /// fail the revocation, and does not stop it before the user's other
+    /// records.
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn a_bulk_revocation_that_deleted_a_retirement_record_succeeds() {
+        let repo = create_test_repo().await;
+        let user = "usr_bulk_with_broken_family_set";
+
+        for by_kind in [false, true] {
+            // Two families, each left with only a retirement record, and each
+            // with a family set that refuses `SREM`.
+            let chains = [0, 1].map(|n| {
+                family_chain(
+                    "valkey:bulk-broken-family",
+                    n + 2 * usize::from(by_kind),
+                    user,
+                )
+            });
+            for chain in &chains {
+                repo.store_refresh_token(&chain.gen0).await.expect("store");
+                let rotated = repo
+                    .rotate_refresh_token(chain.gen0.refresh_token_hash.expose(), &chain.gen1)
+                    .await
+                    .expect("rotate");
+                assert!(rotated);
+                let ended = repo.revoke_session(&chain.gen1.refresh_token_hash).await;
+                assert!(matches!(ended, Ok(true)), "{ended:?}");
+                break_key(&repo, &repo.family_key(&chain.family_id)).await;
+            }
+
+            let revoked = if by_kind {
+                repo.revoke_user_sessions_by_kind(user, SessionKind::FirstParty)
+                    .await
+            } else {
+                repo.revoke_all_user_sessions(user).await
+            };
+            assert!(matches!(revoked, Ok(0)), "by_kind={by_kind}: {revoked:?}");
+            for chain in &chains {
+                let record = repo
+                    .get_retired_record(chain.gen0.refresh_token_hash.expose())
+                    .await
+                    .expect("read");
+                assert!(record.is_none(), "by_kind={by_kind}: a record was left");
+                let _: () = repo
+                    .client
+                    .del(repo.family_key(&chain.family_id))
+                    .await
+                    .expect("repair");
+            }
+        }
+        cleanup_prefix(&repo).await;
+    }
+
     /// A session is stored in a family while the cleanup prunes that family's
     /// set of an expired member. Revoking the family afterwards must still end
     /// the session: the cleanup must not drop the set once it looked empty.
@@ -3242,6 +3303,8 @@ mod tests {
     /// A user's code index that names a member the approval cannot date, such
     /// as one written by hand or before 1970, does not make approvals fail:
     /// the approval drops it with the expired members and stores the code.
+    /// That covers every member the listing would refuse, so the index can be
+    /// listed afterwards.
     #[tokio::test]
     #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
     async fn an_undatable_code_index_member_does_not_stop_an_approval() {
@@ -3253,7 +3316,17 @@ mod tests {
         let index = repo.user_codes_key(&oauth::fixture_oauth_user_id(tag));
         let _: () = repo
             .client
-            .sadd(&index, vec!["not-a-date:hash", "-5:hash_from_before_1970"])
+            .sadd(
+                &index,
+                vec![
+                    "not-a-date:hash",
+                    "-5:hash_from_before_1970",
+                    // Far in the future by their leading digits, but not
+                    // members the listing can read.
+                    "99999999999x:hash_after_a_number_and_more",
+                    "99999999999",
+                ],
+            )
             .await
             .expect("seed the index");
 
