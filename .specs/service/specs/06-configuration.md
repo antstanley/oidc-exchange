@@ -377,7 +377,8 @@ verification-only) that uses `EdDSA` or `ES256`.
 `adapter` (`dynamodb` | `postgres` | `sqlite`), with one of
 `[repository.dynamodb] { table_name, region? }`,
 `[repository.postgres] { url, max_connections?, run_migrations? }`, or
-`[repository.sqlite] { path }`, where `path` is a file or `:memory:`. `run_migrations` defaults
+`[repository.sqlite] { path }`, where `path` is a file, `:memory:`, or a SQLite `file:` URI
+(`file::memory:` and `mode=memory` open in memory, like `:memory:`). `run_migrations` defaults
 to `true`; set it to `false` for locked-down databases where migrations are applied out-of-band.
 
 ### `[session_repository]` (optional, sessions only)

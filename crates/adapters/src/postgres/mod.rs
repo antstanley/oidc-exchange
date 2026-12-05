@@ -246,6 +246,10 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
 /// <https://www.postgresql.org/docs/current/errcodes-appendix.html>.
 const PG_SERIALIZATION_FAILURE_CODE: &str = "40001";
 
+/// Postgres SQLSTATE for a transaction that Postgres aborted to break a deadlock
+/// (`deadlock_detected`). Repeating it succeeds once the other transaction ends.
+const PG_DEADLOCK_DETECTED_CODE: &str = "40P01";
+
 /// Maximum number of times a revocation runs its transaction. Every attempt but the first
 /// follows a refresh, or another delete, that reached one of the same rows first. After that
 /// the revocation fails, so that it never reports a live session as revoked.
@@ -1438,13 +1442,15 @@ impl SessionRepository for PostgresRepository {
         assert!(!key.is_empty(), "single-use key must be non-empty");
 
         // Insert-if-absent, with a live conflicting row overwritten only when it has
-        // already expired (`WHERE single_use.expires_at < now()`): rows_affected is 1
+        // already expired (`WHERE single_use.expires_at <= now`): rows_affected is 1
         // for exactly the winning claim, 0 when a live record holds the key. The
-        // primary key makes check-and-insert one atomic statement.
+        // primary key makes check-and-insert one atomic statement. All three
+        // operations compare with the service's clock, not the database's, and a
+        // record is live while `expires_at > now`, so they agree on every key.
         let result = sqlx::query(
             "INSERT INTO single_use (key, expires_at) VALUES ($1, $2) \
              ON CONFLICT (key) DO UPDATE SET expires_at = EXCLUDED.expires_at \
-             WHERE single_use.expires_at < $3",
+             WHERE single_use.expires_at <= $3",
         )
         .bind(key)
         .bind(expires_at.to_sqlx())
@@ -1463,8 +1469,9 @@ impl SessionRepository for PostgresRepository {
         // Remove-and-report in one statement: only a live record (expiry still ahead of
         // now) matches, so an absent, burned, or expired key deletes zero rows.
         let row =
-            sqlx::query("DELETE FROM single_use WHERE key = $1 AND expires_at > NOW() RETURNING 1")
+            sqlx::query("DELETE FROM single_use WHERE key = $1 AND expires_at > $2 RETURNING 1")
                 .bind(key)
+                .bind(Timestamp::now().to_sqlx())
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(Self::store_err)?;
@@ -1476,8 +1483,9 @@ impl SessionRepository for PostgresRepository {
     async fn single_use_exists(&self, key: &str) -> Result<bool> {
         assert!(!key.is_empty(), "single-use key must be non-empty");
 
-        let row = sqlx::query("SELECT 1 FROM single_use WHERE key = $1 AND expires_at > NOW()")
+        let row = sqlx::query("SELECT 1 FROM single_use WHERE key = $1 AND expires_at > $2")
             .bind(key)
+            .bind(Timestamp::now().to_sqlx())
             .fetch_optional(&self.pool)
             .await
             .map_err(Self::store_err)?;
@@ -1862,7 +1870,10 @@ impl PostgresRepository {
                 Ok(deleted) => return Ok(deleted),
                 Err(err) => {
                     let code = err.as_database_error().and_then(|e| e.code());
-                    if code.as_deref() != Some(PG_SERIALIZATION_FAILURE_CODE) {
+                    if !matches!(
+                        code.as_deref(),
+                        Some(PG_SERIALIZATION_FAILURE_CODE | PG_DEADLOCK_DETECTED_CODE)
+                    ) {
                         return Err(Self::store_err(err));
                     }
                 }
@@ -3187,6 +3198,55 @@ mod tests {
         }
     }
 
+    /// A revocation that Postgres ends to break a deadlock is tried again. Another
+    /// transaction holds the family's retirement record while the revocation
+    /// deletes the live session, and then waits for that session: Postgres
+    /// aborts the revocation, which waited first, with `40P01`.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn a_revocation_that_deadlocks_is_retried() {
+        let repo = create_isolated_schema_repo("oidc_pg_deadlock").await;
+        seed_fixture_users(&repo, &["usr_deadlock"]).await;
+        let chain = session_contract::family_chain("postgres:deadlock", 0, "usr_deadlock");
+        repo.store_refresh_token(&chain.gen0)
+            .await
+            .expect("store gen0");
+        assert!(repo
+            .rotate_refresh_token(chain.gen0.refresh_token_hash.expose(), &chain.gen1)
+            .await
+            .expect("rotate"));
+        let family = chain.gen0.family_id.as_str();
+
+        let mut other = repo.pool.begin().await.expect("begin");
+        // This side must not be the one that detects the deadlock.
+        sqlx::query("SET LOCAL deadlock_timeout = '30s'")
+            .execute(&mut *other)
+            .await
+            .expect("deadlock_timeout");
+        sqlx::query("SELECT 1 FROM retired_refresh_tokens WHERE family_id = $1 FOR UPDATE")
+            .bind(family)
+            .execute(&mut *other)
+            .await
+            .expect("lock the retirement record");
+
+        let crossing = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            sqlx::query("SELECT 1 FROM sessions WHERE family_id = $1 FOR UPDATE")
+                .bind(family)
+                .execute(&mut *other)
+                .await
+                .expect("lock the session once the revocation gave it up");
+            other.rollback().await.expect("rollback");
+        };
+        let (revoked, ()) = tokio::join!(repo.revoke_family(family), crossing);
+        assert_eq!(revoked.expect("revoke"), 2);
+        assert!(repo
+            .get_session_by_refresh_token(&chain.gen1.refresh_token_hash)
+            .await
+            .expect("read")
+            .is_none());
+    }
+
     /// Transaction rollback: when the replacement insert fails mid-transaction
     /// (its hash colliding with an existing live row), the whole unit rolls
     /// back — the live generation the delete removed comes back, and no
@@ -3790,6 +3850,13 @@ mod tests {
     async fn single_use_consume_live_record_exactly_once() {
         let repo = create_test_repo().await;
         conformance::consume_live_record_exactly_once(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn single_use_answers_agree_around_expiry() {
+        let repo = create_test_repo().await;
+        conformance::answers_agree_around_expiry(&repo).await;
     }
 
     #[tokio::test]

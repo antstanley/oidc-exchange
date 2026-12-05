@@ -165,10 +165,24 @@ impl SqliteRepository {
 /// The path that opens a database in memory instead of a file.
 const IN_MEMORY_PATH: &str = ":memory:";
 
+/// Whether `path` opens an in-memory database: `:memory:`, or a `file:` URI
+/// (sqlx opens every path with URI support) whose path is `:memory:` or whose
+/// query sets `mode=memory`.
+fn is_in_memory_path(path: &str) -> bool {
+    if path == IN_MEMORY_PATH {
+        return true;
+    }
+    let Some(uri) = path.strip_prefix("file:") else {
+        return false;
+    };
+    let (file, query) = uri.split_once('?').unwrap_or((uri, ""));
+    file == IN_MEMORY_PATH || query.split('&').any(|pair| pair == "mode=memory")
+}
+
 /// Creates a SQLite connection pool, runs pragmas and migrations.
 ///
-/// With [`IN_MEMORY_PATH`], every call creates a separate, empty database that lasts as long
-/// as the returned pool.
+/// With [`IN_MEMORY_PATH`] or a `file:` URI to memory, every call creates a separate, empty
+/// database that lasts as long as the returned pool.
 pub async fn create_pool(path: &str) -> std::result::Result<SqlitePool, Error> {
     let options = SqliteConnectOptions::new()
         .filename(path)
@@ -176,11 +190,11 @@ pub async fn create_pool(path: &str) -> std::result::Result<SqlitePool, Error> {
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .foreign_keys(true);
 
-    // Each connection to `:memory:` opens its own empty database, and closing the connection
-    // deletes it. So an in-memory pool holds one connection and never closes it. The pool
+    // Each connection to `:memory:` (or a `file:` URI to memory) opens its own empty
+    // database, and closing the connection deletes it. So an in-memory pool holds one connection and never closes it. The pool
     // must not test the connection before handing it out: sqlx closes a connection whose
     // caller is cancelled during that test, for example when a client disconnects.
-    let pool_options = if path == IN_MEMORY_PATH {
+    let pool_options = if is_in_memory_path(path) {
         SqlitePoolOptions::new()
             .max_connections(1)
             .idle_timeout(None)
@@ -1515,13 +1529,14 @@ impl SessionRepository for SqliteRepository {
         assert!(!key.is_empty(), "single-use key must be non-empty");
 
         // Insert-if-absent, with a live conflicting row overwritten only when it has
-        // already expired (`WHERE single_use.expires_at < ?now`): rows_affected is 1 for
+        // already expired (`WHERE single_use.expires_at <= ?now`, the complement of the
+        // `expires_at > ?now` that take and exists use): rows_affected is 1 for
         // exactly the winning claim, 0 when a live record holds the key. The unique
         // primary key makes check-and-insert one atomic statement.
         let result = sqlx::query(
             "INSERT INTO single_use (key, expires_at) VALUES (?1, ?2) \
              ON CONFLICT(key) DO UPDATE SET expires_at = excluded.expires_at \
-             WHERE single_use.expires_at < ?3",
+             WHERE single_use.expires_at <= ?3",
         )
         .bind(key)
         .bind(expires_at.to_rfc3339())
@@ -2123,6 +2138,38 @@ mod tests {
             .await
             .expect("get")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn uri_paths_to_memory_get_the_in_memory_pool() {
+        for path in [
+            ":memory:",
+            "file::memory:",
+            "file::memory:?cache=shared",
+            "file:rem13_in_memory?mode=memory",
+            "file:rem13_in_memory?cache=shared&mode=memory",
+        ] {
+            let pool = create_pool(path).await.expect("create_pool");
+            assert_eq!(pool.options().get_max_connections(), 1, "{path}");
+            assert!(pool.options().get_idle_timeout().is_none(), "{path}");
+            assert!(
+                !std::path::Path::new(path).exists(),
+                "{path} was created as a file"
+            );
+            let repo = SqliteRepository::new(pool, TEST_REUSE_RETENTION_SECS);
+            assert_eq!(
+                repo.count_active_sessions().await.expect("count"),
+                0,
+                "{path}"
+            );
+        }
+        for path in [
+            "file:rem13_on_disk.sqlite3",
+            "memory.sqlite3",
+            "file:x?mode=ro",
+        ] {
+            assert!(!is_in_memory_path(path), "{path}");
+        }
     }
 
     #[tokio::test]
@@ -3816,6 +3863,12 @@ mod tests {
     async fn single_use_consume_live_record_exactly_once() {
         let repo = create_test_repo().await;
         conformance::consume_live_record_exactly_once(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn single_use_answers_agree_around_expiry() {
+        let repo = create_test_repo().await;
+        conformance::answers_agree_around_expiry(&repo).await;
     }
 
     #[tokio::test]
