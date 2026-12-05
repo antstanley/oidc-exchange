@@ -61,8 +61,12 @@ empty path counts as `/`. Invalid config raises `RuntimeError` at construction.
 - **WSGI (`_wsgi.py`, `make_wsgi_app`)** — takes the raw path from `RAW_URI` or `REQUEST_URI`, and
   otherwise passes the decoded `PATH_INFO` with `path_is_raw=False`. A `CONTENT_LENGTH` that is
   negative or not a number is answered with `400`, and one above the limit with `413`, before the
-  body is read. The body is read in 64 KiB chunks. Standard WSGI merges repeated headers; a server
-  that keeps them can pass ordered pairs in `environ["oidc_exchange.headers"]`.
+  body is read. The body is read in 64 KiB chunks. PEP 3333 lets `CONTENT_LENGTH` and
+  `CONTENT_TYPE` be empty, and servers built on `wsgiref` (Django's `runserver` among them) set
+  `CONTENT_LENGTH` to `""` for a request with no body. An empty value is treated as absent: the
+  body is empty and no `content-length` or `content-type` header is forwarded. Standard WSGI merges
+  repeated headers; a server that keeps them can pass ordered pairs in
+  `environ["oidc_exchange.headers"]`.
 
 Neither adapter builds a URI, strips a prefix, or collapses a header. The binding passes no peer
 address to the FFI core, so the per-address rate limits do not apply, and the service never trusts
@@ -81,7 +85,8 @@ built in a `manylinux_2_28` container; platforms: `manylinux_2_28_{x86_64,aarch6
 `tests/` (pytest + pytest-asyncio): construct with a local key + SQLite config; exercise the
 health/keys/discovery endpoints, 404, async handling, invalid request dicts, and the release of the
 GIL during a request. `test_asgi.py` (with `httpx`) and `test_wsgi.py` (with `werkzeug`) cover the
-adapters, including bodies at and just above the limit and bad `CONTENT_LENGTH` values.
+adapters, including bodies at and just above the limit, bad and empty `CONTENT_LENGTH` values, and
+the WSGI app served by `wsgiref.simple_server`.
 
 ## Assumptions and open questions
 
