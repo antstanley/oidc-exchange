@@ -534,7 +534,7 @@ Returns `404` unless the transaction exists, has not expired, and is awaiting co
 }
 ```
 
-`session_id` is the id the resulting session will have in `GET /internal/users/{id}/sessions`. You can revoke or narrow the session with it at once, even [before the client has redeemed its code](#sessions-that-the-client-has-not-opened-yet). Errors: `400 invalid_request` for an unknown scope or more than 64; `403 access_denied` when `nonce` does not match (the transaction stays pending) or when the user is suspended (the transaction is used up, and the user has to start again from the client once they are active); `404` when the transaction is unknown, expired, or not awaiting consent, or the user has been deleted.
+`session_id` is the id the resulting session will have in `GET /internal/users/{id}/sessions`. You can revoke or narrow the session with it at once, even [before the client has redeemed its code](#sessions-that-the-client-has-not-opened-yet). Errors: `400 invalid_target` when the transaction's resource profile has been removed from the configuration since it started (the transaction is left to expire); `400 invalid_request` for an unknown scope or more than 64; `403 access_denied` when `nonce` does not match (the transaction stays pending) or when the user is suspended (the transaction is used up, and the user has to start again from the client once they are active); `404` when the transaction is unknown, expired, or not awaiting consent, or the user has been deleted.
 
 #### POST /internal/oauth/transactions/{txId}/deny
 
@@ -542,7 +542,7 @@ Returns `404` unless the transaction exists, has not expired, and is awaiting co
 { "nonce": "<consent cookie value>", "error": "access_denied", "error_description": "User declined" }
 ```
 
-`error` is optional (default `access_denied`) and may be `access_denied`, `invalid_scope`, `server_error`, or `temporarily_unavailable`. `error_description` is optional: at most 256 printable ASCII characters, excluding `"` and `\`. On success the transaction is consumed and the response is `{ "redirect_to": "<redirect_uri>?error=access_denied&error_description=…&state=…&iss=…" }`. Errors match `/approve`, except that a suspended or deleted user does not stop you from denying.
+`error` is optional (default `access_denied`) and may be `access_denied`, `invalid_scope`, `server_error`, or `temporarily_unavailable`. `error_description` is optional: at most 256 printable ASCII characters, excluding `"` and `\`. On success the transaction is consumed and the response is `{ "redirect_to": "<redirect_uri>?error=access_denied&error_description=…&state=…&iss=…" }`. Errors match `/approve`, except that a suspended or deleted user, or a removed resource profile, does not stop you from denying.
 
 Both decision routes respond with `Cache-Control: no-store` and `Pragma: no-cache`, and record operator-attributed `oauth_consent_approved` / `oauth_consent_denied` audit events. With `audit.durability = "enforce"`, an approval whose audit event cannot be written returns an error and its code is never released.
 

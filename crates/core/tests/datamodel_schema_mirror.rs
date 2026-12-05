@@ -203,3 +203,39 @@ fn audit_event_carries_optional_operator_with_definitions() {
         "OperatorAuthMechanism must enumerate the three operator auth mechanisms"
     );
 }
+
+const INTERNAL_API_SCHEMA: &str = include_str!("../../../schemas/internal-api.schema.json");
+
+/// `$defs.UserPatch` in internal-api.schema.json lists exactly the fields of
+/// `UserPatch`, so a client generated from the schema can send every field the
+/// service accepts. The struct literal names every field, so a new one is a
+/// compile error here until it is listed.
+#[test]
+fn internal_api_user_patch_mirrors_the_struct() {
+    use oidc_exchange_core::domain::{UserPatch, UserStatus};
+    let patch = UserPatch {
+        email: Some(String::new()),
+        display_name: Some(String::new()),
+        metadata: Some(Default::default()),
+        claims: Some(Default::default()),
+        status: Some(UserStatus::Active),
+    };
+    let mut fields: Vec<String> = serde_json::to_value(&patch)
+        .expect("serializes")
+        .as_object()
+        .expect("an object")
+        .keys()
+        .cloned()
+        .collect();
+    fields.sort();
+
+    let schema: serde_json::Value = serde_json::from_str(INTERNAL_API_SCHEMA).expect("parses");
+    let mut properties: Vec<String> = schema["$defs"]["UserPatch"]["properties"]
+        .as_object()
+        .expect("UserPatch properties")
+        .keys()
+        .cloned()
+        .collect();
+    properties.sort();
+    assert_eq!(properties, fields);
+}

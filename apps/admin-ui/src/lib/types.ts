@@ -65,6 +65,8 @@ export interface UserPatch {
   email?: string | null;
   display_name?: string | null;
   metadata?: Record<string, unknown>;
+  /** Replaces the user's whole claims map. */
+  claims?: ClaimsMap;
   status?: UserStatus;
 }
 export type ClaimsMap = Record<string, unknown>;
