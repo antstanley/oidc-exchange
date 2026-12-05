@@ -72,9 +72,9 @@ scopes = ["openid", "email", "profile"]
 endpoint_origins = ["https://oauth2.googleapis.com", "https://www.googleapis.com"]
 ```
 
-Behind an ingress or load balancer, set `server.trusted_proxies` to its addresses and `trusted_proxy_hops` to the number of proxies that add to `X-Forwarded-For`. Otherwise all clients share the proxy's address and its [rate limits](/guides/configuration/#trusted-proxies-and-rate-limiting), including the failed sign-in limit.
-
 `endpoint_origins` pins which origins a provider's discovery document is allowed to name; each entry must be a bare `https://host[:port]`, and an unpinned origin logs a warning when discovered (see [Identity Providers](/guides/providers/)).
+
+Behind an ingress or load balancer, set `server.trusted_proxies` to its addresses and `trusted_proxy_hops` to the number of proxies that add to `X-Forwarded-For`. Otherwise all clients share the proxy's address and its [rate limits](/guides/configuration/#trusted-proxies-and-rate-limiting), including the failed sign-in limit.
 
 ## Key management
 

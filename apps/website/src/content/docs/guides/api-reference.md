@@ -674,7 +674,7 @@ All error responses follow the OAuth 2.0 error format (RFC 6749 Section 5.2):
 | `access_denied` | 403 | Registration denied (domain not allowed, existing_users_only mode, user suspended, or user deleted during the sign-in) |
 | `conflict` | 409 | Internal API: another request changed the same user, session or code at the same moment, and nothing changed; send the request again |
 | `slow_down` | 429 | Rate limit exceeded; retry after the delay in the `Retry-After` header |
-| `server_error` | 500/502/503/504 | Internal failure, provider error, or provider timeout. `503` from `/revoke` means the session kept changing; send the request again |
+| `server_error` | 500/502/503/504 | Internal failure, provider error, or provider timeout. `503` from `/revoke` means the token could not be revoked, because the storage failed or the session kept changing; send the request again. Any public route answers `503` while the service is overloaded |
 
 For `server_error` responses, the service logs details internally and returns a generic message to the client.
 

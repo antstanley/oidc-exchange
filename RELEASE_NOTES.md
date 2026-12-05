@@ -36,8 +36,8 @@ adapters**, because the session store port changed.
   - Removing ended entries from a user's session list fails whenever it meets an expired item
     that DynamoDB has not deleted yet (`BatchWriteItem`). The failure is only logged, but the list
     can still fill up until the user cannot sign in.
-  - Ending a session because a replaced refresh token was used again fails (`Scan`). This was
-    already true in 0.7.0.
+  - Signing out with an access token (`POST /revoke`) fails with `503`, and a replaced refresh
+    token that is used again does not end its session (`Scan`). Both were already true in 0.7.0.
 
   Listing users and sessions in the internal API already needed `BatchGetItem` and `Scan` in
   0.7.0.
@@ -98,10 +98,13 @@ adapters**, because the session store port changed.
 - **Signing happens before the refresh token is replaced.** If the signing key is unavailable,
   the client keeps its refresh token and can try again. Two copies of one token sent at almost the
   same moment are more likely to get `401 invalid_token` for the second.
-- **Sign-ins and refreshes look at the user again before answering.** One that is overtaken by a
-  suspension or deletion removes its session and is refused, as a request that came after the
-  status change would be. If your `user.created` webhook suspends new users, their first sign-in
-  is now refused.
+- **A sign-in looks at the user again before answering.** One that is overtaken by a suspension
+  or deletion removes its session and answers `403 access_denied`. If your `user.created` webhook
+  suspends new users, their first sign-in is now refused.
+- **With `refresh_rotation = false`, a refresh looks at the user and the session again** once the
+  access token is signed. If the session has ended or the user is no longer active, it returns
+  no token, as a refresh that came later would. With rotation on (the default), a refresh
+  already fails if its session has ended, because the token cannot be replaced.
 - **Suspending or deleting a user cancels their unredeemed OAuth codes.**
   `POST /internal/oauth/transactions/{txId}/approve` answers `403 access_denied` for a suspended
   user and `404` for a deleted one.
@@ -400,8 +403,8 @@ changes** before upgrading.
   when enabled, requires a server-issued nonce, is single-use, and enforces `azp`/`at_hash`
   binding.
 - **Refresh tokens rotate on redemption.** Every refresh issues a replacement token and
-  retires the presented one (10 s default grace, at most 60 s). Reuse of a retired token outside its grace
-  window is treated as credential theft: the whole session family is revoked and a
+  retires the presented one (10 s default grace, at most 60 s). Reuse of a retired token outside
+  its grace window is treated as credential theft: the whole session family is revoked and a
   `RefreshTokenReuse` security event is recorded. The access-token `sid` claim now carries
   the session family id, and `/revoke` with an access token revokes exactly that family
   after full claim validation.
