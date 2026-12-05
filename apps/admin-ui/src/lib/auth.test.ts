@@ -196,17 +196,37 @@ describe("strict JWKS validation", () => {
     ["wrong type", () => ({ keys: [{ ...publicJwk, kty: "EC" }] })],
     ["weak RSA", () => ({ keys: [{ ...publicJwk, n: "_".repeat(171) }] })],
     ["RSA modulus under 2048 bits", () => ({ keys: [{ ...publicJwk, n: "B".repeat(342) }] })],
-    ["RSA modulus with a leading zero", () => ({ keys: [{ ...publicJwk, n: "A".repeat(344) }] })],
+    [
+      "RSA modulus of 2047 bits",
+      () => ({
+        keys: [{ ...publicJwk, n: Buffer.alloc(256, 0xff).fill(0x7f, 0, 1).toString("base64url") }],
+      }),
+    ],
+    ["RSA modulus of zero", () => ({ keys: [{ ...publicJwk, n: "A".repeat(344) }] })],
+    [
+      "strong RSA modulus with a leading zero byte",
+      () => {
+        const modulus = Buffer.from(publicJwk.n as string, "base64url");
+        const padded = Buffer.concat([Buffer.from([0]), modulus]).toString("base64url");
+        return { keys: [{ ...publicJwk, n: padded }] };
+      },
+    ],
+    [
+      "kid shared by a usable key and one that would be skipped",
+      () => ({ keys: [{ ...alternateJwk, kid: "primary", n: "_".repeat(171) }, publicJwk] }),
+    ],
     ["oversized kid", () => ({ keys: [{ ...publicJwk, kid: "k".repeat(129) }] })],
     ["oversized material", () => ({ keys: [{ ...publicJwk, n: "A".repeat(1025) }] })],
   ])("rejects %s", async (_name, makeJwks) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     jwks = makeJwks();
     await rejects();
+    warn.mockRestore();
   });
 
   it.each([
     ["a kid the admin UI cannot use", { ...alternateJwk, kid: "key 2024/01" }],
-    ["an RSA modulus whose top bit is clear", { ...alternateJwk, n: "_".repeat(171) }],
+    ["a 1024-bit RSA modulus", { ...alternateJwk, n: "_".repeat(171) }],
     ["an algorithm outside discovery", { ...alternateJwk, alg: "PS256" }],
     ["a key of the wrong type", { ...alternateJwk, kty: "OKP" }],
   ])("skips another key with %s and verifies with the signing key", async (_name, other) => {
@@ -216,7 +236,13 @@ describe("strict JWKS validation", () => {
     await expect(verifyAccessToken(await signToken())).resolves.toMatchObject({
       sub: "operator-1",
     });
-    expect(warn).toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    const message = String(warn.mock.calls[0]![0]);
+    expect(message).toMatch(/^Admin UI ignores 1 JWKS key\(s\) it cannot use: key 0: JWKS /);
+    const skippedKey: Record<string, unknown> = other;
+    for (const secret of [skippedKey.kid, skippedKey.n, publicJwk.n]) {
+      expect(message).not.toContain(secret as string);
+    }
     warn.mockRestore();
   });
 
@@ -233,7 +259,35 @@ describe("strict JWKS validation", () => {
   it("still rejects a token whose own key is skipped", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     jwks = { keys: [publicJwk, { ...alternateJwk, n: "_".repeat(171) }] };
-    await rejects(signToken({}, { key: alternateKey, kid: "alternate" }));
+    const token = signToken({}, { key: alternateKey, kid: "alternate" });
+    await rejects(token);
+    // The skipped kid is not a known one: it gets the one refresh an unknown kid
+    // gets, and then the negative cache answers without another fetch.
+    expect([discoveryFetches, jwksFetches]).toEqual([2, 2]);
+    await rejects(token);
+    await rejects(token);
+    expect([discoveryFetches, jwksFetches]).toEqual([2, 2]);
+    warn.mockRestore();
+  });
+
+  it("warns once about the same unusable keys, however often the JWKS is loaded", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // No key is usable, so nothing is cached and every request loads the JWKS again.
+    jwks = { keys: [{ ...publicJwk, kid: "key 2024/01" }] };
+    for (let attempt = 0; attempt < 3; attempt += 1) await rejects();
+    expect(jwksFetches).toBe(3);
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    // A different set of unusable keys is reported again.
+    jwks = {
+      keys: [
+        { ...publicJwk, kid: "key 2024/01" },
+        { ...alternateJwk, alg: "PS256" },
+      ],
+    };
+    await rejects();
+    await rejects();
+    expect(warn).toHaveBeenCalledTimes(2);
     warn.mockRestore();
   });
 

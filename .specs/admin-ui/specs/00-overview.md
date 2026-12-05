@@ -45,9 +45,10 @@ base64url-safe `kid`, mandatory matching `alg`, absent/`sig` use, absent/verific
 a minimally encoded RSA modulus of at least 2048 bits (of any bit length, not only multiples of
 8). The verifier leaves out any other key and logs a warning naming its position and why, so one
 key it cannot use, such as a verification-only key whose `kid` contains a space, does not stop
-every sign-in. A token signed with a key that was left out finds no key and is refused. The set
-is refused as a whole only when no key is usable or two keys share a `kid`. Failures expose no
-tokens, subjects, keys, or upstream bodies.
+every sign-in. The warning is logged again only when the left-out keys or their reasons change,
+not on every load. A token signed with a key that was left out finds no key and is refused. A set
+within the 32-key limit is refused as a whole only when no key is usable or two keys, usable or
+not, share a `kid`. Failures expose no tokens, subjects, keys, or upstream bodies.
 
 The verifier requires `exp`, `iss`, `aud`, `sub`, and `iat`, applies an explicit 30-second clock
 tolerance to `exp`/`nbf`/future `iat`, caps token age and `exp - iat` lifetime at one hour, and

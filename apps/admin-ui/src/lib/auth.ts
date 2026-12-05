@@ -70,6 +70,7 @@ let cachedMaterial: CachedVerificationMaterial | undefined;
 let materialRequest: Promise<CachedVerificationMaterial> | undefined;
 let lastRefreshAt = Number.NEGATIVE_INFINITY;
 const negativeKids = new Map<string, number>();
+let lastSkippedKeysWarning: string | undefined;
 
 function requireEnvironment(name: string, maxChars: number): string {
   const value = env[name]?.trim();
@@ -300,11 +301,14 @@ function parseJwks(value: unknown, algorithms: readonly SupportedAlgorithm[]): J
       skipped.push(`key ${index}: ${error instanceof Error ? error.message : "invalid"}`);
     }
   }
-  if (skipped.length > 0) {
-    console.warn(
-      `Admin UI ignores ${skipped.length} JWKS key(s) it cannot use: ${skipped.join("; ")}`,
-    );
-  }
+  // The JWKS is loaded again at least every five minutes, and on every request
+  // while no key is usable, so the same finding is logged once, not once per load.
+  const warning =
+    skipped.length > 0
+      ? `Admin UI ignores ${skipped.length} JWKS key(s) it cannot use: ${skipped.join("; ")}`
+      : undefined;
+  if (warning !== undefined && warning !== lastSkippedKeysWarning) console.warn(warning);
+  lastSkippedKeysWarning = warning;
   if (keys.length === 0) throw new Error("JWKS has no usable key");
   return { keys } as JSONWebKeySet;
 }
@@ -466,4 +470,5 @@ export function resetAuthCacheForTesting(): void {
   materialRequest = undefined;
   lastRefreshAt = Number.NEGATIVE_INFINITY;
   negativeKids.clear();
+  lastSkippedKeysWarning = undefined;
 }
