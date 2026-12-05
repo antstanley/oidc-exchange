@@ -364,7 +364,8 @@ two `DELETE`s in a `REPEATABLE READ` transaction. Under the default `READ COMMIT
 to wait for a refresh finds the old row gone and does not see the row that replaced it, so the session
 would stay live after a reported success. Under `REPEATABLE READ` PostgreSQL refuses that `DELETE` with
 SQLSTATE `40001`, and the transaction is run again, at most 5 times in all (`REVOCATION_MAX_ATTEMPTS`)
-before it fails with `Error::StoreError`. SQLite has one writer at a time, so its revocations wait for a
+before it fails with `Error::StoreError`. A transaction that PostgreSQL aborts to break a deadlock
+(`40P01`) is run again the same way. SQLite has one writer at a time, so its revocations wait for a
 refresh and then see what it wrote.
 
 `sessions` also carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, `audience TEXT NOT NULL DEFAULT ''`, `client_id TEXT`, `client_name TEXT`, and `scopes JSONB NOT NULL DEFAULT '[]'::jsonb`, and `retired_refresh_tokens` carries `session_kind TEXT NOT NULL DEFAULT 'first_party'`, added by idempotent `ALTER TABLE … ADD COLUMN IF NOT EXISTS` statements in `MIGRATIONS`. The `42501` `migration_invariants_hold` probe, which today checks only the tables, the partial unique index, and `users.version`, is extended to require all six new columns, so a role without DDL rights starts only against a schema an operator has already migrated out of band. Existing rows read back with `session_kind = FirstParty`, `audience = ""` (resolved in core to `[token].audience`), `client_id = None`, `client_name = None`, and `scopes = []`. `rotate_refresh_token` conditions its `DELETE FROM sessions` on `refresh_token_hash = $1 AND scopes = $2` inside the same `BEGIN … COMMIT` and copies `live.session_kind` onto the inserted `retired_refresh_tokens` row. `revoke_user_sessions_by_kind` runs inside one transaction: `DELETE FROM sessions WHERE user_id = $1 AND session_kind = $2` and `DELETE FROM retired_refresh_tokens WHERE user_id = $1 AND session_kind = $2`, returning `sessions` rows affected (legacy rows and empty-`family_id` rows carry column default `'first_party'`, so they match `FirstParty` and are untouched by `OauthClient`). `update_session_scopes` runs `UPDATE sessions SET scopes = $1 WHERE refresh_token_hash = $2 AND family_id = $3 AND scopes = $4` (`$4` = `expected_scopes`) and reports `rows_affected == 1`.
@@ -442,8 +443,9 @@ condition is that the live row is found and the delete then removes it, and
 `cleanup_expired_sessions` sweeps both tables with its count covering both. Implements both
 repository traits — the zero-dependency single-host option.
 
-A file database uses a pool of up to 5 connections. The exact path `:memory:` opens an
-in-memory database instead, on a pool of one connection that has no idle timeout and no maximum
+A file database uses a pool of up to 5 connections. The path `:memory:`, or a `file:` URI whose
+path is `:memory:` or whose query sets `mode=memory` (sqlx opens every path with URI support), opens
+an in-memory database instead, on a pool of one connection that has no idle timeout and no maximum
 lifetime, and that is not tested before each use. Its data lasts as long as the pool. The server
 opens one pool for users and one for sessions, so in memory these are two separate databases;
 neither repository reads the other's tables.
@@ -530,12 +532,16 @@ a deployment happens to configure.
 Every store holds the [`SingleUseRecord`](01-domain-model.md) entities behind the
 `SessionRepository` single-use operations, using each adapter's natural atomic primitive, so
 each is one round trip everywhere. `single_use_exists` is a strongly consistent `GetItem`, a
-`SELECT`, an `EXISTS`, or a read transaction, and evaluates `expires_at` like the other two:
+`SELECT`, an `EXISTS`, or a read transaction, and evaluates `expires_at` like the other two. A
+record is live while `expires_at > now` and claimable once `expires_at <= now`, so the three agree
+on every key (`single_use_conformance::answers_agree_around_expiry`). Every store but Valkey
+compares with the service's clock (`$now`), never the database's; Valkey lets the record expire
+by its own TTL:
 
 | Adapter | Layout | `put_single_use` | `take_single_use` |
 |---|---|---|---|
 | DynamoDB | `pk = SINGLEUSE#<key>`, `sk = SINGLEUSE`, numeric `ttl` | `PutItem` conditioned on `attribute_not_exists(pk) OR expires_at < :now` | `DeleteItem` with `ReturnValues=ALL_OLD`, `expires_at` checked on the returned item |
-| Postgres / SQLite | `single_use(key PRIMARY KEY, expires_at)` | `INSERT … ON CONFLICT (key) DO UPDATE … WHERE single_use.expires_at < now()`, rows affected reports the result | `DELETE … WHERE key = $1 AND expires_at > now() RETURNING 1` |
+| Postgres / SQLite | `single_use(key PRIMARY KEY, expires_at)` | `INSERT … ON CONFLICT (key) DO UPDATE … WHERE single_use.expires_at <= $now`, rows affected reports the result | `DELETE … WHERE key = $1 AND expires_at > $now RETURNING 1` |
 | Valkey | `{prefix}single_use:{key}` | `SET … NX EX <ttl>` | `GETDEL` |
 | LMDB | `single_use` named DB | one write txn: read, treat an expired value as absent, write | one write txn: read, delete, report whether the value was live |
 
@@ -586,7 +592,7 @@ mirror it.
   refreshing at the same moment failed each other's requests. The wait is sqlx's default busy
   timeout of 5 seconds; a transaction that cannot get the lock in that time still fails with
   `database is locked`.
-- *One connection for `:memory:`.* **An in-memory SQLite pool holds a single connection and never
+- *One connection for `:memory:`.* **An in-memory SQLite pool, also one opened by a `file:` URI, holds a single connection and never
   closes it.** SQLite gives each connection to `:memory:` its own empty database and deletes it
   when the connection closes. With several connections the startup migrations ran against
   different databases and failed with `duplicate column name`, and sqlx's default idle timeout
