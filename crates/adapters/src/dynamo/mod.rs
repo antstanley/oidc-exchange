@@ -9404,6 +9404,13 @@ mod tests {
 
     #[tokio::test]
     #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn single_use_answers_agree_around_expiry() {
+        let repo = create_single_use_test_repo("answers-agree-around-expiry").await;
+        conformance::answers_agree_around_expiry(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
     async fn single_use_expired_record_is_absent_to_put_and_take() {
         let repo = create_single_use_test_repo("expired-record-is-absent-to-put-and-take").await;
         conformance::expired_record_is_absent_to_put_and_take(&repo).await;

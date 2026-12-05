@@ -4386,6 +4386,13 @@ mod tests {
 
     #[tokio::test]
     #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
+    async fn single_use_answers_agree_around_expiry() {
+        let repo = create_test_repo().await;
+        conformance::answers_agree_around_expiry(&repo).await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires a local Valkey: docker run -p 6379:6379 valkey/valkey:8-alpine
     async fn single_use_expired_record_is_absent_to_put_and_take() {
         let repo = create_test_repo().await;
         conformance::expired_record_is_absent_to_put_and_take(&repo).await;
