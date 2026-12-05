@@ -330,6 +330,10 @@ The first five methods apply to the active signing key. The last four cover ever
 publishes: the active signing key first, followed by any verification-only keys. Keys are matched
 by both `kid` and `alg` together, so a token cannot pair a published key with a different
 algorithm. `verify_with` returns `Ok(false)` if the `(kid, algorithm)` pair is not published.
+`verify` and `verify_with` return `Ok(false)` for a signature that does not verify, including one
+of the wrong length or form, and `Err` only when the key cannot be used or reached. A caller can
+therefore log an `Err` without logging every bad token: operator-token authentication answers
+both the same way and logs the `Err` at error level.
 
 `verify_with` lets `AppService::validate_access_token` check the signature on a service-issued
 access token before reading any of its claims. Signature verification is only the first step: it
@@ -342,7 +346,9 @@ P-384 key and reports `EdDSA` or `ES384`; if the key type does not match the con
 `algorithm`, loading fails at startup. The KMS adapter reports the algorithm its configured JWS name
 maps to. It does not contact KMS at startup, so a mismatch fails later: the first `Sign` is refused
 by KMS, and the first `GET /keys` fails when the fetched SPKI does not parse as that algorithm's
-key. The `alg` in every issued JWT header, the first JWK at `GET /keys`, and the first entry of
+key. An EC SPKI is parsed by the curve's own crate, so a key of another curve or a point off the
+curve is refused, and a compressed point (from KMS or a verification-only PEM) is published with
+its uncompressed `x` and `y`. The `alg` in every issued JWT header, the first JWK at `GET /keys`, and the first entry of
 `id_token_signing_alg_values_supported` in the discovery document therefore describe the key that
 actually signs. Later entries describe the verification-only keys.
 
