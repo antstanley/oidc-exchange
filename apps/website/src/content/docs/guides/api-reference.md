@@ -19,7 +19,7 @@ oidc-exchange provides public endpoints for token operations and internal endpoi
 | GET | `/authorize` | OAuth 2.1 authorization request (only when `oauth21.enabled = true`) |
 | GET | `/callback` | Upstream provider callback for OAuth 2.1 authorization (only when `oauth21.enabled = true`) |
 
-The three OAuth 2.1 routes are not mounted, and return `404`, unless the [OAuth 2.1 Authorization Server](/guides/configuration/#oauth-21-authorization-server) is enabled. Like every public route they sit behind the per-IP rate limit.
+The three OAuth 2.1 routes are not mounted, and return `404`, unless the [OAuth 2.1 Authorization Server](/guides/configuration/#oauth-21-authorization-server) is enabled. Like `/token`, `/revoke` and `/nonce`, they count towards the [limits per address](/guides/configuration/#trusted-proxies-and-rate-limiting). `/keys`, `/health` and the discovery documents are not limited.
 
 ### POST /token (authorization code exchange)
 
@@ -672,8 +672,9 @@ All error responses follow the OAuth 2.0 error format (RFC 6749 Section 5.2):
 | `invalid_token` | 401 | Malformed or expired token |
 | `unauthorized` | 401 | Missing or invalid authentication |
 | `access_denied` | 403 | Registration denied (domain not allowed, existing_users_only mode, user suspended, or user deleted during the sign-in) |
+| `conflict` | 409 | Internal API: another request changed the same user, session or code at the same moment, and nothing changed; send the request again |
 | `slow_down` | 429 | Rate limit exceeded; retry after the delay in the `Retry-After` header |
-| `server_error` | 500/502/504 | Internal failure, provider error, or provider timeout |
+| `server_error` | 500/502/503/504 | Internal failure, provider error, or provider timeout. `503` from `/revoke` means the session kept changing; send the request again |
 
 For `server_error` responses, the service logs details internally and returns a generic message to the client.
 
