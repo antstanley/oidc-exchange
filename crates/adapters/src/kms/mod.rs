@@ -737,37 +737,97 @@ mod tests {
         assert!(looked_like_p256 > 0, "no key looked like a P-256 point");
     }
 
+    /// The published `x` and `y` are the coordinate bytes of the SPKI's
+    /// uncompressed point at their full width, leading zeros included: the
+    /// JWK a key published before its SPKI was parsed by the curve's crate.
     #[test]
-    fn test_parse_ec_public_key_spki_too_short_is_key_error() {
-        // One byte short of the minimum P-256 uncompressed point
-        // (1 prefix byte + 32 + 32 coordinate bytes = 65 bytes minimum).
-        let too_short = vec![0x04u8; 64];
-        let result = parse_spki_to_jwk(&too_short, "ES256", "test-kid");
-        assert!(
-            result.is_err(),
-            "SPKI DER too short for the curve must be rejected, not panic"
-        );
-        assert!(
-            matches!(result, Err(Error::KeyError { .. })),
-            "must surface as a KeyError, got {result:?}"
-        );
+    fn an_ec_key_publishes_the_coordinates_of_its_spki_at_full_width() {
+        macro_rules! check {
+            ($curve:ident, $algorithm:literal, $coord_len:expr) => {{
+                use $curve::elliptic_curve::Generate as _;
+                use $curve::pkcs8::EncodePublicKey as _;
+                let mut leading_zeros = 0;
+                for _ in 0..4096 {
+                    let signing_key = $curve::ecdsa::SigningKey::generate();
+                    let der = $curve::PublicKey::from(signing_key.verifying_key())
+                        .to_public_key_der()
+                        .expect("encode");
+                    let der = der.as_ref();
+                    let (x, y) = der[der.len() - 2 * $coord_len..].split_at($coord_len);
+                    assert_eq!(der[der.len() - 2 * $coord_len - 1], 0x04);
+                    let jwk = parse_spki_to_jwk(der, $algorithm, "kid").expect("parse");
+                    assert_eq!(jwk["x"], URL_SAFE_NO_PAD.encode(x), $algorithm);
+                    assert_eq!(jwk["y"], URL_SAFE_NO_PAD.encode(y), $algorithm);
+                    leading_zeros += usize::from(x[0] == 0 || y[0] == 0);
+                    if leading_zeros > 0 {
+                        break;
+                    }
+                }
+                assert!(
+                    leading_zeros > 0,
+                    "no {} key had a leading zero",
+                    $algorithm
+                );
+            }};
+        }
+        check!(p256, "ES256", EC_COORD_LEN_P256);
+        check!(p384, "ES384", EC_COORD_LEN_P384);
+        check!(p521, "ES512", EC_COORD_LEN_P521);
     }
 
+    /// An SPKI of the right curve whose key is not a point a verifier can use
+    /// is a key error: a point off the curve, the point at infinity, a hybrid
+    /// point, and bytes after the point or after the SPKI.
     #[test]
-    fn test_parse_ec_public_key_missing_uncompressed_prefix_is_key_error() {
-        // Right length for a P-256 point (65 bytes), but the point prefix
-        // byte is not 0x04 (uncompressed), e.g. 0x02 (compressed, even y).
-        let mut bad_prefix = vec![0x02u8; 65];
-        bad_prefix[0] = 0x02;
-        let result = parse_spki_to_jwk(&bad_prefix, "ES256", "test-kid");
-        assert!(
-            result.is_err(),
-            "a non-0x04 point prefix must be rejected, not panic"
-        );
-        assert!(
-            matches!(result, Err(Error::KeyError { .. })),
-            "must surface as a KeyError, got {result:?}"
-        );
+    fn an_ec_key_that_is_not_a_point_on_the_curve_is_refused() {
+        use p256::elliptic_curve::Generate as _;
+        use p256::pkcs8::EncodePublicKey as _;
+        let signing_key = p256::ecdsa::SigningKey::generate();
+        let der = p256::PublicKey::from(signing_key.verifying_key())
+            .to_public_key_der()
+            .expect("encode");
+        let der = der.as_ref();
+        let point = &der[der.len() - 65..];
+        assert_eq!(spki_with_point(der, point), der);
+
+        let mut off_curve = point.to_vec();
+        off_curve[64] ^= 1;
+        let mut hybrid = point.to_vec();
+        hybrid[0] = 0x06 | (point[64] & 1);
+        let mut longer_point = point.to_vec();
+        longer_point.push(0);
+        let mut longer_spki = der.to_vec();
+        longer_spki.push(0);
+
+        for (name, refused) in [
+            ("off the curve", spki_with_point(der, &off_curve)),
+            ("the point at infinity", spki_with_point(der, &[0x00])),
+            ("a hybrid point", spki_with_point(der, &hybrid)),
+            (
+                "a byte after the point",
+                spki_with_point(der, &longer_point),
+            ),
+            ("a byte after the SPKI", longer_spki),
+        ] {
+            let published = parse_spki_to_jwk(&refused, "ES256", "kid");
+            assert!(
+                matches!(published, Err(Error::KeyError { .. })),
+                "{name}: {published:?}"
+            );
+        }
+    }
+
+    /// Bytes that are not an SPKI document are a key error, not a panic,
+    /// whatever their length and first byte.
+    #[test]
+    fn test_parse_ec_public_key_that_is_not_der_is_key_error() {
+        for not_der in [vec![0x04u8; 64], vec![0x02u8; 65], vec![0x04u8; 65], vec![]] {
+            let result = parse_spki_to_jwk(&not_der, "ES256", "test-kid");
+            assert!(
+                matches!(result, Err(Error::KeyError { .. })),
+                "must surface as a KeyError, got {result:?}"
+            );
+        }
     }
 
     #[test]
