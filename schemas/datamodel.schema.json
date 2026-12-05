@@ -139,7 +139,7 @@
       "additionalProperties": false,
       "properties": {
         "key": { "type": "string", "description": "Namespaced digest key ('nonce:<sha256hex>' or 'assertion:<provider>:[d:]<sha256hex>') or redemption marker ('oauth_code_replay:<family_id>'); never a raw nonce or raw assertion." },
-        "expires_at": { "type": "string", "format": "date-time", "description": "Instant after which both claim operations treat the record as absent." }
+        "expires_at": { "type": "string", "format": "date-time", "description": "Instant from which put_single_use, take_single_use and single_use_exists all treat the record as absent: it is live while expires_at > now." }
       }
     },
     "AuthTransactionState": {

@@ -7,7 +7,7 @@ use crate::time::Timestamp;
 /// digests (as refresh tokens already do), never in raw form.
 ///
 /// Records are removed by [`crate::ports::SessionRepository::take_single_use`], by
-/// store-native expiry (DynamoDB TTL / Valkey `SET EX`), or by the
+/// store-native expiry (DynamoDB TTL / Valkey `SET PX`), or by the
 /// [`crate::ports::SessionRepository::cleanup_expired_sessions`] sweep where native
 /// expiry does not exist.
 ///
@@ -18,7 +18,8 @@ pub struct SingleUseRecord {
     /// Namespaced digest key: `"nonce:<sha256hex>"` or
     /// `"assertion:<provider>:[d:]<sha256hex>"`. Never a raw nonce or raw assertion.
     pub key: String,
-    /// Instant after which the record is treated as absent by both claim operations.
+    /// Instant from which `put_single_use`, `take_single_use` and `single_use_exists`
+    /// all treat the record as absent: it is live while `expires_at > now`.
     pub expires_at: Timestamp,
 }
 

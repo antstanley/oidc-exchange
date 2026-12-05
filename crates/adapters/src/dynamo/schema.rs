@@ -24,7 +24,8 @@ pub fn user_to_item(user: &User) -> HashMap<String, AttributeValue> {
     item.insert("sk".to_string(), AttributeValue::S("PROFILE".to_string()));
 
     // No GSI1 entry: lookup by provider + external_id goes through the uniqueness-guard
-    // item (see `guard_to_item`) instead, so GSI1 serves only session lookups.
+    // item (see `guard_to_item`) instead. Only session and retirement items carry GSI1
+    // keys, and no code path queries the index.
 
     // Data attributes
     item.insert("id".to_string(), AttributeValue::S(user.id.clone()));
@@ -145,13 +146,12 @@ pub fn session_to_item(session: &Session) -> HashMap<String, AttributeValue> {
     );
     item.insert("sk".to_string(), AttributeValue::S("SESSION".to_string()));
 
-    // GSI1 — admin listing of a user's sessions by family. The `FAM#…` form
-    // groups every generation of one sign-in under its stable family id, so
-    // the listing survives rotation (the presented hash no longer identifies
-    // anything after one). Revocation paths deliberately do NOT enumerate
-    // through this index — it is eventually consistent and can omit a
-    // session written moments earlier; they read the authoritative user-item
-    // roster instead.
+    // GSI1 keys: the owning user's partition, and a `FAM#…` sort key that
+    // groups every generation of one sign-in under its stable family id. They
+    // are still written because the reference tables define the index, but no
+    // code path queries it: listings and revocations read the authoritative
+    // user-item roster instead, because the index is eventually consistent
+    // and can omit a session written moments earlier.
     item.insert(
         "GSI1pk".to_string(),
         AttributeValue::S(format!("USER#{}", session.user_id)),
