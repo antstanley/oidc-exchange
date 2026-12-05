@@ -11,7 +11,10 @@ use crate::state::AppState;
 use oidc_exchange_core::config::{SessionLocationConfig, MAX_TRUSTED_PROXY_HOPS};
 use oidc_exchange_core::domain::{ClientAddr, SessionLocation};
 
-/// Maximum byte length copied from a client-authored forwarding header.
+/// Maximum bytes of `X-Forwarded-For` read, counted from the right-hand end of the last line. Only
+/// the rightmost `trusted_proxy_hops` entries are read, and those were written by the trusted
+/// proxies: sixteen IPv6 addresses with separators fit well inside this bound. Whatever the client
+/// wrote to their left is never read.
 pub const MAX_FORWARDED_HEADER_LEN: usize = 1_024;
 /// Maximum byte length copied from a client-authored User-Agent header.
 pub const MAX_USER_AGENT_LEN: usize = 256;
@@ -20,7 +23,7 @@ pub const MAX_DEVICE_ID_LEN: usize = 256;
 /// Maximum byte length read from an operator-named location or address header
 /// before percent-decoding. `SessionLocation::new` bounds each decoded part.
 pub const MAX_LOCATION_HEADER_LEN: usize = 1_024;
-/// Maximum forwarding-chain entries inspected for a trusted proxy request.
+/// Maximum forwarding-chain entries inspected for a trusted proxy request, counted from the right.
 pub const MAX_FORWARDED_CHAIN_ENTRIES: usize = MAX_TRUSTED_PROXY_HOPS;
 
 /// A session location supplied directly by an in-process embedder (the FFI and
@@ -82,13 +85,21 @@ pub fn audit_context_with_location<B>(
     hops: usize,
     location_config: &SessionLocationConfig,
 ) -> AuditContext {
-    let forwarded = bounded_header(request, "x-forwarded-for", MAX_FORWARDED_HEADER_LEN);
     let peer = lambda_platform_source_ip(request).or(peer);
     let supplied = request.extensions().get::<SuppliedPeer>();
+    // A dual-stack socket reports an IPv4 client as `::ffff:192.0.2.1`, which no IPv4 range in
+    // `trusted_proxies` would match.
     let peer_ip = supplied
         .map(|SuppliedPeer(address)| *address)
-        .or(peer.map(|peer| peer.ip()));
-    let mut client_addr = resolve_client_addr(peer_ip, forwarded.as_deref(), trusted, hops);
+        .or(peer.map(|peer| peer.ip()))
+        .map(|ip| ip.to_canonical());
+    // Every line, in wire order: a proxy may add its own line rather than extend the client's.
+    let forwarded = request
+        .headers()
+        .get_all("x-forwarded-for")
+        .iter()
+        .map(|line| line.as_bytes());
+    let mut client_addr = resolve_from_lines(peer_ip, forwarded, trusted, hops);
     let mut location = None;
 
     if location_config.is_enabled() {
@@ -162,14 +173,28 @@ pub fn resolve_client_addr(
     trusted: &[IpNet],
     hops: usize,
 ) -> ClientAddr {
-    let Some(peer) = peer else {
+    resolve_from_lines(
+        peer,
+        forwarded.map(str::as_bytes).into_iter(),
+        trusted,
+        hops,
+    )
+}
+
+/// As [`resolve_client_addr`], for a forwarding header that arrived as several lines, given in
+/// wire order.
+fn resolve_from_lines<'a>(
+    peer: Option<IpAddr>,
+    forwarded: impl DoubleEndedIterator<Item = &'a [u8]>,
+    trusted: &[IpNet],
+    hops: usize,
+) -> ClientAddr {
+    let Some(peer) = peer.map(|peer| peer.to_canonical()) else {
         return ClientAddr::Unknown;
     };
     if trusted.iter().any(|network| network.contains(&peer)) {
-        if let Some(forwarded) = forwarded {
-            if let Some(address) = select_forwarded(forwarded, hops) {
-                return ClientAddr::Forwarded(address);
-            }
+        if let Some(address) = select_forwarded(forwarded, hops) {
+            return ClientAddr::Forwarded(address);
         }
     }
     ClientAddr::Peer(peer)
@@ -180,19 +205,38 @@ fn bounded_header<B>(request: &Request<B>, name: &'static str, max_len: usize) -
     Some(value.chars().take(max_len).collect())
 }
 
-fn select_forwarded(forwarded: &str, hops: usize) -> Option<IpAddr> {
+/// Returns the `hops`-th forwarded entry counted from the right-hand end of the last line, or
+/// `None` when there are fewer entries or that entry is not an address.
+///
+/// Each trusted proxy appends one entry, so the rightmost `hops` entries are the proxies' and
+/// everything to their left is the client's. Reading only from the right means nothing the client
+/// wrote (its length, how many entries or lines it holds, or bytes that are not UTF-8) can change
+/// the result. Entries are split on the byte `,`, which never occurs inside a multi-byte UTF-8
+/// sequence.
+fn select_forwarded<'a>(
+    lines: impl DoubleEndedIterator<Item = &'a [u8]>,
+    hops: usize,
+) -> Option<IpAddr> {
     if !(1..=MAX_FORWARDED_CHAIN_ENTRIES).contains(&hops) {
         return None;
     }
-    let entries: Vec<_> = forwarded.split(',').map(str::trim).collect();
-    if entries.is_empty() || entries.len() > MAX_FORWARDED_CHAIN_ENTRIES {
-        return None;
+    let mut seen = 0;
+    let mut read = 0;
+    for line in lines.rev() {
+        for entry in line.rsplit(|byte| *byte == b',') {
+            // Bounds the work. The proxies' entries are addresses and never come near it, so
+            // stopping here means they did not write addresses.
+            read += entry.len() + 1;
+            if read > MAX_FORWARDED_HEADER_LEN {
+                return None;
+            }
+            seen += 1;
+            if seen == hops {
+                return std::str::from_utf8(entry).ok()?.trim().parse().ok();
+            }
+        }
     }
-    entries
-        .iter()
-        .rev()
-        .nth(hops - 1)
-        .and_then(|entry| entry.parse::<IpAddr>().ok())
+    None
 }
 
 /// HTTP middleware that resolves the observed connection peer using configured proxy CIDRs.
@@ -298,22 +342,25 @@ mod tests {
     }
 
     #[test]
-    fn chain_bounds_are_inclusive_and_fail_closed() {
-        let below = (0..MAX_FORWARDED_CHAIN_ENTRIES - 1)
-            .map(|_| "192.0.2.1")
+    fn hop_bounds_are_inclusive_and_fail_closed() {
+        let chain = (0..=MAX_FORWARDED_CHAIN_ENTRIES)
+            .map(|n| format!("192.0.2.{n}"))
             .collect::<Vec<_>>()
-            .join(",");
-        let at = (0..MAX_FORWARDED_CHAIN_ENTRIES)
-            .map(|_| "192.0.2.1")
-            .collect::<Vec<_>>()
-            .join(",");
-        let above = (0..MAX_FORWARDED_CHAIN_ENTRIES + 1)
-            .map(|_| "192.0.2.1")
-            .collect::<Vec<_>>()
-            .join(",");
-        assert!(select_forwarded(&below, 1).is_some());
-        assert!(select_forwarded(&at, 1).is_some());
-        assert!(select_forwarded(&above, 1).is_none());
+            .join(", ");
+        let select = |hops| select_forwarded(std::iter::once(chain.as_bytes()), hops);
+        assert_eq!(select(1), Some(ip("192.0.2.16")));
+        assert_eq!(select(MAX_FORWARDED_CHAIN_ENTRIES), Some(ip("192.0.2.1")));
+        assert_eq!(select(0), None);
+        assert_eq!(select(MAX_FORWARDED_CHAIN_ENTRIES + 1), None);
+        // The longest chain the proxies can write fits the bound.
+        let widest =
+            vec!["ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255"; MAX_FORWARDED_CHAIN_ENTRIES]
+                .join(", ");
+        assert!(select_forwarded(
+            std::iter::once(widest.as_bytes()),
+            MAX_FORWARDED_CHAIN_ENTRIES
+        )
+        .is_some());
     }
 
     #[test]
@@ -550,6 +597,163 @@ mod tests {
             assert_eq!(context.location, None, "{headers:?}");
             assert_eq!(context.client_addr, ClientAddr::Peer(ip("10.0.0.9")));
         }
+    }
+
+    /// A request from a trusted proxy carrying the given `X-Forwarded-For` lines, in wire order.
+    fn forwarded_request(lines: &[&[u8]]) -> Request<Body> {
+        let mut request = Request::get("/").body(Body::empty()).unwrap();
+        for line in lines {
+            request.headers_mut().append(
+                "x-forwarded-for",
+                axum::http::HeaderValue::from_bytes(line).unwrap(),
+            );
+        }
+        request
+    }
+
+    fn resolved(lines: &[&[u8]], hops: usize) -> ClientAddr {
+        audit_context_from_request(
+            &forwarded_request(lines),
+            peer("10.0.0.9"),
+            &trusted(),
+            hops,
+        )
+        .client_addr
+    }
+
+    /// A client-written prefix that, together with `, 203.0.113.99`, is `len` bytes long.
+    fn client_prefix(len: usize) -> String {
+        let tail = ", 203.0.113.99";
+        format!("{}{tail}", "x".repeat(len - tail.len()))
+    }
+
+    #[test]
+    fn a_long_header_resolves_the_address_the_proxy_appended() {
+        // The proxy appends the real address after whatever the client sent.
+        let appended = ", 198.51.100.7";
+        for total in [
+            MAX_FORWARDED_HEADER_LEN - 1,
+            MAX_FORWARDED_HEADER_LEN,
+            MAX_FORWARDED_HEADER_LEN + 1,
+            MAX_FORWARDED_HEADER_LEN + appended.len(),
+            8 * MAX_FORWARDED_HEADER_LEN,
+        ] {
+            let header = format!("{}{appended}", client_prefix(total - appended.len()));
+            assert_eq!(header.len(), total);
+            assert_eq!(
+                resolved(&[header.as_bytes()], 1),
+                ClientAddr::Forwarded(ip("198.51.100.7")),
+                "header of {total} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn a_proxy_that_adds_its_own_line_is_read() {
+        assert_eq!(
+            resolved(&[b"203.0.113.99", b"198.51.100.7"], 1),
+            ClientAddr::Forwarded(ip("198.51.100.7"))
+        );
+        // Two proxies, each adding a line: the outer one recorded the client, the inner one the
+        // outer proxy.
+        assert_eq!(
+            resolved(&[b"203.0.113.99", b"198.51.100.7", b"192.0.2.7"], 2),
+            ClientAddr::Forwarded(ip("198.51.100.7"))
+        );
+        // Lines and entries within a line count alike.
+        assert_eq!(
+            resolved(&[b"203.0.113.99, 198.51.100.7", b"192.0.2.7"], 2),
+            ClientAddr::Forwarded(ip("198.51.100.7"))
+        );
+    }
+
+    #[test]
+    fn bytes_the_client_wrote_cannot_hide_the_appended_address() {
+        assert_eq!(
+            resolved(&[b"\xff\xfe", b"198.51.100.7"], 1),
+            ClientAddr::Forwarded(ip("198.51.100.7"))
+        );
+        assert_eq!(
+            resolved(&[b"\xff\xfe, 198.51.100.7"], 1),
+            ClientAddr::Forwarded(ip("198.51.100.7"))
+        );
+    }
+
+    #[test]
+    fn many_entries_from_the_client_do_not_change_the_result() {
+        let many = vec!["203.0.113.99"; 4 * MAX_FORWARDED_CHAIN_ENTRIES].join(", ");
+        let header = format!("{many}, 198.51.100.7, 192.0.2.7");
+        assert_eq!(
+            resolved(&[header.as_bytes()], 2),
+            ClientAddr::Forwarded(ip("198.51.100.7"))
+        );
+    }
+
+    /// When the peer is trusted, the result depends only on the rightmost `hops` entries, which
+    /// the proxies wrote. Whatever the client puts to their left changes nothing.
+    #[test]
+    fn only_the_entries_the_proxies_wrote_decide_the_address() {
+        let long = client_prefix(4 * MAX_FORWARDED_HEADER_LEN);
+        let many = vec!["203.0.113.99"; 3 * MAX_FORWARDED_CHAIN_ENTRIES].join(",");
+        let client_parts: Vec<Vec<&[u8]>> = vec![
+            vec![],
+            vec![b""],
+            vec![b"203.0.113.99"],
+            vec![b"203.0.113.99,"],
+            vec![long.as_bytes()],
+            vec![many.as_bytes()],
+            vec![b"\xff\xfe"],
+            vec![b"203.0.113.99", b"203.0.113.98", long.as_bytes()],
+        ];
+        for (hops, proxies) in [
+            (1, vec!["198.51.100.7"]),
+            (2, vec!["198.51.100.7", "192.0.2.7"]),
+            (3, vec!["198.51.100.7", "192.0.2.7", "192.0.2.8"]),
+        ] {
+            let expected = ClientAddr::Forwarded(ip(proxies[0]));
+            for client in &client_parts {
+                // The proxies add their own line...
+                let joined = proxies.join(", ");
+                let mut lines = client.clone();
+                lines.push(joined.as_bytes());
+                assert_eq!(resolved(&lines, hops), expected, "{hops} {lines:?}");
+                // ...or extend the client's last line.
+                let Some((last, rest)) = client.split_last() else {
+                    continue;
+                };
+                let extended = [*last, b", ", joined.as_bytes()].concat();
+                let mut lines = rest.to_vec();
+                lines.push(&extended);
+                assert_eq!(resolved(&lines, hops), expected, "{hops} {lines:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_ipv4_mapped_peer_matches_an_ipv4_trusted_range() {
+        let mut request = forwarded_request(&[b"198.51.100.7"]);
+        request
+            .extensions_mut()
+            .insert(SuppliedPeer(ip("::ffff:10.0.0.9")));
+        assert_eq!(
+            audit_context_from_request(&request, None, &trusted(), 1).client_addr,
+            ClientAddr::Forwarded(ip("198.51.100.7"))
+        );
+        let request = forwarded_request(&[b"198.51.100.7"]);
+        assert_eq!(
+            audit_context_from_request(&request, peer("::ffff:10.0.0.9"), &trusted(), 1)
+                .client_addr,
+            ClientAddr::Forwarded(ip("198.51.100.7"))
+        );
+        assert_eq!(
+            resolve_client_addr(
+                Some(ip("::ffff:10.0.0.9")),
+                Some("198.51.100.7"),
+                &trusted(),
+                1
+            ),
+            ClientAddr::Forwarded(ip("198.51.100.7"))
+        );
     }
 
     #[test]

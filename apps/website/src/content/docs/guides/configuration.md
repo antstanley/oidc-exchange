@@ -603,8 +603,10 @@ treat `logo_uri` as an untrusted URL (the service never fetches it).
 
 The server uses the connection peer as the client address by default. It reads
 `X-Forwarded-For` only when that peer belongs to `server.trusted_proxies`; it then selects
-`trusted_proxy_hops` entries from the **right** of the comma-separated chain. This makes the
-address `forwarded`; direct peers are `peer`. A forwarding header from any other peer is
+`trusted_proxy_hops` entries from the **right** of the comma-separated chain. If the header
+arrives as several lines, because a proxy added its own line, the lines are read in order as one
+chain. Nothing to the left of the selected entry is read, so a client cannot change the result by
+sending a long or many-entry header. This makes the address `forwarded`; direct peers are `peer`. A forwarding header from any other peer is
 client-asserted and is never used as a rate-limit key or authorization input.
 
 Where the peer address comes from depends on how you run the service:

@@ -255,8 +255,15 @@ Applied to the router, outermost first:
 5. **Audit context / client address** (`middleware/audit_context.rs`) — resolves `ClientAddr`.
    Under hyper, `ConnectInfo` supplies a `Peer`; Lambda uses the platform request-context
    source IP; an embedded runtime uses the peer address its host passed, or `Unknown` without one.
-   When the observed peer is in `server.trusted_proxies`, the `X-Forwarded-For` entry `server.trusted_proxy_hops` from the
-   right is parsed as `Forwarded`. Otherwise the peer remains authoritative. User-Agent and
+   The peer is canonicalised first, so an IPv4-mapped IPv6 peer (`::ffff:192.0.2.1`) matches IPv4
+   ranges. When the observed peer is in `server.trusted_proxies`, the `X-Forwarded-For` entry
+   `server.trusted_proxy_hops` from the right is parsed as `Forwarded`. Every `X-Forwarded-For`
+   line is read, in wire order, because a proxy may add its own line instead of extending the
+   client's, and entries are counted from the right-hand end of the last line. Only those rightmost
+   entries, which the trusted proxies wrote, are read: whatever the client wrote to their left (its
+   length, its entry or line count, bytes that are not UTF-8) cannot change the result. If the
+   selected entry is missing or is not an address, or the rightmost entries exceed 1,024 bytes
+   (which addresses never do), the peer stands. Otherwise the peer remains authoritative. User-Agent and
    `X-Device-Id` values are truncated to 256 characters. The result is an `AuditContext` request
    extension, which the handlers pass into the core requests: new sessions record the address,
    user agent, device id, and location, and audit events the address and user agent.
