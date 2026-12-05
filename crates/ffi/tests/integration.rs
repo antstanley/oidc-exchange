@@ -398,6 +398,30 @@ fn a_trusted_peer_is_limited_by_the_address_it_forwards() {
     assert_eq!(post("::ffff:192.0.2.7", "198.51.100.2"), 429);
 }
 
+#[test]
+fn a_client_cannot_choose_its_address_with_extra_forwarding_lines() {
+    let (exchange, _tmp) = setup_with(|config| {
+        config.replace(
+            "role = \"exchange\"",
+            "role = \"exchange\"\ntrusted_proxies = [\"192.0.2.0/24\"]",
+        ) + "[rate_limit]\nper_ip = 1\n"
+    });
+    // The client writes the first line, different each time; the proxy adds its own line with
+    // the real address, as a Lambda multi-value header or Node's raw headers deliver it.
+    let post = |client_line: String| {
+        let mut request = wire("POST", b"/token");
+        request.peer_address = Some("192.0.2.7".into());
+        request.headers = vec![
+            ("x-forwarded-for".into(), client_line),
+            ("x-forwarded-for".into(), "198.51.100.1".into()),
+        ];
+        exchange.handle_blocking(request).expect("routes").status
+    };
+    assert_ne!(post("203.0.113.1".into()), 429);
+    assert_eq!(post("203.0.113.2".into()), 429);
+    assert_eq!(post(format!("{}, 203.0.113.3", "x".repeat(2_000))), 429);
+}
+
 /// The startup warning in `Routers::single_plane` says this lockout is inactive here.
 #[test]
 fn a_peer_address_does_not_turn_on_the_admin_lockout() {
