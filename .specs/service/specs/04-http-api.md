@@ -256,7 +256,7 @@ Applied to the router, outermost first:
    Under hyper, `ConnectInfo` supplies a `Peer`; Lambda uses the platform request-context
    source IP; an embedded runtime uses the peer address its host passed, or `Unknown` without one.
    The peer is canonicalised first, so an IPv4-mapped IPv6 peer (`::ffff:192.0.2.1`) matches IPv4
-   ranges. When the observed peer is in `server.trusted_proxies`, the `X-Forwarded-For` entry
+   ranges; a range written in the mapped form (`::ffff:192.0.2.0/120`) still matches it. When the observed peer is in `server.trusted_proxies`, the `X-Forwarded-For` entry
    `server.trusted_proxy_hops` from the right is parsed as `Forwarded`. Every `X-Forwarded-For`
    line is read, in wire order, because a proxy may add its own line instead of extending the
    client's, and entries are counted from the right-hand end of the last line. Only those rightmost

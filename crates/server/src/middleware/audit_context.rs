@@ -103,7 +103,7 @@ pub fn audit_context_with_location<B>(
     let mut location = None;
 
     if location_config.is_enabled() {
-        let peer_trusted = peer_ip.is_some_and(|ip| trusted.iter().any(|net| net.contains(&ip)));
+        let peer_trusted = peer_ip.is_some_and(|ip| peer_is_trusted(trusted, ip));
         if peer_trusted || location_config.trust_headers_from_any_peer {
             location = SessionLocation::new(
                 decoded_header(request, location_config.city_header.as_deref()),
@@ -192,12 +192,25 @@ fn resolve_from_lines<'a>(
     let Some(peer) = peer.map(|peer| peer.to_canonical()) else {
         return ClientAddr::Unknown;
     };
-    if trusted.iter().any(|network| network.contains(&peer)) {
+    if peer_is_trusted(trusted, peer) {
         if let Some(address) = select_forwarded(forwarded, hops) {
             return ClientAddr::Forwarded(address);
         }
     }
     ClientAddr::Peer(peer)
+}
+
+/// Whether a canonical peer is in `trusted`. An IPv4 peer also matches a range written in the
+/// IPv4-mapped form (`::ffff:10.0.0.0/104`), which was the only form that matched a dual-stack
+/// listener's peers before they were canonicalised.
+fn peer_is_trusted(trusted: &[IpNet], peer: IpAddr) -> bool {
+    let mapped = match peer {
+        IpAddr::V4(v4) => Some(IpAddr::V6(v4.to_ipv6_mapped())),
+        IpAddr::V6(_) => None,
+    };
+    trusted.iter().any(|network| {
+        network.contains(&peer) || mapped.is_some_and(|mapped| network.contains(&mapped))
+    })
 }
 
 fn bounded_header<B>(request: &Request<B>, name: &'static str, max_len: usize) -> Option<String> {
@@ -753,6 +766,60 @@ mod tests {
                 1
             ),
             ClientAddr::Forwarded(ip("198.51.100.7"))
+        );
+    }
+
+    /// An operator on a dual-stack listener may have listed the proxy in the only form that
+    /// matched before peers were canonicalised. That entry must keep working.
+    #[test]
+    fn an_ipv4_mapped_trusted_range_still_matches_its_peer() {
+        let mapped: Vec<IpNet> = vec!["::ffff:10.0.0.0/104".parse().unwrap()];
+        for address in ["::ffff:10.0.0.9", "10.0.0.9"] {
+            let request = forwarded_request(&[b"198.51.100.7"]);
+            assert_eq!(
+                audit_context_from_request(&request, peer(address), &mapped, 1).client_addr,
+                ClientAddr::Forwarded(ip("198.51.100.7")),
+                "{address}"
+            );
+            assert_eq!(
+                resolve_client_addr(Some(ip(address)), Some("198.51.100.7"), &mapped, 1),
+                ClientAddr::Forwarded(ip("198.51.100.7")),
+                "{address}"
+            );
+        }
+        // The location headers follow the same trust decision.
+        let mut request = located_request(&[("x-city", "Lisbon")]);
+        request
+            .extensions_mut()
+            .insert(SuppliedPeer(ip("::ffff:10.0.0.9")));
+        let config = SessionLocationConfig {
+            city_header: Some("x-city".into()),
+            ..SessionLocationConfig::default()
+        };
+        let context = audit_context_with_location(&request, None, &mapped, 1, &config);
+        assert!(context.location.is_some());
+        // A mapped range covers only the addresses it names.
+        assert_eq!(
+            resolve_client_addr(Some(ip("11.0.0.9")), Some("198.51.100.7"), &mapped, 1),
+            ClientAddr::Peer(ip("11.0.0.9"))
+        );
+    }
+
+    #[test]
+    fn proxy_entries_that_are_not_addresses_leave_the_peer() {
+        let oversize = "x".repeat(MAX_FORWARDED_HEADER_LEN);
+        let header = format!("198.51.100.7, {oversize}");
+        assert_eq!(
+            resolved(&[header.as_bytes()], 1),
+            ClientAddr::Peer(ip("10.0.0.9"))
+        );
+        assert_eq!(
+            resolved(&[b"198.51.100.7", oversize.as_bytes()], 1),
+            ClientAddr::Peer(ip("10.0.0.9"))
+        );
+        assert_eq!(
+            resolved(&[header.as_bytes(), b"192.0.2.7"], 2),
+            ClientAddr::Peer(ip("10.0.0.9"))
         );
     }
 
