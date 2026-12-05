@@ -1437,13 +1437,22 @@ impl AppService {
         // A revocation stops looking at a consumed code after CODE_LOOKBACK,
         // so a redemption that was held up for long (a slow store, a suspended
         // process) may have been missed by one and must not go on either.
-        let undisturbed = self
+        let claimed = self
             .session_repo
             .put_single_use(
                 &code_redemption_marker_key(&session.family_id),
                 saturating_add(now, CODE_REDEMPTION_MARKER_LIFETIME),
             )
-            .await?;
+            .await;
+        let undisturbed = match claimed {
+            Ok(undisturbed) => undisturbed,
+            // Nobody holds the session's token yet, so the session is of no
+            // use to anyone. Remove it rather than leave it stored and counted.
+            Err(error) => {
+                self.session_repo.revoke_family(&session.family_id).await?;
+                return Err(error);
+            }
+        };
         let in_time = Timestamp::now() <= saturating_add(now, CODE_REDEMPTION_LIMIT);
         if !(undisturbed && in_time) {
             self.session_repo.revoke_family(&session.family_id).await?;

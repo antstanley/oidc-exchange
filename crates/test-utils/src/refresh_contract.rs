@@ -64,21 +64,25 @@ enum End {
     RevocationOfAll,
     Suspension,
     SuspensionAndReactivation,
-    /// Another suspension has written the status and has not revoked the
-    /// sessions, because it failed or is still running. Repeating it is answered
-    /// with success, and does not revoke them either.
+    /// A suspension has written the status and has not revoked the sessions,
+    /// because it failed or is still running. Nobody has repeated it yet, so
+    /// the session is still there, and only the user shows the suspension.
+    UnfinishedSuspension,
+    /// The same, and then the suspension is repeated. That is answered with
+    /// success, and revokes the sessions.
     RepeatedSuspension,
     Deletion,
 }
 
 impl End {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::SignOut,
         Self::SignOutWithAccessToken,
         Self::RevocationById,
         Self::RevocationOfAll,
         Self::Suspension,
         Self::SuspensionAndReactivation,
+        Self::UnfinishedSuspension,
         Self::RepeatedSuspension,
         Self::Deletion,
     ];
@@ -104,6 +108,8 @@ fn status_patch(status: UserStatus) -> UserPatch {
 }
 
 /// Run `end` against the session, and check that it is answered with success.
+/// [`End::UnfinishedSuspension`] is the exception: it is only the status write
+/// of a suspension, which nobody has answered.
 async fn end_session(service: &AppService, users: &impl UserRepository, at: &SignedIn, end: End) {
     let operator = OperatorPrincipal {
         id: "usr_operator".to_string(),
@@ -144,6 +150,12 @@ async fn end_session(service: &AppService, users: &impl UserRepository, at: &Sig
         End::SuspensionAndReactivation => {
             set_status(UserStatus::Suspended).await;
             set_status(UserStatus::Active).await;
+        }
+        End::UnfinishedSuspension => {
+            users
+                .update_user(&at.user_id, &status_patch(UserStatus::Suspended))
+                .await
+                .expect("write the status");
         }
         End::RepeatedSuspension => {
             users
@@ -289,10 +301,15 @@ pub async fn assert_overtaken_refresh_is_refused<U: UserRepository + 'static>(
         let late_outcomes = refresh_outcomes(&audit, &mut seen).await;
         assert_eq!(overtaken_outcomes, late_outcomes, "{end:?}");
         match end {
-            End::RepeatedSuspension => {
+            // The session is still there, so only the second look at the user
+            // refuses this refresh.
+            End::UnfinishedSuspension => {
                 assert!(matches!(late, Error::UserSuspended { .. }), "{late:?}");
             }
-            _ => assert!(matches!(late, Error::InvalidToken { .. }), "{late:?}"),
+            _ => assert!(
+                matches!(late, Error::InvalidToken { .. }),
+                "{end:?}: {late:?}"
+            ),
         }
     }
 }

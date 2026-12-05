@@ -82,6 +82,8 @@ pub struct MockRepository {
     code_list_fail_mode: Arc<AtomicBool>,
     /// See [`Self::set_user_lookup_fail_mode`].
     user_lookup_fail_mode: Arc<AtomicBool>,
+    /// See [`Self::set_single_use_fail_mode`].
+    single_use_fail_mode: Arc<AtomicBool>,
     /// See [`Self::set_step_mode`].
     step_mode: Arc<AtomicBool>,
     /// How long a retirement record stays readable after its rotation:
@@ -107,6 +109,7 @@ impl MockRepository {
             session_lookup_fail_mode: Arc::new(Mutex::new(false)),
             code_list_fail_mode: Arc::new(AtomicBool::new(false)),
             user_lookup_fail_mode: Arc::new(AtomicBool::new(false)),
+            single_use_fail_mode: Arc::new(AtomicBool::new(false)),
             step_mode: Arc::new(AtomicBool::new(false)),
             reuse_retention_secs: Self::default_reuse_retention_secs(),
         }
@@ -245,6 +248,12 @@ impl MockRepository {
     /// Toggle whether `get_user_by_id` fails with `Error::StoreError`.
     pub fn set_user_lookup_fail_mode(&self, fail: bool) {
         self.user_lookup_fail_mode.store(fail, Ordering::SeqCst);
+    }
+
+    /// Toggle whether `put_single_use` fails with `Error::StoreError` before
+    /// it changes anything.
+    pub fn set_single_use_fail_mode(&self, fail: bool) {
+        self.single_use_fail_mode.store(fail, Ordering::SeqCst);
     }
 }
 
@@ -819,6 +828,11 @@ impl SessionRepository for MockRepository {
         assert!(!key.is_empty(), "single-use key must be non-empty");
 
         let mut state = self.locked().await;
+        if self.single_use_fail_mode.load(Ordering::SeqCst) {
+            return Err(Error::StoreError {
+                detail: "mock single-use store failure".into(),
+            });
+        }
         // Expired-is-absent: a record whose expiry has passed never blocks a fresh claim.
         if state
             .single_use

@@ -591,10 +591,9 @@ approvals, so the user has to sign in again. Access tokens that were already iss
 they expire.
 
 If suspending a user fails with a `5xx` error or a `408` timeout, or you get no answer, the user may
-be suspended while some sessions or codes are left. Sending the same request again returns `200` but
-does not remove them. Call
-[`DELETE /internal/users/{id}/sessions`](#delete-internalusersidsessions) before you reactivate the
-user.
+be suspended while some sessions or codes are left. Send the same request again: a suspension of a
+suspended user removes what is left and returns `200`. Repeat it until it does.
+[`DELETE /internal/users/{id}/sessions`](#delete-internalusersidsessions) also removes them.
 
 You cannot change the status of a deleted user: the request fails with `400 invalid_request`. This also
 applies if the user is deleted while your request is running. If several requests change the same user

@@ -314,7 +314,7 @@
       },
       "patch": {
         "operationId": "updateUser",
-        "description": "Change the given fields. Suspending revokes the user's sessions and cancels their unredeemed authorization codes; repeating it changes nothing. 400 (invalid_request) for a status on a deleted user, including one who is deleted while this request runs, and for a reserved claim name; 409 (conflict) when too many other requests change the user at the same time. Neither changes anything.",
+        "description": "Change the given fields. Suspending revokes the user's sessions and cancels their unredeemed authorization codes; repeating it revokes and cancels whatever is left, for example after a suspension that failed halfway. 400 (invalid_request) for a status on a deleted user, including one who is deleted while this request runs, and for a reserved claim name; 409 (conflict) when too many other requests change the user at the same time. Neither changes anything.",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
