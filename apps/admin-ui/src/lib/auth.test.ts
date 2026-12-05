@@ -195,11 +195,46 @@ describe("strict JWKS validation", () => {
     ["mismatched alg", () => ({ keys: [{ ...publicJwk, alg: "PS256" }] })],
     ["wrong type", () => ({ keys: [{ ...publicJwk, kty: "EC" }] })],
     ["weak RSA", () => ({ keys: [{ ...publicJwk, n: "_".repeat(171) }] })],
+    ["RSA modulus under 2048 bits", () => ({ keys: [{ ...publicJwk, n: "B".repeat(342) }] })],
+    ["RSA modulus with a leading zero", () => ({ keys: [{ ...publicJwk, n: "A".repeat(344) }] })],
     ["oversized kid", () => ({ keys: [{ ...publicJwk, kid: "k".repeat(129) }] })],
     ["oversized material", () => ({ keys: [{ ...publicJwk, n: "A".repeat(1025) }] })],
   ])("rejects %s", async (_name, makeJwks) => {
     jwks = makeJwks();
     await rejects();
+  });
+
+  it.each([
+    ["a kid the admin UI cannot use", { ...alternateJwk, kid: "key 2024/01" }],
+    ["an RSA modulus whose top bit is clear", { ...alternateJwk, n: "_".repeat(171) }],
+    ["an algorithm outside discovery", { ...alternateJwk, alg: "PS256" }],
+    ["a key of the wrong type", { ...alternateJwk, kty: "OKP" }],
+  ])("skips another key with %s and verifies with the signing key", async (_name, other) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    jwks = { keys: [other, publicJwk] };
+    const { verifyAccessToken } = await import("./auth");
+    await expect(verifyAccessToken(await signToken())).resolves.toMatchObject({
+      sub: "operator-1",
+    });
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("accepts an RSA key whose bit length is not a multiple of 8", async () => {
+    const odd = await generateKeyPair("RS256", { modulusLength: 3071 });
+    const oddJwk = { ...(await exportJWK(odd.publicKey)), kid: "odd", alg: "RS256", use: "sig" };
+    jwks = { keys: [oddJwk] };
+    const { verifyAccessToken } = await import("./auth");
+    await expect(
+      verifyAccessToken(await signToken({}, { key: odd.privateKey, kid: "odd" })),
+    ).resolves.toMatchObject({ sub: "operator-1" });
+  });
+
+  it("still rejects a token whose own key is skipped", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    jwks = { keys: [publicJwk, { ...alternateJwk, n: "_".repeat(171) }] };
+    await rejects(signToken({}, { key: alternateKey, kid: "alternate" }));
+    warn.mockRestore();
   });
 
   it("accepts verification-only key operations", async () => {

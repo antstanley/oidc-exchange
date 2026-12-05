@@ -1,6 +1,6 @@
 # Admin UI — Overview
 
-**Status:** Implemented · **Date:** 2026-12-03 · **Owner:** Ant Stanley · **Scope:** apps/admin-ui
+**Status:** Implemented · **Date:** 2026-12-05 · **Owner:** Ant Stanley · **Scope:** apps/admin-ui
 
 A SvelteKit web console for operators to view stats and manage users, claims, and sessions. It
 is a separate service that talks to the OIDC exchange service's internal API; it is not part of
@@ -39,10 +39,15 @@ once, under a 30-second trust-material cooldown and a deterministic 128-entry ne
 claim, type, malformed-token, and unsupported-algorithm failures never refetch. Fetches have a
 five-second header-and-body timeout and one-MiB streamed response limit, require JSON or `+json`,
 reject redirects/final-origin changes, and cancel on overflow or timeout. Discovery allows at most
-9 unique supported algorithms and JWKS at most 32 keys. Each JWK has a unique 128-character
+9 unique supported algorithms and JWKS at most 32 keys. A usable JWK has a 128-character
 base64url-safe `kid`, mandatory matching `alg`, absent/`sig` use, absent/verification-only
 `key_ops`, and algorithm-bound key material: Ed25519 OKP, exact NIST curve/coordinates for ES*, or
-RSA modulus at least 2048 bits. Failures expose no tokens, subjects, keys, or upstream bodies.
+a minimally encoded RSA modulus of at least 2048 bits (of any bit length, not only multiples of
+8). The verifier leaves out any other key and logs a warning naming its position and why, so one
+key it cannot use, such as a verification-only key whose `kid` contains a space, does not stop
+every sign-in. A token signed with a key that was left out finds no key and is refused. The set
+is refused as a whole only when no key is usable or two keys share a `kid`. Failures expose no
+tokens, subjects, keys, or upstream bodies.
 
 The verifier requires `exp`, `iss`, `aud`, `sub`, and `iat`, applies an explicit 30-second clock
 tolerance to `exp`/`nbf`/future `iat`, caps token age and `exp - iat` lifetime at one hour, and
