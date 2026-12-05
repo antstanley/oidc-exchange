@@ -1749,16 +1749,11 @@ async fn a_suspension_that_cannot_cancel_codes_still_revokes_the_sessions() {
         let codes = h.repo.get_all_authorization_codes().await;
         codes.iter().filter(|c| c.consumed_at.is_none()).count()
     };
+    assert_eq!(unredeemed().await, 1);
     set_status(&h, &user_id, UserStatus::Suspended)
         .await
         .expect("repeating the suspension is accepted");
-    assert_eq!(unredeemed().await, 1);
-
-    h.service
-        .admin_revoke_user_sessions(&operator(), &user_id, None)
-        .await
-        .expect("a suspended user's sessions can be revoked");
-    assert_eq!(unredeemed().await, 0);
+    assert_eq!(unredeemed().await, 0, "and it cancels what is left");
 }
 
 /// A harness whose user has a live session and an unredeemed code, which is
@@ -2551,7 +2546,7 @@ async fn no_order_deletes_a_user_twice() {
 async fn no_order_lets_a_session_outlive_a_second_suspension() {
     let config = config();
     let mut order: Vec<bool> = Vec::new();
-    let (mut kept, mut revoked) = (0, 0);
+    let (mut kept, mut revoked, mut cleaned) = (0, 0, 0);
     loop {
         let h = Harness::with_keys(
             config.clone(),
@@ -2585,9 +2580,15 @@ async fn no_order_lets_a_session_outlive_a_second_suspension() {
         let sessions = h.repo.get_all_sessions().await.len();
         let user = h.repo.get_user_by_id(&user_id).await.expect("read");
         if user.expect("exists").status == UserStatus::Active {
-            assert!(signed_in.is_ok(), "{order:?}: {signed_in:?}");
-            assert_eq!(sessions, 1, "{order:?}");
-            kept += 1;
+            match &signed_in {
+                Ok(_) if sessions == 1 => kept += 1,
+                // The suspension wrote its status first, and cleaned up after
+                // the reactivation and the approval. Like a first suspension,
+                // a repeated one then removes what they left, and the client
+                // has to sign in again.
+                Ok(_) | Err(Error::InvalidGrant { .. }) if sessions == 0 => cleaned += 1,
+                other => panic!("{order:?}: {other:?}, {sessions} sessions"),
+            }
         } else {
             assert_eq!(sessions, 0, "{order:?}: a session survived");
             revoked += usize::from(signed_in.is_ok());
@@ -2602,7 +2603,208 @@ async fn no_order_lets_a_session_outlive_a_second_suspension() {
             break;
         }
     }
-    assert!(kept > 0 && revoked > 0, "{kept} and {revoked} orders");
+    assert!(
+        kept > 0 && revoked > 0 && cleaned > 0,
+        "{kept}, {revoked} and {cleaned} orders"
+    );
+}
+
+/// The store fails to claim the redemption marker just after it stored the
+/// session. The redemption fails, and the session it stored is revoked: nobody
+/// holds its token, so it would only be left stored and counted.
+#[tokio::test]
+async fn a_redemption_whose_marker_fails_leaves_no_session() {
+    let h = Harness::new(config());
+    let (code, _) = issued_code(&h, &["mcp:read"]).await;
+    h.repo.set_single_use_fail_mode(true);
+    let redeemed = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await;
+    h.repo.set_single_use_fail_mode(false);
+    assert!(
+        matches!(redeemed, Err(Error::StoreError { .. })),
+        "{redeemed:?}"
+    );
+    let sessions = h.repo.get_all_sessions().await;
+    assert!(
+        sessions.is_empty(),
+        "the stored session survived: {sessions:?}"
+    );
+}
+
+/// How a first suspension can stop halfway: cut off just after it wrote the
+/// status, or failed because the codes could not be cancelled (the sessions
+/// are still revoked then), or because the sessions could not be revoked.
+#[derive(Clone, Copy, Debug)]
+enum Halfway {
+    CutOff,
+    CodesFail,
+    SessionsFail,
+}
+
+/// Suspend the user, and stop the way `halfway` says.
+async fn suspend_halfway(h: &Harness, user_id: &str, halfway: Halfway) {
+    match halfway {
+        Halfway::CutOff => {
+            h.repo
+                .update_user(user_id, &status_patch(UserStatus::Suspended))
+                .await
+                .expect("the status write");
+        }
+        Halfway::CodesFail => {
+            h.repo.set_code_list_fail_mode(true);
+            let failed = set_status(h, user_id, UserStatus::Suspended).await;
+            h.repo.set_code_list_fail_mode(false);
+            assert!(
+                matches!(failed, Err(Error::StoreError { .. })),
+                "{failed:?}"
+            );
+        }
+        Halfway::SessionsFail => {
+            h.repo.set_session_fail_mode(true).await;
+            let failed = set_status(h, user_id, UserStatus::Suspended).await;
+            h.repo.set_session_fail_mode(false).await;
+            assert!(
+                matches!(failed, Err(Error::StoreError { .. })),
+                "{failed:?}"
+            );
+        }
+    }
+}
+
+/// The codes that a client could still redeem.
+async fn unredeemed(h: &Harness) -> usize {
+    let codes = h.repo.get_all_authorization_codes().await;
+    codes.iter().filter(|c| c.consumed_at.is_none()).count()
+}
+
+/// A suspension that stopped halfway is sent again. The second one answers
+/// `200` and removes what the first one left: every session and every code.
+#[tokio::test]
+async fn a_repeated_suspension_finishes_one_that_stopped_halfway() {
+    for halfway in [Halfway::CutOff, Halfway::CodesFail, Halfway::SessionsFail] {
+        let (h, user_id, code) = with_session_and_code().await;
+        suspend_halfway(&h, &user_id, halfway).await;
+        assert!(
+            !h.repo.get_all_sessions().await.is_empty() || unredeemed(&h).await > 0,
+            "{halfway:?}: the first suspension left something"
+        );
+
+        let repeated = set_status(&h, &user_id, UserStatus::Suspended).await;
+        assert_eq!(repeated.expect("repeat").status, UserStatus::Suspended);
+        let sessions = h.repo.get_all_sessions().await;
+        assert!(sessions.is_empty(), "{halfway:?}: {sessions:?}");
+        assert_eq!(unredeemed(&h).await, 0, "{halfway:?}");
+
+        set_status(&h, &user_id, UserStatus::Active)
+            .await
+            .expect("reactivate");
+        let redeemed = h
+            .service
+            .oauth_exchange_code(exchange_request(&code, VERIFIER))
+            .await;
+        assert!(
+            matches!(redeemed, Err(Error::InvalidGrant { .. })),
+            "{halfway:?}: {redeemed:?}"
+        );
+    }
+}
+
+/// A client refreshes, with rotation, while a suspension stops halfway and the
+/// operator sends it again. Once the second suspension has answered `200`, no
+/// session is left, whichever order their store calls come in.
+#[tokio::test]
+async fn no_order_lets_a_refresh_outlive_a_repeated_suspension() {
+    let config = config();
+    for halfway in [Halfway::CutOff, Halfway::CodesFail, Halfway::SessionsFail] {
+        let mut order: Vec<bool> = Vec::new();
+        let (mut refreshed, mut refused) = (0, 0);
+        loop {
+            let h = Harness::with_keys(
+                config.clone(),
+                MockRepository::new(),
+                Box::new(UnsignedKeys),
+            );
+            let token = replaced_token(&h, &["mcp:read"], 0).await;
+            let user_id = only_user_id(&h).await;
+
+            let refresh = refresh_as_client(&h, &token);
+            let suspensions = async {
+                suspend_halfway(&h, &user_id, halfway).await;
+                set_status(&h, &user_id, UserStatus::Suspended).await
+            };
+            let (refresh, repeated, _) = interleave(&h, &mut order, refresh, suspensions).await;
+
+            let case = format!("{halfway:?}, {order:?}");
+            repeated.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let sessions = h.repo.get_all_sessions().await;
+            assert!(
+                sessions.is_empty(),
+                "{case}: a session survived: {sessions:?}"
+            );
+            match refresh {
+                Ok(_) => refreshed += 1,
+                Err(_) => refused += 1,
+            }
+            if !next_order(&mut order) {
+                break;
+            }
+        }
+        assert!(
+            refreshed > 0 && refused > 0,
+            "{halfway:?}: {refreshed} and {refused} orders"
+        );
+    }
+}
+
+/// The same for a client that redeems its code meanwhile.
+#[tokio::test]
+async fn no_order_lets_a_redemption_outlive_a_repeated_suspension() {
+    let config = config();
+    for halfway in [Halfway::CutOff, Halfway::CodesFail, Halfway::SessionsFail] {
+        let mut order: Vec<bool> = Vec::new();
+        let (mut redeemed, mut refused) = (0, 0);
+        loop {
+            let h = Harness::with_keys(
+                config.clone(),
+                MockRepository::new(),
+                Box::new(UnsignedKeys),
+            );
+            let (code, _) = issued_code(&h, &["mcp:read"]).await;
+            let user_id = only_user_id(&h).await;
+
+            let redemption = h
+                .service
+                .oauth_exchange_code(exchange_request(&code, VERIFIER));
+            let suspensions = async {
+                suspend_halfway(&h, &user_id, halfway).await;
+                set_status(&h, &user_id, UserStatus::Suspended).await
+            };
+            let (redemption, repeated, _) =
+                interleave(&h, &mut order, redemption, suspensions).await;
+
+            let case = format!("{halfway:?}, {order:?}");
+            repeated.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let sessions = h.repo.get_all_sessions().await;
+            assert!(
+                sessions.is_empty(),
+                "{case}: a session survived: {sessions:?}"
+            );
+            assert_eq!(unredeemed(&h).await, 0, "{case}");
+            match redemption {
+                Ok(_) => redeemed += 1,
+                Err(_) => refused += 1,
+            }
+            if !next_order(&mut order) {
+                break;
+            }
+        }
+        assert!(
+            redeemed > 0 && refused > 0,
+            "{halfway:?}: {redeemed} and {refused} orders"
+        );
+    }
 }
 
 /// Send a refresh token of `CLIENT_ID` to `/token`, and return the new one.

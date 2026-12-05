@@ -451,22 +451,20 @@ impl AppService {
 
     /// Fetch the user (missing id -> `Error::NotFound`), apply the patch via
     /// `repo.update_user()`, which refuses a status change that the lifecycle
-    /// does not allow (`Error::InvalidRequest`), and, when the status *changed*
-    /// to `Suspended` or `Deleted`, cancel the user's unredeemed authorization
-    /// codes and revoke all their sessions (a same-status patch, e.g.
-    /// `Suspended -> Suspended`, does neither). Shared by
+    /// does not allow (`Error::InvalidRequest`), and, whenever the patch sets
+    /// `Suspended` or `Deleted`, cancel the user's unredeemed authorization
+    /// codes and revoke all their sessions. Shared by
     /// [`Self::admin_update_user`] and [`Self::admin_delete_user`] so both
     /// enforce identical transition and revocation rules.
     ///
-    /// Another request can change the user between the fetch and the write. The
-    /// version shows whether one did. If so, the status that was replaced is
-    /// unknown, and the codes and sessions are removed in any case: they can
-    /// belong to a reactivation that this suspension has just undone.
-    ///
     /// The status is written first, so an error from the cancellation or the
-    /// revocation leaves the user suspended or deleted. Repeating the request
-    /// then does neither step again; [`Self::admin_revoke_user_sessions`] does
-    /// both, also for a deleted user.
+    /// revocation, or a request cut off after the write, leaves the user
+    /// suspended or deleted with codes or sessions left. A suspended user can
+    /// neither sign in nor refresh, so a repeated suspension
+    /// (`Suspended -> Suspended`) removes nothing legitimate, and it does both
+    /// steps again: repeating the request finishes the first one. A repeated
+    /// deletion is refused, because `Deleted` is final;
+    /// [`Self::admin_revoke_user_sessions`] finishes that one.
     async fn apply_validated_patch(&self, user_id: &str, patch: &UserPatch) -> Result<User> {
         // Claims patches are write-path ingress like set/merge claims: reject a
         // reserved name before anything is fetched or persisted.
@@ -474,8 +472,7 @@ impl AppService {
             ensure_no_reserved_claims(patch_claims)?;
         }
 
-        let current = self
-            .user_repo
+        self.user_repo
             .get_user_by_id(user_id)
             .await?
             .ok_or_else(|| Error::NotFound {
@@ -484,13 +481,11 @@ impl AppService {
 
         let user = self.user_repo.update_user(user_id, patch).await?;
 
-        let replaced_current = user.version == current.version + 1;
-        let kept_status = replaced_current && patch.status.as_ref() == Some(&current.status);
         let suspends_or_deletes = matches!(
             patch.status,
             Some(UserStatus::Suspended | UserStatus::Deleted)
         );
-        if suspends_or_deletes && !kept_status {
+        if suspends_or_deletes {
             // Codes first (see `cancel_authorization_codes`). If that fails,
             // still revoke the sessions: repeating the request would not.
             let cancelled = self.cancel_authorization_codes(user_id, None).await;

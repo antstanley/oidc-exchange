@@ -66,7 +66,7 @@ enum End {
     SuspensionAndReactivation,
     /// Another suspension has written the status and has not revoked the
     /// sessions, because it failed or is still running. Repeating it is answered
-    /// with success, and does not revoke them either.
+    /// with success, and revokes them.
     RepeatedSuspension,
     Deletion,
 }
@@ -288,11 +288,9 @@ pub async fn assert_overtaken_refresh_is_refused<U: UserRepository + 'static>(
         assert_eq!(overtaken.to_string(), late.to_string(), "{end:?}");
         let late_outcomes = refresh_outcomes(&audit, &mut seen).await;
         assert_eq!(overtaken_outcomes, late_outcomes, "{end:?}");
-        match end {
-            End::RepeatedSuspension => {
-                assert!(matches!(late, Error::UserSuspended { .. }), "{late:?}");
-            }
-            _ => assert!(matches!(late, Error::InvalidToken { .. }), "{late:?}"),
-        }
+        assert!(
+            matches!(late, Error::InvalidToken { .. }),
+            "{end:?}: {late:?}"
+        );
     }
 }

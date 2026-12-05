@@ -863,7 +863,7 @@ async fn suspend_then_delete_succeeds_and_leaves_user_deleted() {
 }
 
 #[tokio::test]
-async fn suspended_to_suspended_is_a_noop_and_does_not_re_revoke() {
+async fn suspended_to_suspended_revokes_what_is_left() {
     let (svc, user_id, repo_clone, _sync_clone) = service_with_active_session().await;
 
     svc.admin_update_user(&operator(), &user_id, &status_patch(UserStatus::Suspended))
@@ -871,8 +871,8 @@ async fn suspended_to_suspended_is_a_noop_and_does_not_re_revoke() {
         .expect("suspend should succeed");
     assert!(repo_clone.get_all_sessions().await.is_empty());
 
-    // Plant a sentinel session directly in the repo (bypassing business logic) so we
-    // can tell whether the no-op patch below calls `revoke_all_user_sessions` again.
+    // Plant a session directly in the repo (bypassing business logic), as a first
+    // suspension that failed after its status write would have left it.
     use oidc_exchange_core::domain::Session;
     use oidc_exchange_core::ports::SessionRepository;
     let sentinel = Session {
@@ -903,14 +903,13 @@ async fn suspended_to_suspended_is_a_noop_and_does_not_re_revoke() {
     let updated = svc
         .admin_update_user(&operator(), &user_id, &status_patch(UserStatus::Suspended))
         .await
-        .expect("Suspended -> Suspended should be an accepted no-op");
+        .expect("Suspended -> Suspended is accepted");
     assert_eq!(updated.status, UserStatus::Suspended);
 
     let sessions = repo_clone.get_all_sessions().await;
-    assert_eq!(
-        sessions.len(),
-        1,
-        "Suspended -> Suspended must not re-trigger revoke_all_user_sessions"
+    assert!(
+        sessions.is_empty(),
+        "Suspended -> Suspended must revoke what an earlier suspension left"
     );
 }
 
