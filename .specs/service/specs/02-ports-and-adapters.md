@@ -373,6 +373,8 @@ Builds the upstream provider's authorization redirect URL with `response_type=co
 async fn check_and_consume(&self, key: &RateLimitKey) -> Result<RateLimitDecision>;
 async fn check(&self, key: &RateLimitKey) -> Result<RateLimitDecision>;
 async fn consume(&self, key: &RateLimitKey) -> Result<RateLimitDecision>;
+async fn reserve(&self, key: &RateLimitKey) -> Result<RateLimitDecision>; // default: check
+async fn release(&self, key: &RateLimitKey) -> Result<()>;                // default: nothing
 
 enum RateLimitKey {
     ClientAddr(IpAddr),
@@ -392,6 +394,11 @@ enum RateLimitDecision {
 proceed. `check` reports whether the key's budget is already spent and consumes nothing; it
 guards the two budgets that only failed authentications draw down (`ClientAddrFailure`,
 `OperatorAuth`). `consume` draws down one unit after such a failure.
+`reserve` is `check` for attempts that run in parallel: if it allows, it also holds one unit
+until `release` gives it back, and units held count as spent, so the failures counted and the
+attempts still running cannot together exceed the budget. Held units outlive the window that
+they were taken in. The defaults only consult and hold nothing; the in-process fixed window
+overrides both. A denial's `retry_after_secs` is the time left rounded up to whole seconds.
 `Subject.subject_hash` is a SHA-256 hex digest of the provider subject, so limiter state never
 holds a raw provider subject. A limiter error is logged and callers proceed; the in-process
 limiter is a backstop, not a global control.

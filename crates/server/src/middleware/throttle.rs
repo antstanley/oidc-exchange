@@ -82,6 +82,10 @@ impl RateLimitBudgets {
 struct Bucket {
     started_at: Instant,
     consumed: u64,
+    /// Units that [`RateLimiter::reserve`] holds for attempts still running.
+    /// They outlive the window, because the attempts do: a bucket that holds
+    /// any is kept, and a new window keeps them.
+    held: u64,
 }
 
 impl FixedWindowRateLimiter {
@@ -122,15 +126,77 @@ impl FixedWindowRateLimiter {
             return Ok(RateLimitDecision::Allow);
         }
 
-        let mut state = self.state.lock().map_err(|_| Error::ConfigError {
+        let mut state = self.lock()?;
+        let bucket = self.bucket_at(&mut state, key, now);
+        if bucket.consumed < budget {
+            bucket.consumed += 1;
+            return Ok(RateLimitDecision::Allow);
+        }
+        Ok(self.deny(bucket, now))
+    }
+
+    /// [`RateLimiter::reserve`] at an explicitly supplied instant.
+    pub fn reserve_at(&self, key: &RateLimitKey, now: Instant) -> Result<RateLimitDecision> {
+        let budget = self.budgets.for_key(key);
+        if budget == 0 {
+            return Ok(RateLimitDecision::Allow);
+        }
+
+        let mut state = self.lock()?;
+        let bucket = self.bucket_at(&mut state, key, now);
+        if bucket.consumed >= budget {
+            return Ok(self.deny(bucket, now));
+        }
+        if bucket.consumed + bucket.held >= budget {
+            // Attempts that are still running may spend the rest. Whether they
+            // do is known as soon as they end, so retry soon.
+            return Ok(RateLimitDecision::Deny {
+                retry_after_secs: 1,
+            });
+        }
+        bucket.held += 1;
+        Ok(RateLimitDecision::Allow)
+    }
+
+    /// Give back a unit that [`Self::reserve_at`] held.
+    pub fn release_unit(&self, key: &RateLimitKey) -> Result<()> {
+        if self.budgets.for_key(key) == 0 {
+            return Ok(());
+        }
+        let mut state = self.lock()?;
+        if let Some(bucket) = state.get_mut(key) {
+            bucket.held = bucket.held.saturating_sub(1);
+            if bucket.held == 0 && bucket.consumed == 0 {
+                state.remove(key);
+            }
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, HashMap<RateLimitKey, Bucket>>> {
+        self.state.lock().map_err(|_| Error::ConfigError {
             detail: "in-process rate limiter state lock is poisoned".to_string(),
-        })?;
-        state.retain(|_, bucket| now.duration_since(bucket.started_at) < self.window);
+        })
+    }
+
+    /// `key`'s bucket for the window that is open at `now`, created or
+    /// restarted as needed. Expired buckets that hold nothing are evicted
+    /// first, and when the map is full, the oldest bucket, preferring one that
+    /// holds nothing.
+    fn bucket_at<'a>(
+        &self,
+        state: &'a mut HashMap<RateLimitKey, Bucket>,
+        key: &RateLimitKey,
+        now: Instant,
+    ) -> &'a mut Bucket {
+        let window = self.window;
+        let open = |bucket: &Bucket| now.duration_since(bucket.started_at) < window;
+        state.retain(|_, bucket| open(bucket) || bucket.held > 0);
 
         if !state.contains_key(key) && state.len() == self.max_entries {
             let oldest = state
                 .iter()
-                .min_by_key(|(_, bucket)| bucket.started_at)
+                .min_by_key(|(_, bucket)| (bucket.held > 0, bucket.started_at))
                 .map(|(key, _)| key.clone())
                 .expect("a full non-empty rate-limit map has an oldest entry");
             state.remove(&oldest);
@@ -139,12 +205,13 @@ impl FixedWindowRateLimiter {
         let bucket = state.entry(key.clone()).or_insert(Bucket {
             started_at: now,
             consumed: 0,
+            held: 0,
         });
-        if bucket.consumed < budget {
-            bucket.consumed += 1;
-            return Ok(RateLimitDecision::Allow);
+        if !open(bucket) {
+            bucket.started_at = now;
+            bucket.consumed = 0;
         }
-        Ok(self.deny(bucket, now))
+        bucket
     }
 
     /// Whether `key`'s budget is already spent at `now`, consuming nothing and
@@ -155,9 +222,7 @@ impl FixedWindowRateLimiter {
             return Ok(RateLimitDecision::Allow);
         }
 
-        let state = self.state.lock().map_err(|_| Error::ConfigError {
-            detail: "in-process rate limiter state lock is poisoned".to_string(),
-        })?;
+        let state = self.lock()?;
         match state.get(key) {
             Some(bucket)
                 if bucket.consumed >= budget
@@ -169,11 +234,16 @@ impl FixedWindowRateLimiter {
         }
     }
 
-    /// Refuse until the window that `bucket` opened has ended.
+    /// Refuse until the window that `bucket` opened has ended. The seconds are
+    /// rounded up, so that a client that waits as long as it is told is not
+    /// refused again.
     fn deny(&self, bucket: &Bucket, now: Instant) -> RateLimitDecision {
-        let elapsed = now.duration_since(bucket.started_at);
+        let rest = self
+            .window
+            .saturating_sub(now.duration_since(bucket.started_at));
+        let seconds = rest.as_secs() + u64::from(rest.subsec_nanos() > 0);
         RateLimitDecision::Deny {
-            retry_after_secs: self.window.saturating_sub(elapsed).as_secs().max(1),
+            retry_after_secs: seconds.max(1),
         }
     }
 
@@ -195,6 +265,14 @@ impl RateLimiter for FixedWindowRateLimiter {
 
     async fn consume(&self, key: &RateLimitKey) -> Result<RateLimitDecision> {
         self.check_and_consume(key).await
+    }
+
+    async fn reserve(&self, key: &RateLimitKey) -> Result<RateLimitDecision> {
+        self.reserve_at(key, self.clock.now())
+    }
+
+    async fn release(&self, key: &RateLimitKey) -> Result<()> {
+        self.release_unit(key)
     }
 }
 
@@ -241,6 +319,73 @@ mod tests {
                 .unwrap(),
             RateLimitDecision::Allow
         );
+    }
+
+    /// `Retry-After` is the rest of the window rounded up: a client that waits
+    /// that long is not refused again.
+    #[test]
+    fn retry_after_rounds_the_rest_of_the_window_up() {
+        let limiter = FixedWindowRateLimiter::new(Duration::from_secs(60), budgets(1), 4).unwrap();
+        let start = Instant::now();
+        limiter.check_at(&key(1), start).unwrap();
+        let denied = limiter
+            .check_at(&key(1), start + Duration::from_millis(30_001))
+            .unwrap();
+        assert_eq!(
+            denied,
+            RateLimitDecision::Deny {
+                retry_after_secs: 30
+            }
+        );
+        let denied = limiter
+            .check_at(&key(1), start + Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(
+            denied,
+            RateLimitDecision::Deny {
+                retry_after_secs: 30
+            }
+        );
+    }
+
+    /// Held units count as spent until they are given back, also across the
+    /// end of a window, and a bucket that only held units leaves no entry.
+    #[test]
+    fn held_units_count_until_they_are_given_back() {
+        let limiter = FixedWindowRateLimiter::new(Duration::from_secs(60), budgets(2), 4).unwrap();
+        let start = Instant::now();
+        let failure = RateLimitKey::ClientAddrFailure(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)));
+        assert_eq!(
+            limiter.reserve_at(&failure, start).unwrap(),
+            RateLimitDecision::Allow
+        );
+        assert_eq!(
+            limiter.reserve_at(&failure, start).unwrap(),
+            RateLimitDecision::Allow
+        );
+        assert_eq!(
+            limiter.reserve_at(&failure, start).unwrap(),
+            RateLimitDecision::Deny {
+                retry_after_secs: 1
+            }
+        );
+
+        // One attempt fails, then gives its unit back; the other is still
+        // running when the window ends, and still counts in the next one.
+        limiter.check_at(&failure, start).unwrap();
+        limiter.release_unit(&failure).unwrap();
+        let later = start + Duration::from_secs(61);
+        assert_eq!(
+            limiter.reserve_at(&failure, later).unwrap(),
+            RateLimitDecision::Allow
+        );
+        assert!(matches!(
+            limiter.reserve_at(&failure, later).unwrap(),
+            RateLimitDecision::Deny { .. }
+        ));
+        limiter.release_unit(&failure).unwrap();
+        limiter.release_unit(&failure).unwrap();
+        assert_eq!(limiter.entry_count(), 0);
     }
 
     #[test]

@@ -344,7 +344,7 @@ optional `[audit.sqs] { queue_url, region }`.
 (10), `per_provider` (600), `max_concurrent_requests` (256), and `max_entries` (10000).
 Budgets are per key and per process; zero disables a scope. `per_ip_failures` is consumed only
 by authentication failures; an address that spends it is refused on every throttled route until
-that window ends ([04-http-api.md](04-http-api.md) → Middleware stack).
+that window ends. It also bounds how many throttled requests one address runs at once ([04-http-api.md](04-http-api.md) → Middleware stack).
 
 ### `[key_manager]`
 
