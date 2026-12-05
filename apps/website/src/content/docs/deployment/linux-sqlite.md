@@ -76,6 +76,10 @@ Create `/etc/oidc-exchange/config/production.toml`:
 host = "127.0.0.1"
 port = 8080
 issuer = "https://auth.example.com"
+# nginx connects from loopback. Without this, every client shares nginx's address, and ten
+# failed sign-ins a minute block sign-in for everyone.
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+trusted_proxy_hops = 1
 
 [key_manager]
 adapter = "local"
@@ -122,6 +126,10 @@ LMDB is a local key-value database designed for frequent reads. oidc-exchange lo
 host = "127.0.0.1"
 port = 8080
 issuer = "https://auth.example.com"
+# nginx connects from loopback. Without this, every client shares nginx's address, and ten
+# failed sign-ins a minute block sign-in for everyone.
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+trusted_proxy_hops = 1
 
 [key_manager]
 adapter = "local"

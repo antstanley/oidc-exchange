@@ -4,6 +4,185 @@ Upgrade and migration notes for each release. The full per-change log is
 [`bindings/nodejs/CHANGELOG.md`](bindings/nodejs/CHANGELOG.md), which also feeds the GitHub
 Release text.
 
+## 0.8.0
+
+0.8.0 lets you rotate the access-token signing key without breaking tokens already in use, and
+adds P-384 (`ES384`) for local keys. Most of the rest fixes races between sign-ins, refreshes,
+sign-outs and status changes that could leave a session live, or end one that should have stayed.
+
+Read **Before you upgrade** first. Three changes can refuse requests that 0.7.0 accepted: the
+failed sign-in limit, the per-address limits on Lambda, and DynamoDB actions that the 0.7.0 IAM
+policies left out. If you maintain your own store or key manager, read **Changes for custom
+adapters**, because the session store port changed.
+
+### Before you upgrade
+
+- **DynamoDB: check your IAM policy.** The service needs every DynamoDB action listed under
+  [IAM permissions](https://oidc-exchange.iamstan.dev/deployment/aws-lambda/#iam-permissions) in
+  the AWS Lambda guide and [IAM roles](https://oidc-exchange.iamstan.dev/deployment/ecs-fargate/#iam-roles)
+  in the ECS guide: `GetItem`, `BatchGetItem`, `PutItem`, `UpdateItem`, `DeleteItem`,
+  `BatchWriteItem` and `Scan` (the guides also grant `Query`). The policies that the 0.7.0 docs
+  gave left some of these out:
+  - the AWS Lambda guide: `dynamodb:BatchGetItem` and `dynamodb:Scan`
+  - the ECS guide: `dynamodb:BatchGetItem` and `dynamodb:Scan`
+  - the ECS Terraform example: `dynamodb:BatchGetItem` and `dynamodb:BatchWriteItem`
+
+  If you copied one of them, add the missing actions before you upgrade. Without them, with
+  sessions in DynamoDB:
+  - A refresh with a token that was replaced more than once, within its grace period, fails with
+    `500` (it needs `BatchGetItem`).
+  - A sign-out with `POST /revoke` that overlaps a refresh of the same session fails with `503`
+    (`BatchGetItem`).
+  - Removing ended entries from a user's session list fails whenever it meets an expired item
+    that DynamoDB has not deleted yet (`BatchWriteItem`). The failure is only logged, but the list
+    can still fill up until the user cannot sign in.
+  - Signing out with an access token (`POST /revoke`) fails with `503`, and a replaced refresh
+    token that is used again does not end its session (`Scan`). Both were already true in 0.7.0.
+
+  Listing users and sessions in the internal API already needed `BatchGetItem` and `Scan` in
+  0.7.0.
+- **Failed sign-ins now lock an address out.** `rate_limit.per_ip_failures` (10 a minute by
+  default) counted failed sign-ins and refreshes but never refused anyone. An address that reaches
+  it now gets `429 slow_down` from `/token`, `/revoke`, `/nonce`, `/authorize` and `/callback`
+  until the window ends, even for valid requests. If your backend calls the service for its users,
+  they share its address: raise `per_ip_failures`, or set it to `0` for the old behaviour. Behind
+  nginx or another reverse proxy, list it in `server.trusted_proxies`, or every client shares its
+  address. The Linux and container guides now show this.
+- **AWS Lambda: the per-address limits now apply.** `@oidc-exchange/lambda` now passes the source
+  address that API Gateway or a function URL reports, so `per_ip` (60 a minute) and
+  `per_ip_failures` (10) apply there for the first time. Each running copy of the function counts
+  separately. Behind CloudFront or another proxy, every client shares the proxy's address unless
+  you set `server.trusted_proxies` and `server.trusted_proxy_hops`. Behind an Application Load
+  Balancer, the function gets no caller address, so the limits still do nothing. To keep the old
+  behaviour, set both limits to `0`.
+- **Node.js: the per-address limits are opt-in.** `handleRequest` takes a new optional
+  `peerAddress`. Without it nothing changes. Pass the address that connected to your server (for
+  example `req.socket.remoteAddress`) to turn on `per_ip` and `per_ip_failures`.
+- **Example configs need a P-384 key.** The shared example configs now use a local `ES384` key,
+  which 0.7.0 cannot load. Both AWS examples now create a P-384 KMS key, so applying the updated
+  stack to an existing deployment replaces the signing key. Read the upgrade section of each
+  example's README first.
+- **PostgreSQL without migration permissions:** at startup the service checks for the unique index
+  on its own `users` table. A matching index in another schema no longer satisfies the check.
+
+### Features
+
+- **Signing-key rotation.** Public keys under `[key_manager.verification_keys.<name>]` are
+  published at `/keys` and accepted for verification, but never used to sign. Tokens signed by
+  the previous key keep working while you switch. See the "Rotate signing keys" guide. Each
+  published key is selected by its `kid` and algorithm together.
+- **Local P-384 keys (`ES384`).** Ed25519 and P-256 still sign as before, with a startup warning
+  for each published key that uses them.
+- **`redirect_uri` on the consent page.** `GET /internal/oauth/transactions/{txId}` returns the
+  verified `redirect_uri`. Update your copy of `schemas/internal-api.schema.json` if you validate
+  this response with it.
+- **In-memory SQLite.** `path = ":memory:"` under `[repository.sqlite]` now starts. The data is
+  lost when the process stops.
+- **Revoke or narrow an OAuth session before it is redeemed.** `DELETE` and
+  `PATCH .../scopes` on `/internal/users/{id}/sessions/{sessionId}` now act on an approved code
+  that the client has not redeemed yet, and `DELETE /internal/users/{id}/sessions` cancels such
+  codes too. `PATCH` can answer `409 conflict` if the client redeems at the same moment.
+- **PostgreSQL TLS** offers hybrid post-quantum key exchange (`X25519MLKEM768`) when the server
+  supports it.
+- **KMS errors in the log** now include the reason AWS gave.
+
+### Behaviour changes
+
+- **A replaced refresh token works for its whole grace period.** After a refresh, the old token
+  keeps working for `token.refresh_rotation_grace` (10 s by default), however often it is sent.
+  The period runs from its own replacement. After that, it still ends the session and records
+  `refresh_token_reuse`. A copy that arrives within the grace period after the user signed out is
+  refused without that event. Apps should refresh once at a time and keep the newest token; the
+  [client guide](https://oidc-exchange.iamstan.dev/guides/client-integration/#retries-and-several-tabs)
+  explains why.
+- **Signing happens before the refresh token is replaced.** If the signing key is unavailable,
+  the client keeps its refresh token and can try again. Two copies of one token sent at almost the
+  same moment are more likely to get `401 invalid_token` for the second.
+- **A sign-in looks at the user again before answering.** One that is overtaken by a suspension
+  or deletion removes its session and answers `403 access_denied`. If your `user.created` webhook
+  suspends new users, their first sign-in is now refused.
+- **With `refresh_rotation = false`, a refresh looks at the user and the session again** once the
+  access token is signed. If the session has ended or the user is no longer active, it returns
+  no token, as a refresh that came later would. With rotation on (the default), a refresh
+  already fails if its session has ended, because the token cannot be replaced.
+- **Suspending or deleting a user cancels their unredeemed OAuth codes.**
+  `POST /internal/oauth/transactions/{txId}/approve` answers `403 access_denied` for a suspended
+  user and `404` for a deleted one.
+- **Overlapping status changes act in order.** A status change that loses to a deletion answers
+  `400 invalid_request`, and so does a second deletion at the same moment, which used to answer
+  `200`.
+- **A deletion that failed halfway can be finished.** `DELETE /internal/users/{id}/sessions` now
+  answers `200` for a deleted user, instead of `404`.
+- **`POST /revoke` with a refresh token ends the whole session,** even if the session is refreshed
+  at the same moment. It can answer `503` if the session keeps changing; send it again. Only the
+  request that removed the session records `token_revocation`.
+- **Sessions beyond the newest 50** can now be revoked and narrowed by id.
+- **A code redemption that takes over a minute** to store its session is refused with
+  `invalid_grant`.
+- **SQLite:** concurrent refreshes wait up to 5 s for their turn instead of failing with
+  `database is locked`.
+- **AWS Lambda:** responses behind an API Gateway REST API are plain text, not base64, so no
+  `binaryMediaTypes` setting is needed. Query parameters behind an Application Load Balancer are
+  no longer encoded twice.
+- **DynamoDB:** a sign-in and refresh remove ended entries from the user's session list, which
+  could fill up and lock the user out. Several fixes read more: see the changelog entries for the
+  read units each one costs.
+
+### After you upgrade
+
+These fixes don't repair what the old version already left behind. The changelog entries say how
+to check:
+
+- sessions that survived a suspension or a sign-out that overlapped a refresh
+- sessions of users who had more than 50, which `404` hid
+- users whose deletion was undone by an overlapping status change
+- deletions that failed halfway
+
+Most fixes are complete only once every instance runs 0.8.0.
+
+### Changes for custom adapters
+
+If you implement your own store or key manager, these changes apply. The contract tests named
+here are in `crates/test-utils`; run them against your adapter.
+
+- **`SessionRepository` no longer compiles unchanged.**
+  - `revoke_session` returns `Result<bool>`: `true` only if this call deleted the live session.
+    Of overlapping `revoke_session` and `rotate_refresh_token` calls for one hash, at most one
+    returns `true`. Checked by `session_contract::assert_revoke_session_says_whether_it_won`,
+    `assert_revocation_during_a_refresh_leaves_nothing_live` and
+    `revoke_contract::assert_sign_out_ends_a_session_that_is_being_refreshed`.
+  - Four new required methods: `single_use_exists` (strongly consistent, an expired record counts
+    as absent), `list_authorization_codes` (OA7, with `since` at most `AUTH_CODE_LOOKBACK_MAX` in
+    the past), `cancel_authorization_code` and `update_authorization_code_scopes` (OA8). Checked by
+    `oauth21_contract::assert_codes_are_listed_while_they_may_open_a_session`,
+    `assert_concurrent_approvals_by_one_user_are_all_listed` and
+    `assert_cancel_only_before_consumption`.
+- **Stricter contracts that still compile.** A store that misses one of these builds but
+  misbehaves:
+  - `UserRepository::update_user` and `delete_user` read the user, set the status with
+    `UserStatus::transition_to`, and write only if the user is unchanged since the read, raising
+    `version` by exactly one. A store that writes the status blindly can undo a deletion. Checked
+    by `user_status_contract::assert_overlapped_deletion_is_final` and
+    `assert_overlapped_suspension_revokes_sessions`.
+  - `list_live_sessions` returns every session for `limit = usize::MAX`, and never leaves out a
+    session that is refreshed during the call; a store that cannot tell returns an error. Checked
+    by `session_contract::assert_unlimited_listing_returns_every_session` and
+    `assert_listing_is_complete_while_sessions_are_refreshed`.
+  - `resolve_refresh_token` (SR1) answers a lookup that overlaps a refresh as if it came just
+    before or just after it, or fails. Checked by
+    `session_contract::assert_lookup_during_a_refresh_finds_the_session`.
+  - `get_user_by_id` and `get_session_by_refresh_token` answer as of the most recent write by any
+    instance: the service reads them after signing to catch a suspension or sign-out. Checked by
+    `refresh_contract::assert_overtaken_refresh_is_refused` and
+    `user_status_contract::assert_sign_in_is_refused_after_the_status_write`.
+  - The `retired_at` that `resolve_refresh_token` returns is when that token was replaced, because
+    the grace period runs from it. Checked by
+    `grace_contract::assert_a_replaced_token_works_in_its_grace_period` and
+    `assert_a_replaced_token_is_reuse_after_its_grace_period`.
+- **`KeyManager`** has four new provided methods: `public_jwks`, `published_algorithms`,
+  `publishes` and `verify_with`. Their defaults describe the signing key alone, so an existing
+  key manager needs no change. One that publishes more keys overrides all four together.
+
 ## 0.7.0
 
 0.7.0 adds an opt-in OAuth 2.1 Authorization Server, so the service can issue tokens to
@@ -224,8 +403,8 @@ changes** before upgrading.
   when enabled, requires a server-issued nonce, is single-use, and enforces `azp`/`at_hash`
   binding.
 - **Refresh tokens rotate on redemption.** Every refresh issues a replacement token and
-  retires the presented one (60s default grace). Reuse of a retired token outside its grace
-  window is treated as credential theft: the whole session family is revoked and a
+  retires the presented one (10 s default grace, at most 60 s). Reuse of a retired token outside
+  its grace window is treated as credential theft: the whole session family is revoked and a
   `RefreshTokenReuse` security event is recorded. The access-token `sid` claim now carries
   the session family id, and `/revoke` with an access token revokes exactly that family
   after full claim validation.
