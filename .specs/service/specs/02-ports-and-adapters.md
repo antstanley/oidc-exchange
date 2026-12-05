@@ -21,8 +21,14 @@ async fn create_user(&self, user: &NewUser) -> Result<User>;
 async fn update_user(&self, user_id: &str, patch: &UserPatch) -> Result<User>;
 async fn delete_user(&self, user_id: &str) -> Result<()>;
 async fn count_by_status(&self) -> Result<HashMap<String, u64>>;
-async fn list_users(&self, offset: u64, limit: u64) -> Result<Vec<User>>;
+async fn list_users(&self, cursor: Option<&str>, limit: u32) -> Result<UserPage>;
 ```
+
+`list_users` reads one page. `cursor` is the opaque `next_cursor` of the previous page (`None` starts
+the listing), valid only against the adapter that issued it; an unparseable or tampered one is
+`Error::InvalidRequest`. `limit` has already been clamped by the service to at most
+`MAX_ADMIN_PAGE_SIZE` (200), and every adapter pushes it into the store. `UserPage.next_cursor` is
+`None` only after the last page; a page can be shorter than `limit` before then.
 
 `get_user_by_id` returns the user as of the most recent write, by any instance. The service looks at
 the user after it has stored a session or an authorization code, so a stale answer would let either

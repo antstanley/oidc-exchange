@@ -52,11 +52,14 @@ Single-table design with one global secondary index (`GSI1`). Keys `pk`/`sk`, GS
 | OAuth 2.1 transaction | `AUTH_TX#<tx_id>` | `AUTH_TX` | — | — |
 | OAuth 2.1 auth code | `AUTH_CODE#<code_hash>` | `AUTH_CODE` | — | — |
 | A user's recent auth codes | `USER#<user_id>` | `AUTH_CODES` | — | — |
+| A user's session roster | `USER#<user_id>` | `USER` | — | — |
+| User counts by status | `STATS#USERS` | `COUNTS` | — | — |
+| Single-use record | `SINGLEUSE#<key>` | `SINGLEUSE` | — | — |
 
-GSI1 is retired for the User item; it remains for the admin listing paths, where a stale
-read is a cosmetic defect rather than a surviving credential — the revocation paths read
-the per-user roster on the user item instead (below), and a user is never looked up through
-GSI1.
+No code path queries GSI1 any more: listings and revocations read the per-user roster
+(below), and a user is looked up through the guard item. Session and retirement items still
+carry GSI1 keys, and the reference tables still define the index. `schemas/dynamodb/table-design.json`
+lists every item and access pattern.
 
 Access patterns:
 
@@ -250,8 +253,10 @@ means every targeted session item was deleted. The provider prefix that keeps th
 id from two providers from colliding now lives on the guard item's `pk` (`EXT#<provider>#<external_id>`),
 since the User item no longer carries a GSI1 key.
 
-`create_user` is a `TransactWriteItems` of two `Put`s — the user item and a uniqueness-guard
-item (`EXT#<provider>#<external_id>` / `UNIQUE`, attribute `user_id`) — each conditioned on
+`create_user` is one `TransactWriteItems` of four statements: `Put`s of the user item, a uniqueness-guard
+item (`EXT#<provider>#<external_id>` / `UNIQUE`, attribute `user_id`) and an empty session roster
+(`USER#<id>` / `USER`, `families = {}`), and an `Update` that adds 1 to `active` on the
+`STATS#USERS` / `COUNTS` counters. The three `Put`s are each conditioned on
 `attribute_not_exists(pk)`, making `(provider, external_id)` unique at write time. A
 `TransactionCanceledException` whose cancellation reasons include `ConditionalCheckFailed`
 means the guard already existed (a racing duplicate `create_user`) and is mapped to

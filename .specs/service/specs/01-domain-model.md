@@ -598,7 +598,7 @@ An operator who revokes the session named by an unredeemed code, or suspends or 
 | Look up a user by internal id | `UserRepository::get_user_by_id` |
 | Look up a user by provider subject | `UserRepository::get_user_by_external_id(external_id, provider)` |
 | Count users by status | `UserRepository::count_by_status` |
-| List users (paged) | `UserRepository::list_users(offset, limit)` |
+| List users (paged) | `UserRepository::list_users(cursor, limit)` |
 | Classify a presented refresh token | `SessionRepository::resolve_refresh_token(hash)` |
 | Rotate the live generation | `SessionRepository::rotate_refresh_token(live_hash, replacement)` |
 | Revoke one family | `SessionRepository::revoke_family(family_id)` |

@@ -23,27 +23,28 @@ startup sequence, and the domain-error-to-HTTP mapping. Lives in `crates/server/
 
 The three OAuth 2.1 routes are mounted **only** when `oauth21.enabled = true` (absent and
 returning `404` when `oauth21.enabled = false`). Like every public route they sit behind the
-per-IP throttle, access log, and concurrency guard described under Middleware stack.
+access log and concurrency guard described under Middleware stack. `/authorize` and `/callback`
+are also rate-limited per address; the metadata document is not.
 
-### Internal (mounted for roles `admin` and `all` only when `internal_api.enabled = true`, behind Bearer auth)
+### Internal (mounted for roles `admin` and `all` only when `internal_api.enabled = true`, behind operator authentication)
 
 These routes are mounted only when `internal_api.enabled = true` and `server.role` is
 `admin` or `all`; with the flag false (the default) no internal routes exist regardless of
-role. When mounted they sit behind Bearer auth (see Middleware stack).
+role. When mounted they sit behind operator authentication (see Middleware stack).
 
-Operator tokens are verified against the matching published key when the token header's `kid` and
-`alg` match a published key. Otherwise, they fall back to verification with the active signing
+Operator tokens (the `operator_token` mechanism, see Middleware stack) are verified against the
+matching published key when the token header's `kid` and `alg` match a published key. Otherwise, they fall back to verification with the active signing
 key so older operator tokens issued without a `kid` header keep working.
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/internal/stats` | aggregate user/session counts (`AdminStats`) |
 | POST | `/internal/sessions/cleanup` | run `cleanup_expired_sessions` once; returns `{ "deleted": <count> }` |
-| GET | `/internal/users` | list users, query `offset`/`limit` |
+| GET | `/internal/users` | list users one page at a time: optional `cursor` (the previous page's `next_cursor`) and `limit` (default 50, at most 200; `0` is a `400`); `200` `UserPage` `{ "users", "next_cursor" }`, where `next_cursor` is `null` only after the last page and a page can be short before then; `400` (`invalid_request`) for an `offset` parameter, which has been removed, or a cursor this store did not issue |
 | POST | `/internal/users` | create user (`NewUser`) → 201 |
 | GET | `/internal/users/{id}` | get user (404 if absent) |
-| PATCH | `/internal/users/{id}` | update user (`UserPatch`; 404 if absent) |
-| DELETE | `/internal/users/{id}` | soft-delete user (404 if absent) |
+| PATCH | `/internal/users/{id}` | update user (`UserPatch`; 404 if absent); `400` (`invalid_request`) for a status change the user lifecycle does not allow, any status on a deleted user (also one deleted while the request runs), or a reserved claim name; `409` (`conflict`) when too many other requests change the user at the same time. Neither `400` nor `409` changes anything |
+| DELETE | `/internal/users/{id}` | soft-delete user, revoke their sessions and cancel their unredeemed authorization codes (404 if absent); `400` (`invalid_request`) for a user who is already deleted; `409` (`conflict`) when too many other requests change the user at the same time |
 | GET | `/internal/users/{id}/claims` | read claims (404 if absent) |
 | PUT | `/internal/users/{id}/claims` | replace claims (404 if absent) |
 | PATCH | `/internal/users/{id}/claims` | merge claims (404 if absent) |
@@ -289,10 +290,10 @@ the safe throttle `429`. Asserted or unknown addresses are not throttled. The ac
 method, matched path, status, safe OAuth error code, and address kind, never token/form/header
 values. It runs inside the request-id middleware's request span and therefore inherits that span
 (and its request-id correlation) for its tracing event. The semaphore-based concurrency guard
-rejects saturation with `503`. When `oauth21.enabled = true` the OAuth 2.1 public routes
-(`/.well-known/oauth-authorization-server`, `/authorize`, `/callback`) are public routes in this
-sense, so a throttled `/authorize` returns `429 slow_down` before any resolver call or store
-write.
+rejects saturation with `503`. The throttle acts only on `/token`, `/revoke`, `/nonce`,
+`/authorize` and `/callback` (`middleware/public_throttle.rs`); `/keys`, the discovery and
+metadata documents and `/health` are not throttled. When `oauth21.enabled = true`, a throttled
+`/authorize` therefore returns `429 slow_down` before any resolver call or store write.
 
 One layer is route-scoped rather than router-wide: **cache control**
 (`middleware/cache_control.rs`) is mounted on the merged credential group (`/token`,
@@ -307,10 +308,33 @@ public `no_store_layer` group, and `/internal/oauth/transactions/{txId}/approve`
 Internal routes mount only when `internal_api.enabled = true` and the role is `admin` or
 `all`; with the flag false no internal routes are mounted regardless of role, so an
 `admin`-role instance serves only `/health`. When mounted, they additionally pass through
-**internal auth** (`middleware/internal_auth.rs`):
-`Authorization: Bearer <secret>` compared to `internal_api.shared_secret` in constant time
-(`subtle`); missing/wrong → `401`. A missing or empty secret is rejected at startup, never
-discovered at request time.
+**internal auth** (`middleware/internal_auth.rs`, mechanisms in `middleware/operator_auth.rs`), which
+turns the request into an `OperatorPrincipal` for the handlers:
+
+1. **Lockout first.** Before any credential is read, the layer consults the
+   `RateLimitKey::OperatorAuth(peer)` budget of the connection's own address. A peer that has failed
+   `internal_api.max_auth_failures` times (default 5) within `auth_failure_window` (default `1m`)
+   gets `429 slow_down` with `Retry-After` for `auth_lockout` (default `5m`) and one
+   `ThrottleExceeded` security event. Without a socket address (some embedded runtimes) there is no
+   lockout, and the bootstrap warns.
+2. **Mechanisms in order.** `internal_api.auth_methods` lists the mechanisms, tried in the order
+   given; the first that succeeds wins:
+
+   | Mechanism | Credential | Principal |
+   |---|---|---|
+   | `operator_token` | `Authorization: Bearer <jwt>`, verified with this service's own key manager (published key by `kid`/`alg`, else the active key), with `iss` = `server.issuer`, `aud` containing `internal_api.token_audience`, `exp` not past (30 s leeway) and at most 24 h ahead, `internal_api.required_claim` equal to `required_value`, and a non-empty `sub` | `sub` |
+   | `mtls` | the client-certificate subject in the header `internal_api.mtls.subject_header` (default `x-client-cert-subject`, at most 4096 bytes), set by the proxy that terminates TLS | the subject |
+   | `shared_secret` | `Authorization: Bearer <secret>` compared to `internal_api.shared_secret` in constant time (`subtle`) | the reserved `unattributed` |
+
+3. **Failure.** When every mechanism refuses, the request gets `401` with a fixed description,
+   consumes one unit of the peer's budget, and emits one `OperatorAuthenticationFailed` event whose
+   reason is `invalid_credential` (a credential was presented and refused), `missing_credential`, or
+   `not_configured`. No part of the credential is logged. A success consumes nothing. If either
+   mandatory event cannot be written at a severity that meets `[audit] blocking_threshold`, the
+   request gets a generic `500` instead.
+
+Misconfiguration is refused at startup, never discovered at request time (see
+[06-configuration.md](06-configuration.md) → `[internal_api]`).
 
 ## Service roles
 

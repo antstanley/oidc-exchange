@@ -296,16 +296,11 @@ session from before rotation. A store that removes the row when it expires can t
 that moment into `InvalidToken`, which an expired token gets anyway.
 
 `RefreshRequest` carries the same client context as exchange; audit events in the flow
-record its `ip_address` and `user_agent`. A suspended user audits `UserSuspended` (warning,
-failure); unknown and expired tokens audit `ValidationFailed` (debug, failure) — below the
-default `emit_threshold` of `info` — and `RefreshTokenReuse` (warning) is the signal that
-survives the defaults.
-
-`RefreshRequest` carries the same client context; audit events in the flow record its
-`ip_address` and `user_agent`. A suspended user audits `UserSuspended`; a successful refresh
-audits `TokenRefresh` (info, success). Unknown or expired tokens return `InvalidToken` and
-audit `ValidationFailed` (debug, failure) — an abuse-detection signal that the default
+record its `ip_address` and `user_agent`. A successful refresh audits `TokenRefresh` (info,
+success), and a suspended user `UserSuspended` (warning, failure). Unknown or expired tokens
+return `InvalidToken` and audit `ValidationFailed` (debug, failure), which the default
 `[audit] emit_threshold` of `info` suppresses; lowering the threshold to `debug` enables it.
+`RefreshTokenReuse` (warning) is the signal that survives the defaults.
 
 ## Revocation (`revoke.rs`)
 
@@ -672,15 +667,18 @@ so an audit write failure follows `audit.durability`; their events have
 | `admin_merge_claims` | merge new keys over existing (new wins) |
 | `admin_clear_claims` | set claims to empty |
 | `admin_stats` | `count_by_status` + `count_active_sessions` → `AdminStats` |
-| `admin_list_users` | `list_users(offset, limit)` |
+| `admin_list_users` | `limit` defaults to `DEFAULT_ADMIN_PAGE_SIZE` (50) and is clamped to `MAX_ADMIN_PAGE_SIZE` (200); `0` → `InvalidRequest`. Then `list_users(cursor, limit)`, returning its `UserPage` |
 | `admin_list_user_sessions` | `get_user_by_id`; `None` when the user is absent or soft-deleted, otherwise `list_live_sessions(user_id, now, 50)` mapped via `SessionSummary::from_session(s, config.token.audience)` (one per family, newest first, including `session_kind`, `audience`, `client_id`, `client_name`, and `scopes`); a pre-rotation row with no `family_id` has no stable id and is omitted |
 | `admin_revoke_user_session` | `get_user_by_id`; `NotFound` when the user is absent or soft-deleted. Cancel the session's code with `cancel_authorization_codes(user_id, Some(session_id))`, then resolve `session_id` with `find_live_session` and call `revoke_family(family_id)` on what it finds. When no code was cancelled and no record removed (an unknown or malformed id, another user's id, a session that has ended, or a concurrent revocation won) return `NotFound` and emit nothing, else emit the operator-attributed `SessionRevoked` event. Revokes only the named session family regardless of `session_kind`, leaving all other families of the user (across all audiences) intact. |
 | `admin_revoke_user_sessions` | Takes `(operator, user_id, session_kind: Option<SessionKind>)`. `get_user_by_id`; `NotFound` when the user is absent. A soft-deleted user is accepted, unlike in the other session operations, so that a deletion that stopped halfway can be finished. Unless `session_kind` is `Some(FirstParty)`, first cancels the user's codes with `cancel_authorization_codes(user_id, None)`; every code opens an `oauth_client` session. Then, when `session_kind` is `None`, calls `revoke_all_user_sessions(user_id)` to revoke every live session family (and retained retirement records) of the user regardless of `session_kind`; when `Some(kind)`, calls `revoke_user_sessions_by_kind(user_id, kind)` to revoke only live session families (and retained retirement records) matching `kind`, preserving families of the other kind. Returns `n` (sessions prevented by cancelling codes, plus matching live families removed) and emits the operator-attributed `AllSessionsRevoked` event with `detail.sessions_revoked = n` (including when `n = 0`) and, when filtered, `detail.session_kind`. The user's status is unchanged. `admin_delete_user` and `admin_update_user` (on transition to `Suspended` or `Deleted`) always cancel every code and revoke every family regardless of `session_kind`; they return no count and emit no session event. |
 | `admin_narrow_user_session_scopes` | Takes `(operator, user_id, session_id, request: NarrowSessionScopesRequest)`. Validate every requested scope token per RFC 6749 §3.3 (malformed, longer than 128 characters, or more than 64 entries → `InvalidRequest`), deduplicate, and sort, before any store read. `load_live_user(user_id)` (`NotFound` if absent or soft-deleted). Retry up to 5 times on concurrent redemption or rotation: resolve `session_id` with `find_scope_holder` (`NotFound` when absent, malformed, or owned by another user) to the live session or to the code that has not been redeemed; require `session_kind == OauthClient` (`InvalidRequest` on `first_party`); require `new_scopes ⊆ current_scopes` (`InvalidRequest` if adding any scope not already granted); when `new_scopes == current_scopes` return the unchanged `SessionSummary` without writing or auditing (an accepted no-op, like a status patch to the current status); otherwise call `update_session_scopes(&live.refresh_token_hash, &live.family_id, &current_scopes, &new_scopes)`, or `update_authorization_code_scopes(&code.code_hash, &current_scopes, &new_scopes)` for a code. On `true`, emit the operator-attributed `SessionScopesNarrowed` event with `previous_scopes = current_scopes` and return the updated `SessionSummary` (`SessionSummary::from_authorization_code` for a code); on `false` (a concurrent redemption, rotation, revocation, or narrowing won), retry from the resolve step so the subset check is re-evaluated against the scopes now stored (returning `NotFound` if the session was revoked, or `Conflict` if the retry budget exhausts, which means that nothing was narrowed). The store write is not rolled back if the mandatory audit emit then fails under `audit.durability = "enforce"`: the call returns the audit error with the narrowing applied, the fail-safe direction, and a repeat of the same request is then a no-op `200`. |
 
 `find_live_session(user_id, session_id)` is the one lookup of a live session by its opaque `ses_…` id,
-shared by `admin_revoke_user_session`, `admin_narrow_user_session_scopes` and the OAuth client branch
-of `/revoke`. It reads all of the user's live sessions with
+shared by `admin_revoke_user_session`, `admin_narrow_user_session_scopes` (through
+`find_scope_holder`), the OAuth client branch of `/revoke`, a refresh with a token replaced more
+than once that is still within `token.refresh_rotation_grace` (`/token`, and the refresh-token arm
+of `/revoke`), and the `/revoke` retry that looks for a session refreshed while it was being
+deleted. It reads all of the user's live sessions with
 `list_live_sessions(user_id, now, usize::MAX)` and returns the one whose
 `session_id_for_family(family_id)` equals `session_id`, skipping rows with an empty `family_id`. The cap
 of 50 applies only to `admin_list_user_sessions`, so a session too old to be listed can still be
