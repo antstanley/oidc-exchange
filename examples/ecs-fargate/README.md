@@ -49,6 +49,8 @@ From the repository root:
 
    Edit `terraform.tfvars` and fill in your values. In `container_image`, replace
    `123456789012` with your AWS account ID, and use the same region as `aws_region`.
+   Set `audience_url` to the URL of your own API: it becomes the `aud` claim of the access
+   tokens.
 
 2. **Create the ECR repository**. The image has to exist before the service starts, so create
    only the repository first:
@@ -103,6 +105,19 @@ This example switched its signing key from P-256 to P-384. Terraform supplies th
 - **Old key deletion:** KMS permanently deletes the old key after its 30-day waiting period.
 
 This example replaces the key in a single step and accepts that downtime. To rotate keys without interruption, create the new key alongside the old one and follow [Rotate signing keys](https://oidc-exchange.iamstan.dev/guides/key-rotation/).
+
+Two later changes also reach an existing stack:
+
+- **`audience_url`:** a new variable, and `terraform apply` asks for it. Earlier versions issued
+  access tokens with the placeholder audience `https://api.example.com`. Set that to keep your
+  tokens unchanged, or set your API's URL: new sign-ins get it at once and existing sessions at
+  their next refresh, so your API has to accept both until the older access tokens expire (15
+  minutes by default). The config in your image and the task definition must change together, so
+  build and push the image first, as in steps 1 to 3 above.
+- **The table's index:** earlier versions gave the DynamoDB table a global secondary index,
+  `GSI1`. No version since 0.3.0 reads it, so this version no longer defines it, and
+  `terraform apply` deletes it. The items stay, and writes get cheaper. Keep the index while any
+  instance of 0.2.0 or earlier uses the table.
 
 ## Cleanup
 

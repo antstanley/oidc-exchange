@@ -27,13 +27,6 @@ export class OidcExchangeExampleStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
-    table.addGlobalSecondaryIndex({
-      indexName: 'GSI1',
-      partitionKey: { name: 'GSI1pk', type: dynamodb.AttributeType.STRING },
-      sortKey: { name: 'GSI1sk', type: dynamodb.AttributeType.STRING },
-      projectionType: dynamodb.ProjectionType.ALL,
-    });
-
     // ── KMS Key (ECC_NIST_P384 for signing) ─────────────────────────
     // CloudFormation refuses to change the key spec of an existing key, so a
     // different curve needs a new construct ID. The alias changes with it:
@@ -73,7 +66,18 @@ export class OidcExchangeExampleStack extends cdk.Stack {
       },
     });
 
-    table.grantReadWriteData(authFunction);
+    // Every DynamoDB action the service uses. Its transactions are checked
+    // against GetItem, PutItem, UpdateItem and DeleteItem.
+    table.grant(
+      authFunction,
+      'dynamodb:GetItem',
+      'dynamodb:BatchGetItem',
+      'dynamodb:PutItem',
+      'dynamodb:UpdateItem',
+      'dynamodb:DeleteItem',
+      'dynamodb:BatchWriteItem',
+      'dynamodb:Scan',
+    );
     key.grant(authFunction, 'kms:Sign', 'kms:GetPublicKey');
     auditQueue.grantSendMessages(authFunction);
 

@@ -32,6 +32,11 @@ variable "issuer_url" {
   type        = string
 }
 
+variable "audience_url" {
+  description = "The aud claim in access tokens: the URL of your own API (e.g., https://api.example.com)"
+  type        = string
+}
+
 variable "certificate_arn" {
   description = "ACM certificate ARN for HTTPS. Leave empty for HTTP-only (testing)."
   type        = string
