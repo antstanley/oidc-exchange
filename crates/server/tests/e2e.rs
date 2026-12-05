@@ -1155,6 +1155,189 @@ async fn failed_authentications_lock_an_address_out_until_the_window_ends() {
     assert_eq!(send(token_request(exchange)).await.status(), StatusCode::OK);
 }
 
+/// Failed sign-ins sent at the same moment from one address cannot spend more
+/// than `per_ip_failures`: each request that runs holds one unit of the failure
+/// budget until it ends, so the requests beyond the budget are refused with
+/// `429` before they reach the store.
+#[tokio::test]
+async fn parallel_failures_do_not_overspend_the_failure_budget() {
+    const FAILURE_BUDGET: u64 = 3;
+    let mut raw = base_raw();
+    raw.server.role = "exchange".to_string();
+    raw.server.issuer = "https://auth.example.com".to_string();
+    raw.rate_limit.enabled = true;
+    raw.audit.durability = "observe".to_string();
+    let config = Config::resolve(raw).expect("test config resolves");
+
+    let sessions = MockRepository::new();
+    let mut providers: HashMap<String, Box<dyn IdentityProvider>> = HashMap::new();
+    providers.insert(
+        "test".to_string(),
+        Box::new(MockIdentityProvider::new("test")),
+    );
+    let service = AppService::new(
+        Box::new(MockRepository::new()),
+        Box::new(sessions.clone()),
+        Box::new(MockKeyManager::new()),
+        Box::new(MockAuditLog::new()),
+        Box::new(MockUserSync::new()),
+        Box::new(oidc_exchange_adapters::noop::NoopRateLimiter::new()),
+        providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
+        config.clone(),
+    );
+    let window = Duration::from_secs(60);
+    let limiter = FixedWindowRateLimiter::with_clock(
+        window,
+        RateLimitBudgets {
+            per_ip: 1000,
+            per_ip_failures: FAILURE_BUDGET,
+            per_subject: 0,
+            per_provider: 0,
+        },
+        16,
+        Arc::new(TestClock::new(Instant::now())),
+    )
+    .expect("valid fixed window limiter");
+    let app = build_router_with_rate_limiter(&config, service, Arc::new(limiter));
+
+    // Every store call waits for one turn, so each request passes the
+    // throttle before any of them has failed.
+    sessions.set_step_mode(true);
+    let bad_refresh = "grant_type=refresh_token&refresh_token=not-a-token";
+    let requests = (0..3 * FAILURE_BUDGET).map(|_| app.clone().oneshot(token_request(bad_refresh)));
+    let statuses: Vec<StatusCode> = futures::future::join_all(requests)
+        .await
+        .into_iter()
+        .map(|response| response.expect("router response").status())
+        .collect();
+    sessions.set_step_mode(false);
+
+    let failed = statuses
+        .iter()
+        .filter(|status| **status == StatusCode::UNAUTHORIZED)
+        .count();
+    let refused = statuses
+        .iter()
+        .filter(|status| **status == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!(failed as u64, FAILURE_BUDGET, "{statuses:?}");
+    assert_eq!(failed + refused, statuses.len(), "{statuses:?}");
+
+    let response = app.oneshot(token_request(bad_refresh)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// A router whose failure budget is `failure_budget`, with the store it reads
+/// sessions and users from, for tests that hold requests half-way.
+fn held_budget_router(failure_budget: u64) -> (Router, MockRepository) {
+    let mut raw = base_raw();
+    raw.server.role = "exchange".to_string();
+    raw.server.issuer = "https://auth.example.com".to_string();
+    raw.rate_limit.enabled = true;
+    raw.audit.durability = "observe".to_string();
+    let config = Config::resolve(raw).expect("test config resolves");
+
+    let store = MockRepository::new();
+    let mut providers: HashMap<String, Box<dyn IdentityProvider>> = HashMap::new();
+    providers.insert(
+        "test".to_string(),
+        Box::new(MockIdentityProvider::new("test")),
+    );
+    let service = AppService::new(
+        Box::new(store.clone()),
+        Box::new(store.clone()),
+        Box::new(MockKeyManager::new()),
+        Box::new(MockAuditLog::new()),
+        Box::new(MockUserSync::new()),
+        Box::new(oidc_exchange_adapters::noop::NoopRateLimiter::new()),
+        providers,
+        Box::new(oidc_exchange_test_utils::MockClientResolver::new()),
+        config.clone(),
+    );
+    let limiter = FixedWindowRateLimiter::with_clock(
+        Duration::from_secs(60),
+        RateLimitBudgets {
+            per_ip: 1000,
+            per_ip_failures: failure_budget,
+            per_subject: 0,
+            per_provider: 0,
+        },
+        16,
+        Arc::new(TestClock::new(Instant::now())),
+    )
+    .expect("valid fixed window limiter");
+    let app = build_router_with_rate_limiter(&config, service, Arc::new(limiter));
+    (app, store)
+}
+
+/// A request that is dropped while it runs, as a timeout or a closed
+/// connection drops it, gives its unit of the failure budget back. Otherwise
+/// `per_ip_failures` dropped requests would lock their address out for good.
+#[tokio::test]
+async fn a_dropped_request_gives_its_unit_of_the_failure_budget_back() {
+    let (app, store) = held_budget_router(1);
+    let exchange = "grant_type=authorization_code&code=test-code&redirect_uri=http://localhost/callback&provider=test";
+
+    // The first request stops at its first store call, holding the only unit.
+    store.set_step_mode(true);
+    let mut running = Box::pin(app.clone().oneshot(token_request(exchange)));
+    assert!(futures::poll!(&mut running).is_pending());
+    store.set_step_mode(false);
+
+    let refused = app.clone().oneshot(token_request(exchange)).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        refused.headers().get("retry-after").unwrap(),
+        "1",
+        "only a running request fills the budget, so the wait is short"
+    );
+
+    drop(running);
+    // The unit is given back from a task of its own; let it run.
+    tokio::task::yield_now().await;
+    let response = app.oneshot(token_request(exchange)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// Valid requests sent at the same moment hold units too: those beyond the
+/// budget are refused, but none of them is counted as a failure, so nothing
+/// stays held or spent once they have ended.
+#[tokio::test]
+async fn parallel_valid_requests_leave_the_failure_budget_untouched() {
+    const FAILURE_BUDGET: usize = 2;
+    let (app, store) = held_budget_router(FAILURE_BUDGET as u64);
+    let exchange = "grant_type=authorization_code&code=test-code&redirect_uri=http://localhost/callback&provider=test";
+
+    store.set_step_mode(true);
+    let requests = (0..2 * FAILURE_BUDGET).map(|_| app.clone().oneshot(token_request(exchange)));
+    let statuses: Vec<StatusCode> = futures::future::join_all(requests)
+        .await
+        .into_iter()
+        .map(|response| response.expect("router response").status())
+        .collect();
+    store.set_step_mode(false);
+
+    let served = statuses
+        .iter()
+        .filter(|status| **status == StatusCode::OK)
+        .count();
+    let refused = statuses
+        .iter()
+        .filter(|status| **status == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!(served, FAILURE_BUDGET, "{statuses:?}");
+    assert_eq!(served + refused, statuses.len(), "{statuses:?}");
+
+    // The whole budget is free again: as many requests as it has units run at
+    // once, which they could not if a unit were still held or spent.
+    store.set_step_mode(true);
+    let requests = (0..FAILURE_BUDGET).map(|_| app.clone().oneshot(token_request(exchange)));
+    for response in futures::future::join_all(requests).await {
+        assert_eq!(response.unwrap().status(), StatusCode::OK);
+    }
+}
+
 #[tokio::test]
 async fn e2e_registration_policy_existing_users_only() {
     let planes = build_e2e_planes_with_config(test_config("existing_users_only"));

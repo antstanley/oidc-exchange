@@ -9,6 +9,10 @@
 //!   exchange plane's per-IP failure budget): callers consult
 //!   [`RateLimiter::check`] before evaluating a credential — consuming
 //!   nothing — and draw down a unit only when the attempt fails.
+//!
+//! A caller that runs attempts in parallel uses [`RateLimiter::reserve`]
+//! instead of `check`, so that attempts which are still running count against
+//! the failure budget, and [`RateLimiter::release`] when each one ends.
 
 use async_trait::async_trait;
 
@@ -30,4 +34,24 @@ pub trait RateLimiter: Send + Sync {
     /// Consume one unit from `key`'s budget — called only when an attempt
     /// *fails* — returning `Deny` once the consumption trips lockout.
     async fn consume(&self, key: &RateLimitKey) -> Result<RateLimitDecision>;
+
+    /// Like [`Self::check`], and if it allows, hold one unit of `key`'s budget
+    /// for an attempt whose outcome is not known yet. Units that are held count
+    /// as spent, so `Deny` also means that the failures already counted and
+    /// the attempts still running would together spend the budget. Every
+    /// `Allow` must be followed by exactly one [`Self::release`] once the
+    /// attempt has ended, after [`Self::consume`] if it failed.
+    ///
+    /// The default only consults, like `check`, and holds nothing: parallel
+    /// attempts can then spend more than the budget before their failures are
+    /// counted.
+    async fn reserve(&self, key: &RateLimitKey) -> Result<RateLimitDecision> {
+        self.check(key).await
+    }
+
+    /// Give back a unit that [`Self::reserve`] held. The default does nothing.
+    async fn release(&self, key: &RateLimitKey) -> Result<()> {
+        let _ = key;
+        Ok(())
+    }
 }
