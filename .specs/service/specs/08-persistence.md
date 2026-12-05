@@ -75,7 +75,7 @@ Access patterns:
 | `revoke_family` / `revoke_all_user_sessions` / `revoke_user_sessions_by_kind` | strongly consistent `GetItem` of the user item's roster, `BatchWrite` deletes (unprocessed items retried), and roster `UpdateItem` conditioned on the deleted sessions still being the live ones there (for `revoke_user_sessions_by_kind`, removing only matching families and their live hashes); a failed condition, or a conflict with a transaction on the roster, starts again, bounded by `REVOCATION_MAX_ATTEMPTS`. `revoke_family` first finds the family's owner with a strongly consistent `Scan`, repeated once if it finds nothing |
 | `update_session_scopes` | one `UpdateItem` on `SESSION#<hash>` / `SESSION` setting `scopes`, conditioned on `attribute_exists(pk) AND family_id = :family_id AND scopes = :expected`; a `TransactionConflictException` (a refresh of the session committing) writes nothing and is retried with backoff, bounded by `OAUTH21_CAS_MAX_ATTEMPTS` |
 | `list_live_sessions` | strongly consistent `GetItem` of the user item's `families` roster, then `BatchGetItem` of the live generations; if any are missing, `TransactGetItems` of the user item and the missing ones, at most 99 at a time; GSI1 is never queried |
-| `count_by_status` | strongly consistent `GetItem` on `STATS#USERS` / `COUNTS`; a missing item reads as no users |
+| `count_by_status` | strongly consistent `GetItem` on `STATS#USERS` / `COUNTS`; a missing item reads as no users, and a bucket below zero or not a whole number reads as `0` with a warning (see the counters paragraph after `update_user`) |
 | `count_active_sessions` | paginated `Scan` filtered on `sk = SESSION`, counting the sessions that have not expired; the count is cached in the process for `internal_api.stats_cache_ttl` |
 | `list_users` | one `Scan` for each page, filtered on `sk = PROFILE`, with the page size as its `Limit` and the cursor (the previous page's `LastEvaluatedKey` as base64url JSON) as its `ExclusiveStartKey`. `Limit` counts items before the filter, so a page can be short or empty while `next_cursor` is set. The order is the table's scan order, not `created_at` |
 | `put_auth_transaction` | `PutItem` on `AUTH_TX#<tx_id>` / `AUTH_TX` conditioned on `attribute_not_exists(pk)`, numeric `expires_at` (decimal epoch seconds, nanosecond-exact) and `ttl` (whole epoch seconds, rounded up) |
@@ -308,6 +308,20 @@ external_id)`: with no guard item, `get_user_by_external_id` returns `None` for 
 identity and a subsequent `create_user` for the same pair writes a fresh guard rather than
 losing to the guard's `attribute_not_exists(pk)` condition. The deleted user's profile item
 itself is never removed — only its guard.
+
+The `STATS#USERS` / `COUNTS` counters arrived in 0.3.0 and count only the users whose create
+went through them. Nothing counts the users of an older table afterwards. A status change of
+such a user still adds -1 to its old bucket, which can take that bucket below zero, and it
+stays there: the `ADD` cannot be bounded, and a condition on the counter would cancel the
+user's whole status change. The adapter's own writes cannot cause this, because every
+counter adjustment commits or is cancelled with its user write, and the `version` condition
+makes a retried status change find the new status and adjust nothing. A user item written
+outside the adapter (a restore or an import) has the same effect as an old one.
+`count_by_status` reads a bucket below zero, or one that is not a whole number, as `0` and logs
+a warning (`counter_clamped = true`, with `bucket` and the `observed` value) rather than
+failing, so `GET /internal/stats` keeps answering. Such a table under-reports those buckets
+until the counters are recomputed from the `PROFILE` items, which needs a full scan while no
+user is written. The adapter has no step for that.
 
 ## PostgreSQL (`adapters/postgres`)
 
@@ -635,6 +649,7 @@ mirror it.
 
 - `count_active_sessions` on DynamoDB relies on a scan, cached for `internal_api.stats_cache_ttl`;
   at large table sizes a maintained counter item or a stream-fed aggregate may be needed. Not yet
-  addressed. (`count_by_status` reads the `STATS#USERS` counters. They count only users written
-  since the counters existed; a table from an earlier version needs a one-off backfill, which the
-  adapter does not provide.)
+  addressed. (`count_by_status` reads the `STATS#USERS` counters. They count only users created
+  since the counters existed, and a status change of an older user can take a bucket below zero,
+  which reads as `0`. A table from before 0.3.0 needs a one-off recount, which the adapter does
+  not provide.)

@@ -250,6 +250,64 @@ fn counter_adjustment(
     Ok(TransactWriteItem::builder().update(built).build())
 }
 
+/// Reads one bucket of the user-status counter item as a count.
+///
+/// A missing bucket is 0. A bucket below zero is clamped to 0 with one
+/// structured warning, as the Valkey adapter does with its session counter.
+/// It is reachable: a user written before the counters existed (before
+/// 0.3.0) was never counted, so their first status change adds -1 to a
+/// bucket that never held them (`counter_adjustment` cannot bound an `ADD`,
+/// and a condition on it would cancel the whole status change). A bucket
+/// that is not a whole number, or not a number at all, can only have been
+/// written by hand; it also reads as 0 with a warning. Failing the read
+/// instead would fail every `GET /internal/stats` for as long as the stored
+/// value stays put, which for a negative bucket can be for good.
+fn counter_bucket(status: &str, value: Option<&AttributeValue>) -> u64 {
+    let Some(value) = value else {
+        return 0;
+    };
+    let Ok(n) = value.as_n() else {
+        tracing::warn!(
+            counter_clamped = true,
+            bucket = status,
+            observed = ?value,
+            "user-status counter bucket is not a number; read as 0"
+        );
+        return 0;
+    };
+    match n.parse::<i128>() {
+        Ok(count) if count < 0 => {
+            tracing::warn!(
+                counter_clamped = true,
+                bucket = status,
+                observed = %n,
+                "user-status counter bucket is below zero; read as 0 (a status \
+                 change of a user the counters never counted, such as one \
+                 written before 0.3.0)"
+            );
+            0
+        }
+        Ok(count) => u64::try_from(count).unwrap_or_else(|_| {
+            tracing::warn!(
+                counter_clamped = true,
+                bucket = status,
+                observed = %n,
+                "user-status counter bucket is too large to be a count; read as 0"
+            );
+            0
+        }),
+        Err(_) => {
+            tracing::warn!(
+                counter_clamped = true,
+                bucket = status,
+                observed = %n,
+                "user-status counter bucket is not a whole number; read as 0"
+            );
+            0
+        }
+    }
+}
+
 /// Maximum number of read-modify-write attempts `update_user` makes against its
 /// version-conditional `PutItem` (`version = :read_version OR attribute_not_exists(version)`)
 /// before giving up: the initial attempt plus retries triggered by a
@@ -2024,10 +2082,16 @@ impl UserRepository for DynamoRepository {
     /// shipped) reads as all-zero rather than triggering a fallback scan: the
     /// fallback would reintroduce exactly the unbounded admin read this
     /// adapter removed, and the counters are maintained transactionally with
-    /// every write that changes a status going forward. Pre-existing rows
-    /// written before the counter item existed are reflected only after their
-    /// next write; deployments migrating an existing table should backfill
-    /// `STATS#USERS`/`COUNTS` once out of band.
+    /// every write that changes a status going forward. Users written before
+    /// the counter item existed (before 0.3.0) are never counted, not even
+    /// after a later write; correcting that needs a one-off recount out of
+    /// band, which this adapter does not provide.
+    ///
+    /// A bucket can be below zero: a status change of a user who was never
+    /// counted takes one from a bucket that never held them. Such a bucket,
+    /// or one that is not a whole number, reads as 0 with a warning (see
+    /// [`counter_bucket`]) instead of failing the read, which would fail
+    /// every stats request from then on.
     #[instrument(skip(self))]
     async fn count_by_status(&self) -> Result<HashMap<String, u64>> {
         let result = self
@@ -2047,13 +2111,7 @@ impl UserRepository for DynamoRepository {
         let mut counts: HashMap<String, u64> = HashMap::new();
         if let Some(item) = result.item {
             for status in ["active", "suspended", "deleted"] {
-                let value = match item.get(status).and_then(|v| v.as_n().ok()) {
-                    Some(n) => n.parse::<u64>().map_err(|e| Error::StoreError {
-                        detail: format!("counter attribute {status} is not a count: {e}"),
-                    })?,
-                    None => 0,
-                };
-                counts.insert(status.to_string(), value);
+                counts.insert(status.to_string(), counter_bucket(status, item.get(status)));
             }
             assert_eq!(
                 counts.len(),
@@ -4260,9 +4318,35 @@ mod retry_tests {
     // `retry_on_version_conflict` (update_user's retry driver)
     // -----------------------------------------------------------------------
 
-    use super::{retry_on_version_conflict, UPDATE_MAX_ATTEMPTS};
+    use super::{counter_bucket, retry_on_version_conflict, UPDATE_MAX_ATTEMPTS};
     use oidc_exchange_core::domain::{User, UserStatus};
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A counter bucket that is below zero (a status change of a user the
+    /// counters never counted) or not a whole number reads as 0, never as an
+    /// error that would fail every stats request.
+    #[test]
+    fn counter_bucket_clamps_negative_and_malformed_values_to_zero() {
+        let n = |s: &str| AttributeValue::N(s.to_string());
+        assert_eq!(counter_bucket("active", None), 0);
+        assert_eq!(counter_bucket("active", Some(&n("0"))), 0);
+        assert_eq!(counter_bucket("active", Some(&n("42"))), 42);
+        assert_eq!(
+            counter_bucket("active", Some(&n("18446744073709551615"))),
+            u64::MAX
+        );
+        assert_eq!(counter_bucket("active", Some(&n("-1"))), 0);
+        assert_eq!(counter_bucket("active", Some(&n("-3"))), 0);
+        assert_eq!(counter_bucket("active", Some(&n("2.5"))), 0);
+        assert_eq!(
+            counter_bucket("active", Some(&n("18446744073709551616"))),
+            0
+        );
+        assert_eq!(
+            counter_bucket("active", Some(&AttributeValue::S("3".to_string()))),
+            0
+        );
+    }
 
     /// Negative-space: when every attempt's version-conditioned write loses the race (the
     /// item's `version` "keeps changing" out from under it), `retry_on_version_conflict`
@@ -6055,6 +6139,246 @@ mod tests {
         assert_eq!(counts.get("deleted"), Some(&1));
 
         // Clean up
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    /// A user written before the counters existed (0.2.x) was never counted,
+    /// so the `-1` its first status change adds to its old bucket can take
+    /// that bucket below zero. The stats read must still answer — the
+    /// negative bucket reads as zero — instead of failing every
+    /// `GET /internal/stats` from then on.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn stats_counter_survives_status_changes_of_uncounted_users() {
+        let table_name = "oidc-exchange-test-stats-uncounted";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let repo = DynamoRepository::new(
+            client.clone(),
+            table_name.to_string(),
+            TEST_REUSE_RETENTION_SECS,
+        );
+
+        // Two users as a 0.2.x table holds them: a profile and its guard (the
+        // guard backfill has run), and no STATS#USERS/COUNTS item at all.
+        let now = Timestamp::now();
+        let mut legacy_ids = Vec::new();
+        for n in 0..2 {
+            let legacy = User {
+                id: format!("usr_uncounted_{n}"),
+                external_id: format!("google|uncounted_{n}"),
+                provider: "google".to_string(),
+                email: None,
+                display_name: None,
+                metadata: HashMap::new(),
+                claims: HashMap::new(),
+                status: UserStatus::Active,
+                version: INITIAL_USER_VERSION,
+                created_at: now,
+                updated_at: now,
+            };
+            for item in [
+                user_to_item(&legacy),
+                guard_to_item(&legacy.provider, &legacy.external_id, &legacy.id),
+            ] {
+                client
+                    .put_item()
+                    .table_name(table_name)
+                    .set_item(Some(item))
+                    .send()
+                    .await
+                    .expect("write a pre-counter user item");
+            }
+            legacy_ids.push(legacy.id);
+        }
+
+        let suspend = UserPatch {
+            email: None,
+            display_name: None,
+            metadata: None,
+            claims: None,
+            status: Some(UserStatus::Suspended),
+        };
+        repo.update_user(&legacy_ids[0], &suspend)
+            .await
+            .expect("suspend an uncounted user");
+        repo.delete_user(&legacy_ids[1])
+            .await
+            .expect("delete an uncounted user");
+
+        // The stored bucket really is negative: the writers are unchanged.
+        let raw = client
+            .get_item()
+            .table_name(table_name)
+            .key("pk", AttributeValue::S(STATS_COUNTER_PK.to_string()))
+            .key("sk", AttributeValue::S(STATS_COUNTER_SK.to_string()))
+            .consistent_read(true)
+            .send()
+            .await
+            .expect("read the counter item")
+            .item
+            .expect("the first status change creates the counter item");
+        assert_eq!(
+            raw.get("active")
+                .and_then(|v| v.as_n().ok())
+                .map(String::as_str),
+            Some("-2"),
+            "two uncounted actives left a bucket that never held them"
+        );
+
+        let counts = repo
+            .count_by_status()
+            .await
+            .expect("a negative bucket must not fail the stats read");
+        assert_eq!(
+            counts.get("active"),
+            Some(&0),
+            "a negative bucket reads as 0"
+        );
+        assert_eq!(counts.get("suspended"), Some(&1));
+        assert_eq!(counts.get("deleted"), Some(&1));
+
+        // A user created now is counted from the stored value, so the bucket
+        // stays below zero until enough creates pay the deficit back.
+        repo.create_user(&NewUser {
+            external_id: "google|counted_after".to_string(),
+            provider: "google".to_string(),
+            email: None,
+            display_name: None,
+        })
+        .await
+        .expect("create a counted user");
+        let counts = repo.count_by_status().await.expect("counts after a create");
+        assert_eq!(counts.get("active"), Some(&0), "-1 still reads as 0");
+
+        // Clean up
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    /// Without users from before the counters, the adapter's own writes keep
+    /// the counters equal to the users' statuses, also when sign-ups and
+    /// status changes overlap and are retried after a `TransactionConflict`
+    /// or a failed `version` condition.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn stats_counter_matches_statuses_after_overlapping_writes() {
+        let table_name = "oidc-exchange-test-stats-overlap";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let repo = DynamoRepository::new(
+            client.clone(),
+            table_name.to_string(),
+            TEST_REUSE_RETENTION_SECS,
+        );
+        let patch = |status: UserStatus| UserPatch {
+            email: None,
+            display_name: None,
+            metadata: None,
+            claims: None,
+            status: Some(status),
+        };
+
+        let created = futures::future::join_all((0..6).map(|n| {
+            let repo = &repo;
+            async move {
+                let new_user = NewUser {
+                    external_id: format!("google|overlap_{n}"),
+                    provider: "google".to_string(),
+                    email: None,
+                    display_name: None,
+                };
+                repo.create_user(&new_user).await
+            }
+        }))
+        .await;
+        let ids: Vec<String> = created
+            .into_iter()
+            .map(|r| r.expect("overlapping sign-ups all succeed").id)
+            .collect();
+
+        for round in 0..3 {
+            // Each user gets overlapping changes; some lose and are refused,
+            // and a third of them are also deleted in the last round.
+            let writes = ids.iter().enumerate().flat_map(|(n, id)| {
+                let mut targets = vec![
+                    UserStatus::Suspended,
+                    UserStatus::Active,
+                    UserStatus::Suspended,
+                ];
+                if round == 2 && n % 3 == 0 {
+                    targets.push(UserStatus::Deleted);
+                }
+                let repo = &repo;
+                targets.into_iter().map(move |target| async move {
+                    let change = patch(target);
+                    repo.update_user(id, &change).await
+                })
+            });
+            // Losing writes return `Conflict` or a refused transition; only
+            // the counters' agreement with what committed is checked.
+            let _ = futures::future::join_all(writes).await;
+        }
+
+        let mut expected: HashMap<&str, u64> = HashMap::new();
+        for id in &ids {
+            let user = repo
+                .get_user_by_id(id)
+                .await
+                .expect("read user")
+                .expect("user exists");
+            let bucket = match user.status {
+                UserStatus::Active => "active",
+                UserStatus::Suspended => "suspended",
+                UserStatus::Deleted => "deleted",
+            };
+            *expected.entry(bucket).or_insert(0) += 1;
+        }
+        let counts = repo.count_by_status().await.expect("count_by_status");
+        for bucket in ["active", "suspended", "deleted"] {
+            assert_eq!(
+                counts.get(bucket).copied().unwrap_or(0),
+                expected.get(bucket).copied().unwrap_or(0),
+                "bucket {bucket}: counters {counts:?}, statuses {expected:?}"
+            );
+        }
+
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    /// A bucket that is not a whole number (written by hand, say) reads as 0
+    /// rather than failing the stats read.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn stats_counter_reads_a_malformed_bucket_as_zero() {
+        let table_name = "oidc-exchange-test-stats-malformed";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let repo = DynamoRepository::new(
+            client.clone(),
+            table_name.to_string(),
+            TEST_REUSE_RETENTION_SECS,
+        );
+
+        client
+            .put_item()
+            .table_name(table_name)
+            .item("pk", AttributeValue::S(STATS_COUNTER_PK.to_string()))
+            .item("sk", AttributeValue::S(STATS_COUNTER_SK.to_string()))
+            .item("active", AttributeValue::N("2.5".to_string()))
+            .item("suspended", AttributeValue::S("3".to_string()))
+            .item("deleted", AttributeValue::N("4".to_string()))
+            .send()
+            .await
+            .expect("write a hand-edited counter item");
+
+        let counts = repo
+            .count_by_status()
+            .await
+            .expect("a malformed bucket must not fail the stats read");
+        assert_eq!(counts.get("active"), Some(&0));
+        assert_eq!(counts.get("suspended"), Some(&0));
+        assert_eq!(counts.get("deleted"), Some(&4));
+
         let _ = client.delete_table().table_name(table_name).send().await;
     }
 
