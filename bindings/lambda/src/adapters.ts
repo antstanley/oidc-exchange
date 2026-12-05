@@ -4,21 +4,35 @@ import type { HttpRequest, HeaderEntry } from "@oidc-exchange/node";
 export class BodyTooLargeError extends Error {}
 export type NormalisedRequest = HttpRequest;
 
+// An event sent by hand can be anything, including null, so every check first makes sure that it
+// reads fields of an object.
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
 export function isApiGatewayV1(event: unknown): event is APIGatewayProxyEvent {
-  const e = event as Record<string, unknown>;
-  return typeof e.httpMethod === "string" && typeof e.resource === "string" && !("version" in e);
+  return (
+    isObject(event) &&
+    typeof event.httpMethod === "string" &&
+    typeof event.resource === "string" &&
+    !("version" in event)
+  );
 }
 export function isApiGatewayV2(event: unknown): event is APIGatewayProxyEventV2 {
-  const e = event as Record<string, unknown>;
-  return e.version === "2.0" && typeof e.requestContext === "object";
+  return isObject(event) && event.version === "2.0" && typeof event.requestContext === "object";
 }
 export function isAlbEvent(event: unknown): event is ALBEvent {
-  const e = event as Record<string, unknown>;
   return (
-    typeof e.httpMethod === "string" &&
-    typeof e.requestContext === "object" &&
-    (e.requestContext as Record<string, unknown>).elb !== undefined
+    isObject(event) &&
+    typeof event.httpMethod === "string" &&
+    isObject(event.requestContext) &&
+    event.requestContext.elb !== undefined
   );
+}
+
+// An empty multi-value map holds nothing, so the single-value map is read instead.
+function hasEntries<T>(map: Record<string, T> | null | undefined): map is Record<string, T> {
+  return isObject(map) && Object.keys(map).length > 0;
 }
 
 export function fromApiGatewayV1(
@@ -86,12 +100,13 @@ function flattenHeaders(
   multi?: Record<string, string[] | undefined> | null,
 ): HeaderEntry[] {
   const headers: HeaderEntry[] = [];
-  if (multi)
+  if (hasEntries(multi)) {
     for (const [name, values] of Object.entries(multi))
-      for (const value of values ?? []) headers.push({ name, value });
-  else if (single)
+      for (const value of values ?? []) if (value != null) headers.push({ name, value });
+  } else if (single) {
     for (const [name, value] of Object.entries(single))
-      if (value !== undefined) headers.push({ name, value });
+      if (value != null) headers.push({ name, value });
+  }
   return headers;
 }
 
@@ -110,12 +125,14 @@ function joinQuery(
   encode: (text: string) => string,
 ): Buffer | undefined {
   const pairs: string[] = [];
-  if (multi)
+  if (hasEntries(multi)) {
     for (const [name, values] of Object.entries(multi))
-      for (const value of values ?? []) pairs.push(`${encode(name)}=${encode(value)}`);
-  else if (single)
+      for (const value of values ?? [])
+        if (value != null) pairs.push(`${encode(name)}=${encode(value)}`);
+  } else if (single) {
     for (const [name, value] of Object.entries(single))
       if (value != null) pairs.push(`${encode(name)}=${encode(value)}`);
+  }
   return pairs.length ? Buffer.from(pairs.join("&")) : undefined;
 }
 
