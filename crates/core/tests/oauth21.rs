@@ -1718,9 +1718,8 @@ async fn deleting_a_user_cancels_unredeemed_codes() {
 }
 
 /// A suspension that could not cancel the codes reports the error and has
-/// still suspended the user and revoked the stored sessions. Repeating it does
-/// nothing, because the status no longer changes. Revoking the user's sessions
-/// finishes it.
+/// still suspended the user and revoked the stored sessions. Repeating it
+/// cancels the code that was left.
 #[tokio::test]
 async fn a_suspension_that_cannot_cancel_codes_still_revokes_the_sessions() {
     let h = Harness::new(config());
@@ -2713,7 +2712,8 @@ async fn a_repeated_suspension_finishes_one_that_stopped_halfway() {
 
 /// A client refreshes, with rotation, while a suspension stops halfway and the
 /// operator sends it again. Once the second suspension has answered `200`, no
-/// session is left, whichever order their store calls come in.
+/// session is left and the refresh returns no tokens, whichever order their
+/// store calls come in.
 #[tokio::test]
 async fn no_order_lets_a_refresh_outlive_a_repeated_suspension() {
     let config = config();
@@ -2729,14 +2729,25 @@ async fn no_order_lets_a_refresh_outlive_a_repeated_suspension() {
             let token = replaced_token(&h, &["mcp:read"], 0).await;
             let user_id = only_user_id(&h).await;
 
-            let refresh = refresh_as_client(&h, &token);
+            let answered = Cell::new(false);
+            let refresh = async {
+                let result = refresh_as_client(&h, &token).await;
+                (result, answered.get())
+            };
             let suspensions = async {
                 suspend_halfway(&h, &user_id, halfway).await;
-                set_status(&h, &user_id, UserStatus::Suspended).await
+                let repeated = set_status(&h, &user_id, UserStatus::Suspended).await;
+                answered.set(true);
+                repeated
             };
-            let (refresh, repeated, _) = interleave(&h, &mut order, refresh, suspensions).await;
+            let ((refresh, was_answered), repeated, _) =
+                interleave(&h, &mut order, refresh, suspensions).await;
 
             let case = format!("{halfway:?}, {order:?}");
+            assert!(
+                refresh.is_err() || !was_answered,
+                "{case}: returned tokens after the suspension was answered"
+            );
             repeated.unwrap_or_else(|e| panic!("{case}: {e:?}"));
             let sessions = h.repo.get_all_sessions().await;
             assert!(
@@ -2758,7 +2769,8 @@ async fn no_order_lets_a_refresh_outlive_a_repeated_suspension() {
     }
 }
 
-/// The same for a client that redeems its code meanwhile.
+/// The same for a client that redeems its code meanwhile: it gets no tokens
+/// once the second suspension has answered.
 #[tokio::test]
 async fn no_order_lets_a_redemption_outlive_a_repeated_suspension() {
     let config = config();
@@ -2774,17 +2786,28 @@ async fn no_order_lets_a_redemption_outlive_a_repeated_suspension() {
             let (code, _) = issued_code(&h, &["mcp:read"]).await;
             let user_id = only_user_id(&h).await;
 
-            let redemption = h
-                .service
-                .oauth_exchange_code(exchange_request(&code, VERIFIER));
+            let answered = Cell::new(false);
+            let redemption = async {
+                let result = h
+                    .service
+                    .oauth_exchange_code(exchange_request(&code, VERIFIER))
+                    .await;
+                (result, answered.get())
+            };
             let suspensions = async {
                 suspend_halfway(&h, &user_id, halfway).await;
-                set_status(&h, &user_id, UserStatus::Suspended).await
+                let repeated = set_status(&h, &user_id, UserStatus::Suspended).await;
+                answered.set(true);
+                repeated
             };
-            let (redemption, repeated, _) =
+            let ((redemption, was_answered), repeated, _) =
                 interleave(&h, &mut order, redemption, suspensions).await;
 
             let case = format!("{halfway:?}, {order:?}");
+            assert!(
+                redemption.is_err() || !was_answered,
+                "{case}: returned tokens after the suspension was answered"
+            );
             repeated.unwrap_or_else(|e| panic!("{case}: {e:?}"));
             let sessions = h.repo.get_all_sessions().await;
             assert!(

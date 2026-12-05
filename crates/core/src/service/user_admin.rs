@@ -487,7 +487,8 @@ impl AppService {
         );
         if suspends_or_deletes {
             // Codes first (see `cancel_authorization_codes`). If that fails,
-            // still revoke the sessions: repeating the request would not.
+            // still revoke the sessions: a repeated deletion is refused, so
+            // it would not.
             let cancelled = self.cancel_authorization_codes(user_id, None).await;
             self.session_repo.revoke_all_user_sessions(user_id).await?;
             cancelled?;

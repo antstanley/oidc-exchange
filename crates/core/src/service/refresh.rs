@@ -646,9 +646,9 @@ impl AppService {
         // rotation, the swap fails if the session has ended; this flow writes
         // nothing.
         //
-        // The session alone would miss a suspension that repeats an earlier one:
-        // it is answered with success and revokes nothing, and the earlier one
-        // may not have revoked the sessions yet. The user alone would miss a
+        // The session alone would miss a suspension that has written the status
+        // and has not revoked the sessions, because it failed there or is still
+        // running, and that nobody has repeated yet. The user alone would miss a
         // sign-out, or a suspension that is already over. The session is read
         // last: one that has ended never comes back, so if it is there, it was
         // also there when the user was read.
