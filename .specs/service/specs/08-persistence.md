@@ -67,8 +67,8 @@ Access patterns:
 | `get_session_by_refresh_token` | `GetItem` on `SESSION#<hash>` |
 | `resolve_refresh_token` | strongly consistent `GetItem` on `SESSION#<hash>`; if it is not there, `TransactGetItems` of `SESSION#<hash>` and `RETIRED#<hash>`, and if the second is there, another one that adds `SESSION#<successor_hash>` (below) |
 | `revoke_session` | strongly consistent `GetItem` on `SESSION#<hash>`, then one `TransactWriteItems`: conditioned delete of the session and roster update |
-| `store_refresh_token` | one `TransactWriteItems`: conditioned put of the session and roster update; in about 1 of 8 calls, and when the roster is full, a pruning of the roster first (below) |
-| `rotate_refresh_token` | in about 1 of 8 calls, and when the roster is full, a pruning of the roster first (below); then one `TransactWriteItems`: conditioned delete of the live session (`attribute_exists(pk)` and `scopes` matching `replacement.scopes`), put of the retirement item, conditioned put of the replacement, and roster update conditioned on the roster's `sessions` set still equalling the strongly consistent read the new set was computed from (a failure of that condition alone writes nothing and re-reads, bounded by `ROSTER_CAS_ATTEMPTS`, so a session of another family stored or revoked for the same user in between is never dropped from or resurrected in the roster); a `TransactionConflict` cancellation on any statement (another in-flight write on one of the items, e.g. a second family of the same user rotating at the same instant) likewise writes nothing and is retried with backoff inside the same bound instead of surfacing as a store error |
+| `store_refresh_token` | one `TransactWriteItems`: conditioned put of the session and roster update; in about 1 of 8 calls, and when the roster is full, a pruning of the roster first (below). A `TransactionConflict` cancellation (another write to the user's roster in progress) writes nothing and is retried with backoff, bounded by `ROSTER_CAS_ATTEMPTS`, because the caller may already have used up a single-use code or assertion |
+| `rotate_refresh_token` | in about 1 of 8 calls, and when the roster is full, a pruning of the roster first (below); then one `TransactWriteItems`: conditioned delete of the live session (`attribute_exists(pk)` and `scopes` matching `replacement.scopes`), put of the retirement item, conditioned put of the replacement, and roster update conditioned on the roster's `sessions` set still equalling the strongly consistent read the new set was computed from (a failure of that condition alone writes nothing and re-reads, bounded by `ROSTER_CAS_ATTEMPTS`, so a session of another family stored or revoked for the same user in between is never dropped from or resurrected in the roster); a `TransactionConflict` cancellation on any statement (another in-flight write on one of the items, e.g. a second family of the same user rotating at the same instant) likewise writes nothing and is retried with backoff inside the same bound instead of surfacing as a store error. The retirement item's `retired_at` is taken on each attempt just before its transaction, after any pruning and backoff, because the grace period runs from it. A roster that does not name the live session while a second read still finds the session is read again once after a backoff, since separate reads can catch another transaction half-committed; only a second such read is a store error |
 | `revoke_family` / `revoke_all_user_sessions` / `revoke_user_sessions_by_kind` | strongly consistent `GetItem` of the user item's roster, `BatchWrite` deletes (unprocessed items retried), and roster `UpdateItem` conditioned on the deleted sessions still being the live ones there (for `revoke_user_sessions_by_kind`, removing only matching families and their live hashes); a failed condition, or a conflict with a transaction on the roster, starts again, bounded by `REVOCATION_MAX_ATTEMPTS`. `revoke_family` first finds the family's owner with a strongly consistent `Scan`, repeated once if it finds nothing |
 | `update_session_scopes` | one `UpdateItem` on `SESSION#<hash>` / `SESSION` setting `scopes`, conditioned on `attribute_exists(pk) AND family_id = :family_id AND scopes = :expected` |
 | `list_live_sessions` | strongly consistent `GetItem` of the user item's `families` roster, then `BatchGetItem` of the live generations; if any are missing, `TransactGetItems` of the user item and the missing ones, at most 99 at a time; GSI1 is never queried |
@@ -255,7 +255,9 @@ item (`EXT#<provider>#<external_id>` / `UNIQUE`, attribute `user_id`) — each c
 `attribute_not_exists(pk)`, making `(provider, external_id)` unique at write time. A
 `TransactionCanceledException` whose cancellation reasons include `ConditionalCheckFailed`
 means the guard already existed (a racing duplicate `create_user`) and is mapped to
-`Error::Conflict`; any other transaction failure (e.g. a missing table, throttling) maps to
+`Error::Conflict`. A `TransactionConflict` cancellation (another sign-up or status change writing the
+`STATS#USERS` counters at that moment) writes nothing and is retried with backoff, up to
+`UPDATE_MAX_ATTEMPTS`; any other transaction failure (e.g. a missing table, throttling) maps to
 `Error::StoreError`. Guard items for users written before this invariant existed are backfilled
 by `DynamoRepository::backfill_uniqueness_guards`, a one-off, idempotent migration step (each
 write conditioned on `attribute_not_exists(pk)`, so re-running after a partial failure is safe).
@@ -270,7 +272,8 @@ write; a `ConditionalCheckFailedException` means a concurrent writer already adv
 item's `version`, and the read-modify-write is retried against the fresh value up to
 `UPDATE_MAX_ATTEMPTS` before erroring with `Conflict` — a lost update cannot silently revert a
 concurrent status change. DynamoDB can also refuse a write because another transaction on the same
-item is in progress (`TransactionConflict`, which writes nothing); that is retried in the same way.
+item is in progress (`TransactionConflict`, which writes nothing); that is retried in the same way,
+after a backoff so that the other write can commit.
 Each attempt checks the status again (`UserStatus::transition_to`), as in the other stores, so a
 status change that loses to a deletion is refused.
 
@@ -534,7 +537,7 @@ each is one round trip everywhere. `single_use_exists` is a strongly consistent 
 
 | Adapter | Layout | `put_single_use` | `take_single_use` |
 |---|---|---|---|
-| DynamoDB | `pk = SINGLEUSE#<key>`, `sk = SINGLEUSE`, numeric `ttl` | `PutItem` conditioned on `attribute_not_exists(pk) OR expires_at < :now` | `DeleteItem` with `ReturnValues=ALL_OLD`, `expires_at` checked on the returned item |
+| DynamoDB | `pk = SINGLEUSE#<key>`, `sk = SINGLEUSE`, `expires_at` in epoch seconds to the nanosecond (whole seconds in records written by earlier versions), numeric `ttl` rounded up | `PutItem` conditioned on `attribute_not_exists(pk) OR expires_at <= :now` | `DeleteItem` with `ReturnValues=ALL_OLD`, live if the returned item's `expires_at > now` |
 | Postgres / SQLite | `single_use(key PRIMARY KEY, expires_at)` | `INSERT … ON CONFLICT (key) DO UPDATE … WHERE single_use.expires_at < now()`, rows affected reports the result | `DELETE … WHERE key = $1 AND expires_at > now() RETURNING 1` |
 | Valkey | `{prefix}single_use:{key}` | `SET … NX EX <ttl>` | `GETDEL` |
 | LMDB | `single_use` named DB | one write txn: read, treat an expired value as absent, write | one write txn: read, delete, report whether the value was live |

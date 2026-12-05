@@ -444,30 +444,36 @@ pub fn single_use_to_item(key: &str, expires_at: Timestamp) -> HashMap<String, A
         "sk".to_string(),
         AttributeValue::S(SINGLE_USE_SK.to_string()),
     );
+    // To the nanosecond, so that the claim's condition and the reads compare
+    // the same instant. `ttl` is rounded up, so DynamoDB never removes the
+    // record before it has expired.
     item.insert(
         "expires_at".to_string(),
-        AttributeValue::N(expires_at.as_second().to_string()),
+        epoch_precise_attribute(expires_at),
     );
-    item.insert(
-        "ttl".to_string(),
-        AttributeValue::N(expires_at.as_second().to_string()),
-    );
+    item.insert("ttl".to_string(), epoch_ttl_attribute(expires_at));
     item
 }
 
 /// Reads back the numeric `expires_at` (epoch seconds) from a returned single-use item,
 /// re-validating stored data rather than trusting it (dev-guidelines §Store read).
 pub fn item_single_use_expiry(item: &HashMap<String, AttributeValue>) -> Result<Timestamp> {
-    let epoch = item
+    let raw = item
         .get("expires_at")
         .and_then(|v| v.as_n().ok())
         .ok_or_else(|| Error::StoreError {
             detail: "missing or invalid attribute: expires_at".to_string(),
-        })?
-        .parse::<i64>()
-        .map_err(|e| Error::StoreError {
-            detail: format!("invalid expires_at epoch seconds: {e}"),
         })?;
+    // Records written by earlier versions hold whole epoch seconds, later ones
+    // the precise form of `epoch_precise_attribute`.
+    if raw.contains('.') {
+        return parse_epoch_precise(raw).ok_or_else(|| Error::StoreError {
+            detail: format!("invalid expires_at epoch: {raw}"),
+        });
+    }
+    let epoch = raw.parse::<i64>().map_err(|e| Error::StoreError {
+        detail: format!("invalid expires_at epoch seconds: {e}"),
+    })?;
 
     Timestamp::from_second(epoch)
         .ok()
@@ -1849,12 +1855,12 @@ mod tests {
 
         let restored = item_single_use_expiry(&item).expect("expiry parses back");
         assert_eq!(
-            restored.as_second(),
-            expires_at.as_second(),
-            "the stored expiry must round-trip at epoch-second precision"
+            restored, expires_at,
+            "the stored expiry must round-trip to the nanosecond"
         );
 
-        // The ttl attribute (DynamoDB native expiry) carries the same instant.
+        // The ttl attribute (DynamoDB native expiry) is the same instant, rounded
+        // up to a whole second.
         let ttl: i64 = item
             .get("ttl")
             .unwrap()
@@ -1862,7 +1868,21 @@ mod tests {
             .unwrap()
             .parse()
             .expect("ttl is numeric");
-        assert_eq!(ttl, expires_at.as_second());
+        let whole = expires_at.subsec_nanosecond() == 0;
+        assert_eq!(ttl, expires_at.as_second() + i64::from(!whole));
+
+        // A record written before the expiry was stored precisely still reads.
+        let mut legacy = item.clone();
+        legacy.insert(
+            "expires_at".to_string(),
+            AttributeValue::N(expires_at.as_second().to_string()),
+        );
+        assert_eq!(
+            item_single_use_expiry(&legacy)
+                .expect("whole seconds")
+                .as_second(),
+            expires_at.as_second()
+        );
     }
 
     /// Negative-space: a missing or malformed `expires_at` must be a typed StoreError,

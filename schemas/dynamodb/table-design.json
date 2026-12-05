@@ -39,7 +39,7 @@
     },
     "store_refresh_token": {
       "operation": "TransactWriteItems (Put + Update)",
-      "description": "Put of the session, conditioned on attribute_not_exists(pk), and Update of the user roster (pk USER#<user_id>, sk USER), which adds the session to sessions and its family to families. See prune_session_roster for what comes first in about 1 of 8 calls."
+      "description": "Put of the session, conditioned on attribute_not_exists(pk), and Update of the user roster (pk USER#<user_id>, sk USER), which adds the session to sessions and its family to families. See prune_session_roster for what comes first in about 1 of 8 calls. A TransactionConflict cancellation writes nothing and is retried with backoff, at most ROSTER_CAS_ATTEMPTS times in all."
     },
     "prune_session_roster": {
       "operation": "GetItem (consistent) + TransactGetItems + BatchWrite (delete, only if expired items are left) + UpdateItem (conditioned, only if something has ended)",
@@ -59,7 +59,7 @@
     },
     "update_session_scopes": {
       "operation": "UpdateItem (conditioned)",
-      "description": "SET scopes = :new on the live session item, conditioned on attribute_exists(pk) AND family_id = :family_id AND scopes = :expected (with OR attribute_not_exists(scopes) admitted on the last term only when the expected list is empty). A ConditionalCheckFailedException maps to Ok(false) and writes nothing; the user roster is untouched.",
+      "description": "SET scopes = :new on the live session item, conditioned on attribute_exists(pk) AND family_id = :family_id AND scopes = :expected (with OR attribute_not_exists(scopes) admitted on the last term only when the expected list is empty). A ConditionalCheckFailedException maps to Ok(false) and writes nothing; a TransactionConflictException (a refresh of the session committing) is retried with backoff, at most OAUTH21_CAS_MAX_ATTEMPTS times; the user roster is untouched.",
       "pk": "SESSION#<refresh_token_hash>",
       "sk": "SESSION"
     },
@@ -69,7 +69,7 @@
     },
     "put_single_use": {
       "operation": "PutItem (conditioned)",
-      "description": "One conditional PutItem is the whole claim: it succeeds only when attribute_not_exists(pk) OR expires_at < :now, so exactly one of N racing claims wins and an expired record's key is reusable without any sweep having run. A ConditionalCheckFailedException maps to Ok(false), not an error.",
+      "description": "One conditional PutItem is the whole claim: it succeeds only when attribute_not_exists(pk) OR expires_at <= :now (expires_at in epoch seconds to the nanosecond, ttl rounded up), so exactly one of N racing claims wins and an expired record's key is reusable without any sweep having run. A ConditionalCheckFailedException maps to Ok(false), not an error.",
       "pk": "SINGLEUSE#<namespaced digest>",
       "sk": "SINGLEUSE"
     },
