@@ -603,6 +603,19 @@ impl DynamoRepository {
     /// nothing left to find it; the roster cannot disagree with the items
     /// because every session write maintains it transactionally.
     async fn get_user_roster(&self, user_id: &str) -> Result<UserRoster> {
+        Ok(self.get_user_roster_as_stored(user_id).await?.0)
+    }
+
+    /// [`Self::get_user_roster`], plus the `families` attribute exactly as it
+    /// is stored (`None` if the item has none). A condition that the roster's
+    /// families are unchanged compares this value: rebuilding it from the
+    /// parsed roster would add the `session_kind` that a family stored before
+    /// that attribute existed does not have, and the comparison would never
+    /// succeed.
+    async fn get_user_roster_as_stored(
+        &self,
+        user_id: &str,
+    ) -> Result<(UserRoster, Option<AttributeValue>)> {
         let result = self
             .client
             .get_item()
@@ -615,8 +628,11 @@ impl DynamoRepository {
             .map_err(Self::store_err)?;
 
         match result.item {
-            Some(item) => UserRoster::from_item(&item),
-            None => Ok(UserRoster::default()),
+            Some(mut item) => {
+                let roster = UserRoster::from_item(&item)?;
+                Ok((roster, item.remove("families")))
+            }
+            None => Ok((UserRoster::default(), None)),
         }
     }
 
@@ -1478,8 +1494,9 @@ impl DynamoRepository {
 
     /// Send the update with which a revocation drops what it has deleted from
     /// the roster, or a pruning what has ended. Its condition is that the
-    /// roster still names the same live sessions, and `false` means that it
-    /// does not: a session was refreshed or stored since the roster was read.
+    /// roster still names the same live sessions (and, for
+    /// `revoke_all_user_sessions`, the same families), and `false` means that
+    /// it does not: a session was refreshed or stored since the roster was read.
     /// DynamoDB also refuses the update while a transaction writes to the
     /// roster, for example a refused sign-in that removes its own session.
     ///
@@ -3000,7 +3017,7 @@ impl SessionRepository for DynamoRepository {
         let mut counted: HashSet<String> = HashSet::new();
 
         for _attempt in 1..=REVOCATION_MAX_ATTEMPTS {
-            let roster = self.get_user_roster(user_id).await?;
+            let (roster, stored_families) = self.get_user_roster_as_stored(user_id).await?;
             if roster.sessions.is_empty() && roster.families.is_empty() {
                 // Nothing to revoke; also the post-clear steady state, so a
                 // repeated call is a cheap no-op.
@@ -3066,8 +3083,17 @@ impl SessionRepository for DynamoRepository {
                 self.batch_write_with_retry(requests).await?;
             }
 
-            // Every sign-in and every refresh changes `sessions`, so comparing
-            // that set is enough.
+            // The roster is cleared only if both `sessions` and `families` are
+            // still what was read, so it names nothing that was not deleted.
+            // `sessions` alone is not enough: a sign-in, a refresh of that
+            // session and its sign-out can together put `sessions` back as it
+            // was, while `families` has gained a family whose retirement
+            // record was not deleted. Clearing it then would leave that record
+            // where no revocation finds it until its TTL.
+            //
+            // `families` is compared with the map as it was read, which
+            // DynamoDB compares by value: the order of map keys and of set
+            // members does not matter.
             //
             // `families` is reset to an empty map rather than removed: the
             // nested `SET families.#f = …` that `store_refresh_token` and a
@@ -3083,13 +3109,26 @@ impl SessionRepository for DynamoRepository {
                 .expression_attribute_names("#s", "sessions")
                 .expression_attribute_values(":empty", AttributeValue::M(HashMap::new()));
             // DynamoDB stores no empty set.
-            let clear = if roster.sessions.is_empty() {
-                clear.condition_expression("attribute_exists(pk) AND attribute_not_exists(#s)")
+            let (sessions_condition, clear) = if roster.sessions.is_empty() {
+                ("attribute_exists(pk) AND attribute_not_exists(#s)", clear)
             } else {
-                clear
-                    .condition_expression("#s = :deleted")
-                    .expression_attribute_values(":deleted", AttributeValue::Ss(roster.sessions))
+                (
+                    "#s = :deleted",
+                    clear.expression_attribute_values(
+                        ":deleted",
+                        AttributeValue::Ss(roster.sessions),
+                    ),
+                )
             };
+            let (families_condition, clear) = match stored_families {
+                Some(families) => (
+                    "families = :read_families",
+                    clear.expression_attribute_values(":read_families", families),
+                ),
+                None => ("attribute_not_exists(families)", clear),
+            };
+            let clear = clear
+                .condition_expression(format!("{sessions_condition} AND {families_condition}"));
             if Self::clear_roster(clear).await? {
                 return Ok(counted.len() as u64);
             }
@@ -8380,6 +8419,243 @@ mod tests {
                 .await
                 .expect("read")
                 .is_none());
+        }
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
+    /// Whether the retirement record of `hash` is stored, read consistently.
+    async fn retired_item_exists(
+        client: &aws_sdk_dynamodb::Client,
+        table: &str,
+        hash: &str,
+    ) -> bool {
+        client
+            .get_item()
+            .table_name(table)
+            .key("pk", DynamoRepository::retired_pk(hash))
+            .key("sk", AttributeValue::S(RETIRED_SK.to_string()))
+            .consistent_read(true)
+            .send()
+            .await
+            .expect("read retirement record")
+            .item
+            .is_some()
+    }
+
+    /// Between the roster read of `revoke_all_user_sessions` and its clear, a
+    /// sign-in (H2), a refresh of it (H2 -> H3) and its sign-out (H3) put
+    /// `sessions` back as it was read, while `families` gains a family with no
+    /// live session and the retirement record of H2. The clear must fail its
+    /// condition and the call start again, or the record is left where no
+    /// revocation finds it until its TTL. `initially_live` chooses whether
+    /// `sessions` names a session when it is read, or is absent.
+    async fn revoke_all_while_a_session_comes_and_goes(table: &'static str, initially_live: bool) {
+        let client = create_test_client().await;
+        create_test_table(&client, table).await;
+        let user = "usr_revoke_all_comes_and_goes";
+        seed_fixture_users(&client, table, &[user]).await;
+        let first = session_contract::family_chain("dynamo:revoke-all-aba", 0, user);
+        let second = session_contract::family_chain("dynamo:revoke-all-aba", 1, user);
+
+        let plain =
+            DynamoRepository::new(client.clone(), table.to_string(), TEST_REUSE_RETENTION_SECS);
+        plain.store_refresh_token(&first.gen0).await.expect("store");
+        if !initially_live {
+            // The first family keeps only the retirement record of gen0.
+            assert!(plain
+                .rotate_refresh_token(first.gen0.refresh_token_hash.expose(), &first.gen1)
+                .await
+                .expect("refresh"));
+            assert!(plain
+                .revoke_session(&first.gen1.refresh_token_hash)
+                .await
+                .expect("sign out"));
+        }
+        let read = plain.get_user_roster(user).await.expect("roster");
+        assert_eq!(read.sessions.is_empty(), !initially_live);
+        assert_eq!(read.families.len(), 1);
+
+        let clears = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&clears);
+        let (h2, h3) = (second.gen0.clone(), second.gen1.clone());
+        let repo = repo_with_hook(table, move |operation, earlier| {
+            if operation != "UpdateItem" {
+                return;
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+            if earlier == 0 {
+                let (h2, h3, sessions) = (h2.clone(), h3.clone(), read.sessions.clone());
+                run_on_table(table, move |repo| async move {
+                    repo.store_refresh_token(&h2).await.expect("sign in");
+                    assert!(repo
+                        .rotate_refresh_token(h2.refresh_token_hash.expose(), &h3)
+                        .await
+                        .expect("refresh"));
+                    assert!(repo
+                        .revoke_session(&h3.refresh_token_hash)
+                        .await
+                        .expect("sign out"));
+                    let now = repo.get_user_roster(user).await.expect("roster");
+                    assert_eq!(now.sessions, sessions, "`sessions` is as it was read");
+                    assert_eq!(now.families.len(), 2, "`families` is not");
+                });
+            }
+        })
+        .await;
+
+        let revoked = repo
+            .revoke_all_user_sessions(user)
+            .await
+            .expect("revoke all");
+
+        assert_eq!(
+            clears.load(Ordering::SeqCst),
+            2,
+            "`families` changed after the roster was read, so the first clear must fail \
+             its condition and the call start again"
+        );
+        assert!(
+            !retired_item_exists(&client, table, second.gen0.refresh_token_hash.expose()).await,
+            "the retirement record of H2 must not outlive the revocation"
+        );
+        assert_eq!(
+            repo.resolve_refresh_token(second.gen0.refresh_token_hash.expose())
+                .await
+                .expect("resolve H2"),
+            RefreshResolution::Unknown
+        );
+        assert_eq!(
+            repo.get_user_roster(user).await.expect("roster"),
+            UserRoster::default()
+        );
+        assert_eq!(
+            revoked,
+            u64::from(initially_live),
+            "only the first family had a live session"
+        );
+
+        let _ = client.delete_table().table_name(table).send().await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn revoke_all_user_sessions_notices_a_family_that_came_and_went() {
+        revoke_all_while_a_session_comes_and_goes(
+            "oidc-exchange-test-dynamo-revoke-all-came-and-went",
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn revoke_all_user_sessions_notices_a_family_that_came_and_went_with_no_sessions() {
+        revoke_all_while_a_session_comes_and_goes(
+            "oidc-exchange-test-dynamo-revoke-all-came-and-went-none",
+            false,
+        )
+        .await;
+    }
+
+    /// With nothing in between, `revoke_all_user_sessions` clears a roster of
+    /// several families on its first try, a family stored before
+    /// `session_kind` existed included: the condition compares `families` as
+    /// stored, not as parsed.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn revoke_all_user_sessions_clears_several_families_at_once() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-revoke-all-families";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let user = "usr_revoke_all_families";
+        seed_fixture_users(&client, TABLE, &[user]).await;
+        let plain =
+            DynamoRepository::new(client.clone(), TABLE.to_string(), TEST_REUSE_RETENTION_SECS);
+        let chain =
+            |index| session_contract::family_chain("dynamo:revoke-all-families", index, user);
+        let (refreshed, fresh, legacy, ended) = (chain(0), chain(1), chain(2), chain(3));
+        let oauth = session_contract::as_oauth_client(chain(4).gen0, &[]);
+
+        for session in [
+            &refreshed.gen0,
+            &fresh.gen0,
+            &legacy.gen0,
+            &ended.gen0,
+            &oauth,
+        ] {
+            plain.store_refresh_token(session).await.expect("store");
+        }
+        for family in [&refreshed, &ended] {
+            assert!(plain
+                .rotate_refresh_token(family.gen0.refresh_token_hash.expose(), &family.gen1)
+                .await
+                .expect("refresh"));
+        }
+        assert!(plain
+            .revoke_session(&ended.gen1.refresh_token_hash)
+            .await
+            .expect("sign out"));
+        client
+            .update_item()
+            .table_name(TABLE)
+            .key("pk", AttributeValue::S(format!("USER#{user}")))
+            .key("sk", DynamoRepository::user_sk())
+            .update_expression("REMOVE families.#f.session_kind")
+            .expression_attribute_names("#f", legacy.family_id.as_str())
+            .send()
+            .await
+            .expect("strip roster kind");
+        let (_, stored) = plain.get_user_roster_as_stored(user).await.expect("roster");
+        let stored = stored.expect("families");
+        let entries = stored.as_m().expect("map");
+        assert_eq!(entries.len(), 5);
+        assert!(!entries[&legacy.family_id]
+            .as_m()
+            .expect("entry")
+            .contains_key("session_kind"));
+
+        let clears = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&clears);
+        let repo = repo_with_hook(TABLE, move |operation, _| {
+            if operation == "UpdateItem" {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .await;
+
+        assert_eq!(
+            repo.revoke_all_user_sessions(user)
+                .await
+                .expect("revoke all"),
+            4,
+            "one session for each family with a live one"
+        );
+        assert_eq!(
+            clears.load(Ordering::SeqCst),
+            1,
+            "nothing changed the roster, so the first clear must succeed"
+        );
+        assert_eq!(
+            repo.get_user_roster(user).await.expect("roster"),
+            UserRoster::default()
+        );
+        let hashes = [
+            &refreshed.gen0,
+            &refreshed.gen1,
+            &fresh.gen0,
+            &legacy.gen0,
+            &ended.gen0,
+            &ended.gen1,
+            &oauth,
+        ];
+        for session in hashes {
+            assert_eq!(
+                repo.resolve_refresh_token(session.refresh_token_hash.expose())
+                    .await
+                    .expect("resolve"),
+                RefreshResolution::Unknown
+            );
         }
 
         let _ = client.delete_table().table_name(TABLE).send().await;

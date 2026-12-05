@@ -51,7 +51,7 @@
     },
     "revoke_all_user_sessions": {
       "operation": "GetItem (consistent) + BatchWrite (delete) + UpdateItem (conditioned)",
-      "description": "Read the user roster, batch delete the live and retired items it names, then clear the roster on condition that its sessions set is unchanged (a refresh or a sign-in in between fails the condition, and the revocation starts again, bounded). Returns the number of sessions removed: families with a live generation (plus any pre-rotation live hash no family claims), each counted once across retries, not the number of hashes deleted"
+      "description": "Read the user roster, batch delete the live and retired items it names, then clear the roster on condition that its sessions set and its families map are both unchanged (families is compared with the value as read, or attribute_not_exists(families) if there was none; a refresh, a sign-in, or a sign-in refreshed and signed out again in between fails the condition, and the revocation starts again, bounded). Returns the number of sessions removed: families with a live generation (plus any pre-rotation live hash no family claims), each counted once across retries, not the number of hashes deleted"
     },
     "revoke_user_sessions_by_kind": {
       "operation": "GetItem (consistent) + BatchWrite (delete) + UpdateItem (conditioned)",
