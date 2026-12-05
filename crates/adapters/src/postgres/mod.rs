@@ -1412,7 +1412,11 @@ impl SessionRepository for PostgresRepository {
             .execute(&mut *tx)
             .await
             .map_err(Self::store_err)?;
-        let single_use = sqlx::query("DELETE FROM single_use WHERE expires_at < NOW()")
+        // Single-use records are swept by the service's clock, like every other
+        // single-use comparison: a database clock that runs ahead must not remove
+        // a record that put, take and exists still treat as live.
+        let single_use = sqlx::query("DELETE FROM single_use WHERE expires_at <= $1")
+            .bind(Timestamp::now().to_sqlx())
             .execute(&mut *tx)
             .await
             .map_err(Self::store_err)?;
@@ -2033,6 +2037,40 @@ mod tests {
             .await
             .expect("run migrations in isolated schema");
 
+        PostgresRepository::new(pool, TEST_REUSE_RETENTION_SECS)
+    }
+
+    /// A repository in its own schema whose database clock (`NOW()`) differs
+    /// from the service's by `skew`, an interval such as `'1 hour'` or
+    /// `'-1 hour'`. The schema defines its own `now()` and is searched before
+    /// `pg_catalog`, so every unqualified `NOW()` in a statement resolves to it.
+    async fn create_skewed_clock_repo(schema_name: &str, skew: &str) -> PostgresRepository {
+        let repo = create_isolated_schema_repo(schema_name).await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE FUNCTION {schema_name}.now() RETURNS timestamptz LANGUAGE sql STABLE \
+             AS $$ SELECT pg_catalog.now() + interval '{skew}' $$"
+        )))
+        .execute(&repo.pool)
+        .await
+        .expect("define the skewed now()");
+        repo.pool.close().await;
+
+        let options: sqlx::postgres::PgConnectOptions = test_database_url()
+            .parse()
+            .expect("parse test database url");
+        let search_path = format!("{schema_name},pg_catalog");
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options.options([("search_path", search_path.as_str())]))
+            .await
+            .expect("connect with the skewed clock's search_path");
+        let skewed: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT NOW() = pg_catalog.now() + interval '{skew}'"
+        )))
+        .fetch_one(&pool)
+        .await
+        .expect("read the skewed clock");
+        assert!(skewed, "NOW() does not resolve to the skewed clock");
         PostgresRepository::new(pool, TEST_REUSE_RETENTION_SECS)
     }
 
@@ -3857,6 +3895,58 @@ mod tests {
     async fn single_use_answers_agree_around_expiry() {
         let repo = create_test_repo().await;
         conformance::answers_agree_around_expiry(&repo).await;
+    }
+
+    /// A database clock an hour ahead of the service's does not expire a record
+    /// early: it still exists, cannot be claimed again, can be taken, and the
+    /// sweep leaves it alone.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn single_use_ignores_a_database_clock_that_runs_ahead() {
+        let repo = create_skewed_clock_repo("oidc_pg_single_use_ahead", "1 hour").await;
+        let expires_at = Timestamp::now() + SignedDuration::from_mins(10);
+        for key in ["ahead:a", "ahead:b"] {
+            assert!(repo.put_single_use(key, expires_at).await.expect("put"));
+        }
+        assert!(repo.single_use_exists("ahead:a").await.expect("exists"));
+        assert!(!repo
+            .put_single_use("ahead:a", expires_at)
+            .await
+            .expect("put again"));
+        assert!(repo.take_single_use("ahead:b").await.expect("take"));
+
+        assert_eq!(repo.cleanup_expired_sessions().await.expect("sweep"), 0);
+        assert!(
+            repo.single_use_exists("ahead:a").await.expect("exists"),
+            "the sweep removed a live record"
+        );
+        assert!(
+            !repo
+                .put_single_use("ahead:a", expires_at)
+                .await
+                .expect("put after the sweep"),
+            "a live record was claimed again after the sweep"
+        );
+    }
+
+    /// A database clock an hour behind the service's does not keep an expired
+    /// record alive: it is gone to exists and take, as it is to put, and the
+    /// sweep removes it.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn single_use_ignores_a_database_clock_that_runs_behind() {
+        let repo = create_skewed_clock_repo("oidc_pg_single_use_behind", "-1 hour").await;
+        let expired = Timestamp::now() - SignedDuration::from_mins(10);
+        for key in ["behind:a", "behind:b"] {
+            assert!(repo.put_single_use(key, expired).await.expect("put"));
+        }
+        assert!(!repo.single_use_exists("behind:a").await.expect("exists"));
+        assert!(!repo.take_single_use("behind:a").await.expect("take"));
+        assert!(repo
+            .put_single_use("behind:a", expired)
+            .await
+            .expect("claim again"));
+        assert_eq!(repo.cleanup_expired_sessions().await.expect("sweep"), 2);
     }
 
     #[tokio::test]
