@@ -27,7 +27,8 @@ This is GitHub build provenance, not a registry signature. The release is also c
 ```bash
 mkdir -p config
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out config/signing.pem
-# Write config/default.toml as shown below, then:
+# Write config/default.toml as shown below, and set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in
+# your shell (the server refuses to start while a `${VAR}` in the config is unset). Then:
 docker run -p 8080:8080 \
   -v "$(pwd)/config:/app/config:ro" \
   -v oidc-exchange-data:/app/data \

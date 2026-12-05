@@ -37,9 +37,14 @@ app.all("/auth/*", (req, res) => {
       // instead, and the service reads that header itself.
       peerAddress: req.socket.remoteAddress,
     });
-    // `append`, not `setHeader`, which keeps only the last of two headers with the same name.
+    // `setHeader` keeps only the last of two headers with the same name, so pass each name once
+    // with all its values. Not `res.append`, which adds a charset to `content-type`.
+    const responseHeaders = new Map<string, string[]>();
     for (const { name, value } of response.headers) {
-      res.append(name, value);
+      responseHeaders.set(name, [...(responseHeaders.get(name) ?? []), value]);
+    }
+    for (const [name, values] of responseHeaders) {
+      res.setHeader(name, values);
     }
     res.status(response.status).end(response.body);
   });

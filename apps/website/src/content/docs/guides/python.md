@@ -92,9 +92,11 @@ def oidc_view(request, oidc_path=""):
         if key.startswith("HTTP_"):
             header_name = key[5:].replace("_", "-").lower()
             headers.append((header_name, value))
-    if "CONTENT_TYPE" in request.META:
+    # Skip empty values: `runserver` sets CONTENT_LENGTH to "" when a request has no body,
+    # and the service answers an empty content-length with a 400.
+    if request.META.get("CONTENT_TYPE"):
         headers.append(("content-type", request.META["CONTENT_TYPE"]))
-    if "CONTENT_LENGTH" in request.META:
+    if request.META.get("CONTENT_LENGTH"):
         headers.append(("content-length", request.META["CONTENT_LENGTH"]))
 
     # request.path is decoded and still starts with /auth, which base_path removes.

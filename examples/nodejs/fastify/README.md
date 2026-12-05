@@ -34,6 +34,6 @@ The service handles every path under `/auth/`. The URLs in the discovery documen
 
 To sign users in, add an [identity provider](https://oidc-exchange.iamstan.dev/guides/providers/) to `../config.toml`.
 
-The handler passes `request.socket.remoteAddress` as `peerAddress`, which turns on the per-address rate limits (`rate_limit.per_ip` and `per_ip_failures`). Do not use `request.ip`: once `trustProxy` is set, it reads `X-Forwarded-For`, which a client can write. If the app runs behind a proxy or load balancer, list it in `server.trusted_proxies` instead, and the service reads that header itself.
+The handler passes `request.socket.remoteAddress` as `peerAddress`, which turns on the per-address rate limits (`rate_limit.per_ip` and `per_ip_failures`). Do not use `request.ip`: once `trustProxy` is set, it reads `X-Forwarded-For`, which a client can write. If the app runs behind a proxy or load balancer, list it in `server.trusted_proxies` instead, and the service reads that header itself. Until you list it, every client shares the proxy's address, so they share one limit and one client's failed sign-ins can lock all of them out.
 
 Requests are bounded by the binding's published `oidc.limits().maxBodyBytes` value before OIDC handling; oversized bodies receive HTTP 413.

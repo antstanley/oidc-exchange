@@ -38,6 +38,6 @@ In production, SvelteKit refuses form posts that have no `Origin` header, which 
 
 The hook is stricter than SvelteKit's check. Outside `/auth/`, it refuses every request that is not a `GET`, `HEAD` or `OPTIONS` unless its `Origin` header is the site's own address. That includes JSON sent by a webhook or a mobile app, which SvelteKit itself lets through. If you add an endpoint for such clients, let its path through in the hook.
 
-The hook passes `event.getClientAddress()` as `peerAddress`, which turns on the per-address rate limits (`rate_limit.per_ip` and `per_ip_failures`). Leave adapter-node's `ADDRESS_HEADER` unset, so that this is the address that connected. If the app runs behind a proxy or load balancer, list it in `server.trusted_proxies` instead, and the service reads `X-Forwarded-For` itself.
+The hook passes `event.getClientAddress()` as `peerAddress`, which turns on the per-address rate limits (`rate_limit.per_ip` and `per_ip_failures`). Leave adapter-node's `ADDRESS_HEADER` unset, so that this is the address that connected. If the app runs behind a proxy or load balancer, list it in `server.trusted_proxies` instead, and the service reads `X-Forwarded-For` itself. Until you list it, every client shares the proxy's address, so they share one limit and one client's failed sign-ins can lock all of them out.
 
 Requests are bounded by the binding's published `oidc.limits().maxBodyBytes` value before OIDC handling; oversized bodies receive HTTP 413.
