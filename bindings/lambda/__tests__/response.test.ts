@@ -64,6 +64,33 @@ describe("translateResponse", () => {
     ["API Gateway v2", v2],
     ["API Gateway v1", v1],
     ["ALB", alb],
+  ])("returns a header named like an inherited property for %s", (_name, event) => {
+    const inherited = {
+      ...response,
+      headers: [
+        { name: "Constructor", value: "a" },
+        { name: "constructor", value: "b" },
+        { name: "__proto__", value: "c" },
+      ],
+    };
+    const result = translateResponse(event, inherited) as {
+      headers: Record<string, string>;
+      multiValueHeaders?: Record<string, string[]>;
+    };
+
+    if (event === v2) {
+      expect(JSON.stringify(result.headers)).toBe('{"constructor":"a, b","__proto__":"c"}');
+    } else {
+      expect(JSON.stringify(result.headers)).toBe('{"constructor":"a","__proto__":"c"}');
+      expect(JSON.stringify(result.multiValueHeaders)).toBe(
+        '{"constructor":["a","b"],"__proto__":["c"]}',
+      );
+    }
+  });
+  it.each([
+    ["API Gateway v2", v2],
+    ["API Gateway v1", v1],
+    ["ALB", alb],
   ])("returns text unencoded and other bytes as base64 for %s", (_name, event) => {
     const translate = (body: Uint8Array) => translateResponse(event, { ...response, body });
 

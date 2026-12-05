@@ -411,4 +411,19 @@ describe("events that are not what they claim", () => {
     expect(req.headers).toEqual([{ name: "accept", value: "text/html" }]);
     expect(Buffer.from(req.query!).toString()).toBe("a=1");
   });
+
+  it("skips null values in the single-value maps", () => {
+    const event = {
+      httpMethod: "GET",
+      path: "/health",
+      requestContext: { elb: { targetGroupArn: "arn:..." } },
+      headers: { "x-empty": null, accept: "text/html" },
+      queryStringParameters: { empty: null, a: "1" },
+      body: null,
+      isBase64Encoded: false,
+    } as unknown as ALBEvent;
+    const req = fromAlbEvent(event);
+    expect(req.headers).toEqual([{ name: "accept", value: "text/html" }]);
+    expect(Buffer.from(req.query!).toString()).toBe("a=1");
+  });
 });
