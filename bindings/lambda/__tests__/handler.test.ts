@@ -156,3 +156,12 @@ describe("per-address rate limits", () => {
     expect(await send(limited, event)).toBe(400);
   });
 });
+
+describe("createHandler for a hand-written event", () => {
+  it("serves an API Gateway v1 event whose requestContext is null", async () => {
+    const event = { ...v1("GET", "/auth/keys"), requestContext: null };
+    const result = await handler(event as unknown as APIGatewayProxyEvent, {} as Context);
+
+    expect(result).toMatchObject({ statusCode: 200 });
+  });
+});

@@ -389,6 +389,24 @@
         "bodyLength",
         "downstreamMarker"
       ]
+    },
+    {
+      "id": "percent-encoded-query",
+      "request": {
+        "method": "GET",
+        "rawPath": "/auth/health",
+        "query": "redirect_uri=https%3A%2F%2Fapp.example%2Fcb%3Fa%3D1%26b%3D2&scope=read%20write&scope=admin",
+        "headers": []
+      },
+      "expected": {
+        "method": "GET",
+        "decodedPath": "/health",
+        "query": "redirect_uri=https%3A%2F%2Fapp.example%2Fcb%3Fa%3D1%26b%3D2&scope=read%20write&scope=admin",
+        "orderedHeaders": [],
+        "status": 200,
+        "bodyLength": 0,
+        "downstreamMarker": "observed-after-routing"
+      }
     }
   ],
   "qualifications": {

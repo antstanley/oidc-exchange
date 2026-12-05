@@ -39,18 +39,53 @@ describe("translateResponse", () => {
       headers: {
         "set-cookie": "a=1",
         "x-repeat": "first",
-        "Set-Cookie": "b=2",
         "content-type": "text/plain",
       },
       multiValueHeaders: {
-        "set-cookie": ["a=1"],
+        "set-cookie": ["a=1", "b=2"],
         "x-repeat": ["first", "second"],
-        "Set-Cookie": ["b=2"],
         "content-type": ["text/plain"],
       },
       body: "ok",
       isBase64Encoded: false,
     });
+  });
+  it("joins v2 header names that differ only in case", () => {
+    const mixed = {
+      ...response,
+      headers: [
+        { name: "Vary", value: "Origin" },
+        { name: "vary", value: "Accept" },
+      ],
+    };
+    expect(translateResponse(v2, mixed).headers).toEqual({ vary: "Origin, Accept" });
+  });
+  it.each([
+    ["API Gateway v2", v2],
+    ["API Gateway v1", v1],
+    ["ALB", alb],
+  ])("returns a header named like an inherited property for %s", (_name, event) => {
+    const inherited = {
+      ...response,
+      headers: [
+        { name: "Constructor", value: "a" },
+        { name: "constructor", value: "b" },
+        { name: "__proto__", value: "c" },
+      ],
+    };
+    const result = translateResponse(event, inherited) as {
+      headers: Record<string, string>;
+      multiValueHeaders?: Record<string, string[]>;
+    };
+
+    if (event === v2) {
+      expect(JSON.stringify(result.headers)).toBe('{"constructor":"a, b","__proto__":"c"}');
+    } else {
+      expect(JSON.stringify(result.headers)).toBe('{"constructor":"a","__proto__":"c"}');
+      expect(JSON.stringify(result.multiValueHeaders)).toBe(
+        '{"constructor":["a","b"],"__proto__":["c"]}',
+      );
+    }
   });
   it.each([
     ["API Gateway v2", v2],

@@ -26,7 +26,10 @@ function createHandler(
 
 `createHandler` constructs one `OidcExchange` from the options and returns a handler. Per
 invocation it translates the event, calls `handleRequest`, converts response headers to a plain
-object, and returns the shape appropriate to the detected event type. A body that is valid UTF-8
+object, and returns the shape appropriate to the detected event type. Response header names are
+lower-cased, so names that differ only in case are one header: v2 joins their values with `, `
+(`set-cookie` goes to `cookies`), and v1 and ALB list them in one `multiValueHeaders` entry, with
+the first value in `headers`. A body that is valid UTF-8
 is returned as text with `isBase64Encoded: false`, and any other body is base64-encoded.
 
 `basePath` is forwarded to the FFI instance and applied by `crates/server`'s segment-aware strip,
@@ -39,16 +42,18 @@ that an ALB requires.
 ## Event adapters (`src/adapters.ts`)
 
 - **Detection** — `isApiGatewayV1` (`httpMethod` + `resource`, no `version`), `isApiGatewayV2`
-  (`version === "2.0"`), `isAlbEvent` (`requestContext.elb`). `createHandler` tries v2, then ALB,
+  (`version === "2.0"`), `isAlbEvent` (`requestContext.elb`). Each is `false` for a value that is
+  not an object, and `isAlbEvent` for a `requestContext` that is `null`. `createHandler` tries v2, then ALB,
   and treats every other event as v1. That includes an HTTP API event in payload format 1.0, which
   has the v1 fields plus `version: "1.0"`.
 - **Translation** — `fromApiGatewayV1`, `fromApiGatewayV2`, `fromAlbEvent` each read the rawest
   path the event carries: `rawPath` for v2, and `path` with `pathIsRaw: false` for v1 and ALB,
   which pre-decode it. The query string passes through unmodified for v2 (`rawQueryString`). For
   v1 and ALB it is rebuilt from `multiValueQueryStringParameters`, or `queryStringParameters` when
-  that is absent: v1 values are re-encoded, because API Gateway decodes them, and ALB values are
+  that is absent or empty: v1 values are re-encoded, because API Gateway decodes them, and ALB values are
   used as they are, because a load balancer does not. Headers become ordered pairs that preserve
-  multi-value entries, and v2 `cookies` become `cookie` headers. The adapter strips no path and
+  multi-value entries (`multiValueHeaders`, or `headers` when that is absent or empty), and v2
+  `cookies` become `cookie` headers. `null` values in either map are skipped. The adapter strips no path and
   deduplicates no headers; the shared normaliser does that.
 - **Caller address** — `peerAddress` is the source address the platform reports:
   `requestContext.http.sourceIp` for v2 and `requestContext.identity.sourceIp` for v1. A value that

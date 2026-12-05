@@ -103,24 +103,37 @@ export function translateResponse(
 ): LambdaResult {
   const encodedBody = encodeBody(response.body);
   if (isApiGatewayV2(event)) {
-    const headers: Record<string, string> = {};
     const cookies: string[] = [];
-    for (const { name, value } of response.headers) {
-      if (name.toLowerCase() === "set-cookie") cookies.push(value);
-      else headers[name] = name in headers ? `${headers[name]}, ${value}` : value;
+    const joined = new Map<string, string>();
+    for (const [name, values] of groupHeaders(response.headers)) {
+      if (name === "set-cookie") cookies.push(...values);
+      else joined.set(name, values.join(", "));
     }
     return {
       statusCode: response.status,
-      headers,
+      headers: Object.fromEntries(joined),
       ...(cookies.length ? { cookies } : {}),
       ...encodedBody,
     };
   }
-  const headers: Record<string, string> = {};
-  const multiValueHeaders: Record<string, string[]> = {};
-  for (const { name, value } of response.headers) {
-    (multiValueHeaders[name] ??= []).push(value);
-    if (!(name in headers)) headers[name] = value;
+  const grouped = groupHeaders(response.headers);
+  return {
+    statusCode: response.status,
+    headers: Object.fromEntries([...grouped].map(([name, values]) => [name, values[0]])),
+    multiValueHeaders: Object.fromEntries(grouped),
+    ...encodedBody,
+  };
+}
+
+// Header names are case-insensitive, so names that differ only in case are one header. A Map keeps
+// a name that every object inherits, such as `constructor`, from being read as already present.
+function groupHeaders(headers: Array<{ name: string; value: string }>): Map<string, string[]> {
+  const grouped = new Map<string, string[]>();
+  for (const { name, value } of headers) {
+    const key = name.toLowerCase();
+    const values = grouped.get(key);
+    if (values) values.push(value);
+    else grouped.set(key, [value]);
   }
-  return { statusCode: response.status, headers, multiValueHeaders, ...encodedBody };
+  return grouped;
 }
