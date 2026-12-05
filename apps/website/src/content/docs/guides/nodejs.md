@@ -81,9 +81,12 @@ app.all("/auth/*", (req, res) => {
       method: req.method, rawPath: Buffer.from(rawPath),
       query: query === undefined ? undefined : Buffer.from(query),
       headers, body, pathIsRaw: true,
+      // The address that connected. Not `req.ip`, which reads X-Forwarded-For once `trust proxy` is set.
+      peerAddress: req.socket.remoteAddress,
     });
+    // `append`, not `setHeader`, which keeps only the last of two headers with the same name.
     for (const { name, value } of response.headers) {
-      res.setHeader(name, value);
+      res.append(name, value);
     }
     res.status(response.status).end(response.body);
   });
@@ -98,6 +101,7 @@ app.listen(3000);
 import path from "node:path";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
+import { getConnInfo } from "@hono/node-server/conninfo";
 import { OidcExchange } from "@oidc-exchange/node";
 
 const oidc = new OidcExchange({ config: "./config.toml", basePath: "/auth" });
@@ -118,7 +122,12 @@ app.all("/auth/*", async (c) => {
 
   const body = req.body ? Buffer.from(await req.arrayBuffer()) : undefined;
 
-  const response = await oidc.handleRequest({ method: req.method, rawPath: Buffer.from(rawPath), query: query === undefined ? undefined : Buffer.from(query), headers, body, pathIsRaw: true });
+  const response = await oidc.handleRequest({
+    method: req.method, rawPath: Buffer.from(rawPath),
+    query: query === undefined ? undefined : Buffer.from(query),
+    headers, body, pathIsRaw: true,
+    peerAddress: getConnInfo(c).remote.address,
+  });
 
   const responseHeaders = new Headers();
   for (const { name, value } of response.headers) {
@@ -171,8 +180,21 @@ app.all("/auth/*", async (request, reply) => {
   const body = request.body instanceof Buffer && request.body.length > 0
     ? request.body : undefined;
 
-  const response = await oidc.handleRequest({ method: request.method, rawPath: Buffer.from(rawPath), query: query === undefined ? undefined : Buffer.from(query), headers, body, pathIsRaw: true });
-  for (const { name, value } of response.headers) reply.header(name, value);
+  const response = await oidc.handleRequest({
+    method: request.method, rawPath: Buffer.from(rawPath),
+    query: query === undefined ? undefined : Buffer.from(query),
+    headers, body, pathIsRaw: true,
+    // The address that connected. Not `request.ip`, which reads X-Forwarded-For once `trustProxy` is set.
+    peerAddress: request.socket.remoteAddress,
+  });
+  // `reply.header` replaces a header set earlier, except `set-cookie`, so pass each name once.
+  const responseHeaders = new Map<string, string[]>();
+  for (const { name, value } of response.headers) {
+    responseHeaders.set(name, [...(responseHeaders.get(name) ?? []), value]);
+  }
+  for (const [name, values] of responseHeaders) {
+    reply.header(name, values.length === 1 ? values[0] : values);
+  }
   reply.status(response.status).send(response.body);
 });
 
@@ -203,6 +225,7 @@ async function handler(request: Request) {
 
   const body = request.body ? Buffer.from(await request.arrayBuffer()) : undefined;
 
+  // No `peerAddress`: a route handler cannot see the address that connected (see below).
   const response = await oidc.handleRequest({ method: request.method, rawPath: Buffer.from(rawPath), query: query === undefined ? undefined : Buffer.from(query), headers, body, pathIsRaw: true });
 
   const responseHeaders = new Headers();
@@ -213,9 +236,15 @@ async function handler(request: Request) {
   return new Response(responseBody, { status: response.status, headers: responseHeaders });
 }
 
+// Export every method the service answers: the internal API also uses PUT, PATCH and DELETE.
 export const GET = handler;
 export const POST = handler;
+export const PUT = handler;
+export const DELETE = handler;
+export const PATCH = handler;
 ```
+
+A route handler cannot see the address that connected: Next.js removed `request.ip` in version 15, and a client can set every request header. So the per-address rate limits (`per_ip` and `per_ip_failures`) do not apply. Limit requests to `/auth` in the proxy, load balancer or firewall in front of Next.js. On Vercel, you can pass `ipAddress(request)` from `@vercel/functions` as `peerAddress`.
 
 Next.js cannot bundle the package's native addon, so load it at run time:
 
@@ -272,7 +301,13 @@ export const handle: Handle = async ({ event, resolve }) => {
 
   const body = request.body ? Buffer.from(await request.arrayBuffer()) : undefined;
 
-  const response = await oidc.handleRequest({ method: request.method, rawPath: Buffer.from(rawPath), query: query === undefined ? undefined : Buffer.from(query), headers, body, pathIsRaw: true });
+  const response = await oidc.handleRequest({
+    method: request.method, rawPath: Buffer.from(rawPath),
+    query: query === undefined ? undefined : Buffer.from(query),
+    headers, body, pathIsRaw: true,
+    // The address that connected, as long as adapter-node's ADDRESS_HEADER is unset.
+    peerAddress: event.getClientAddress(),
+  });
 
   const responseHeaders = new Headers();
   for (const { name, value } of response.headers) responseHeaders.append(name, value);

@@ -5,7 +5,8 @@ services:
       - "8080:8080"
     environment:
       OIDC_EXCHANGE_ENV: production
-      ISSUER_URL: http://localhost:8080
+      # The issuer must be an https:// URL, even though this setup serves plain HTTP on localhost.
+      ISSUER_URL: ${ISSUER_URL:-https://auth.example.com}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-placeholder}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-placeholder}
       AWS_ACCESS_KEY_ID: fakeAccessKey

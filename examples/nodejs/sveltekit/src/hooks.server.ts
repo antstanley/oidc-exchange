@@ -52,6 +52,10 @@ export const handle: Handle = async ({ event, resolve }) => {
     headers,
     body,
     pathIsRaw: true,
+    // The address that connected, for the per-address rate limits. Leave adapter-node's
+    // ADDRESS_HEADER unset, so this is the socket's address: list your proxies in
+    // `server.trusted_proxies` instead, and the service reads X-Forwarded-For itself.
+    peerAddress: event.getClientAddress(),
   })
 
   const responseHeaders = new Headers()

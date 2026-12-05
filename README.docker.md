@@ -25,8 +25,13 @@ This is GitHub build provenance, not a registry signature. The release is also c
 ## Run
 
 ```bash
+mkdir -p config
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out config/signing.pem
+# Write config/default.toml as shown below, then:
 docker run -p 8080:8080 \
   -v "$(pwd)/config:/app/config:ro" \
+  -v oidc-exchange-data:/app/data \
+  -e GOOGLE_CLIENT_ID -e GOOGLE_CLIENT_SECRET \
   antstanley80/oidc-exchange:latest
 ```
 
@@ -42,6 +47,22 @@ The image ships no configuration. Mount a config directory containing `default.t
 host = "0.0.0.0"
 port = 8080
 issuer = "https://auth.example.com"
+
+# Where users and sessions are stored: a SQLite file on the data volume.
+[repository]
+adapter = "sqlite"
+
+[repository.sqlite]
+path = "/app/data/oidc-exchange.db"
+
+# The key that signs access tokens.
+[key_manager]
+adapter = "local"
+
+[key_manager.local]
+private_key_path = "/app/config/signing.pem"
+algorithm = "ES384"
+kid = "key-1"
 
 [providers.google]
 adapter = "oidc"
