@@ -2632,6 +2632,93 @@ async fn a_redemption_whose_marker_fails_leaves_no_session() {
     );
 }
 
+/// Signs nothing and says so.
+struct FailingKeys;
+
+#[async_trait::async_trait]
+impl KeyManager for FailingKeys {
+    async fn sign(&self, _payload: &[u8]) -> oidc_exchange_core::error::Result<Vec<u8>> {
+        Err(Error::KeyError {
+            detail: "failing fixture key".into(),
+        })
+    }
+    async fn verify(&self, _: &[u8], _: &[u8]) -> oidc_exchange_core::error::Result<bool> {
+        Ok(false)
+    }
+    async fn public_jwk(&self) -> oidc_exchange_core::error::Result<Value> {
+        Ok(Value::Null)
+    }
+    fn algorithm(&self) -> &str {
+        "EdDSA"
+    }
+    fn key_id(&self) -> &str {
+        "failing"
+    }
+}
+
+/// The access token cannot be signed after the session was stored. The
+/// redemption fails, and the session is revoked under its owner: nobody holds
+/// its token.
+#[tokio::test]
+async fn a_redemption_whose_signing_fails_leaves_no_session() {
+    let h = Harness::with_keys(config(), MockRepository::new(), Box::new(FailingKeys));
+    let (code, _) = issued_code(&h, &["mcp:read"]).await;
+    let redeemed = h
+        .service
+        .oauth_exchange_code(exchange_request(&code, VERIFIER))
+        .await;
+    assert!(
+        matches!(redeemed, Err(Error::KeyError { .. })),
+        "{redeemed:?}"
+    );
+    let sessions = h.repo.get_all_sessions().await;
+    assert!(
+        sessions.is_empty(),
+        "the stored session survived: {sessions:?}"
+    );
+}
+
+/// A redemption that stopped for good between storing its session and claiming
+/// its marker. A revocation of all sessions claims the marker, removes that
+/// session under the owner the code names, and counts it once: the sweep of
+/// the stored sessions that follows finds nothing left of it.
+#[tokio::test]
+async fn a_redemption_cut_off_after_storing_its_session_is_revoked_and_counted_once() {
+    let h = Harness::new(config());
+    let (code, _) = issued_code(&h, &["mcp:read"]).await;
+    let user_id = only_user_id(&h).await;
+    let now = Timestamp::now();
+    let consumed = h
+        .repo
+        .consume_authorization_code(
+            &oauth21_digest(&code),
+            now,
+            now + SignedDuration::from_hours(1),
+        )
+        .await
+        .expect("consume");
+    let AuthCodeConsumeResult::Consumed(consumed) = consumed else {
+        panic!("{consumed:?}");
+    };
+    let mut session =
+        oidc_exchange_test_utils::session_contract::family_chain("oauth21:cut-off", 0, &user_id)
+            .gen0;
+    session.family_id = consumed.family_id.clone();
+    session.session_kind = SessionKind::OauthClient;
+    session.audience = consumed.resource.clone();
+    session.client_id = Some(consumed.client_id.clone());
+    session.scopes = consumed.scopes.clone();
+    h.repo.store_refresh_token(&session).await.expect("store");
+
+    let revoked = h
+        .service
+        .admin_revoke_user_sessions(&operator(), &user_id, None)
+        .await
+        .expect("revoke");
+    assert_eq!(revoked, 1, "the one session is counted once");
+    assert!(h.repo.get_all_sessions().await.is_empty());
+}
+
 /// How a first suspension can stop halfway: cut off just after it wrote the
 /// status, or failed because the codes could not be cancelled (the sessions
 /// are still revoked then), or because the sessions could not be revoked.
