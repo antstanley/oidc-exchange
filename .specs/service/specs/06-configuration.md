@@ -135,10 +135,19 @@ After the resolve it prints the [load warnings](#load-warnings) and runs the req
 check `build_service` starts with (`bootstrap::check_required_adapters`; see
 [Adapter selection errors](#adapter-selection-errors)), in all three forms, so a config that
 sets no store, no key manager for a role that signs, or an adapter without the table that
-configures it, fails the check rather than passing it and failing at startup. The check opens
-no store and makes no network call.
+configures it, fails the check rather than passing it and failing at startup. The same check
+then runs the settings checks of every `oidc` provider on the roles that build providers
+(`provider_config_to_oidc`: a missing `client_id`, a malformed `endpoint_origins`, conflicting
+email-verification keys), in provider-name order. An `apple` provider is not checked: it reads
+its key file as it is built. The check opens no store and makes no network call.
 Exit `0` prints a summary of the resolved configuration with every secret-bearing field
-rendered through its redacting `Debug`; any `ConfigError` exits non-zero with the message the
+rendered through its redacting `Debug`: `internal_api.shared_secret`,
+`user_sync.webhook.secret`, `repository.postgres.url` and `session_repository.valkey.url` (a
+connection string carries a password), and any key of a provider table whose name contains
+`secret` or `password` or is `private_key` (so `client_secret`). An `HttpsUrl` (the webhook URL,
+provider endpoints, the OAuth 2.1 URLs) is printed as an error quotes it, without `userinfo@` or
+query string. `telemetry.endpoint` is printed as written. The summary does not repeat the load
+warnings. Any `ConfigError` exits non-zero with the message the
 server would have printed at startup, on stderr as `Error: <message>` (the error's `Display`
 form, never its `Debug` form). It is the supported way to prove that a deployment's
 environment satisfies its placeholders before the deployment happens.
@@ -647,12 +656,23 @@ Cargo feature compiles an adapter out, so every listed value is buildable.
   (`[user_sync.webhook]`).
 - **Secret settings are never quoted.** `internal_api.shared_secret`, `user_sync.webhook.secret`,
   `repository.postgres.url` and `session_repository.valkey.url` deserialize through a visitor
-  that refuses a non-string value (a bare number or boolean in TOML, or an `OIDC_EXCHANGE__`
-  value that `try_parsing` read as one) without repeating it, where serde's own message would
-  quote it. Their closed-domain checks (non-empty, the shared secret's length floor) report no
-  value. A URL a load error quotes (`HttpsUrl`, the OAuth 2.1 URLs, redirect and resource URIs)
-  has any `userinfo@` before its host replaced with `(credentials not shown)@`; other values the
-  operator wrote directly are quoted, since they help find the mistake.
+  that refuses a non-string value (a bare number or boolean in TOML) without repeating it, where
+  serde's own message would quote it. Their closed-domain checks (non-empty, the shared secret's
+  length floor) report no value. A URL a load error quotes (`HttpsUrl`, the OAuth 2.1 URLs,
+  redirect and resource URIs) has any `userinfo@` before its host replaced with
+  `(credentials not shown)@` and its query string with `?(query not shown)`; a URL that came
+  through a placeholder is not shown at all. Other values the operator wrote directly are quoted,
+  since they help find the mistake.
+- **A secret set through the environment keeps its text.** The environment source reads a value
+  that looks like a number or a boolean as one (`try_parsing`), which loses the text (`0123`
+  becomes `123`). For the four settings above and `providers.<name>.client_secret`, the loader
+  puts the variable's text back before the resolve, so a secret made only of digits can be set
+  through its `OIDC_EXCHANGE__…` variable. Every other key gets the parsed value.
+- **A TOML syntax error does not quote the line.** Every loader parses its TOML itself before
+  `config` does, and refuses text that does not parse with `ConfigError`
+  `config TOML is invalid: <source> does not parse at line <l>, column <c>: <the parser's
+  description>`. The parser's own rendering quotes the offending line, which, for a value missing
+  its closing quote, is the secret.
 
 ## Defaults summary
 

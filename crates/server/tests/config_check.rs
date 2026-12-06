@@ -352,3 +352,95 @@ fn an_unknown_section_is_named_beside_the_error_it_causes() {
         "{warnings:?}"
     );
 }
+
+/// Every form of the command, for one file: the bare path, `--file`, and
+/// `--dir` on a directory holding the file as `default.toml`.
+fn every_form(contents: &str, envs: &[(&str, &str)]) -> Vec<Output> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write(dir.path(), "default.toml", contents);
+    let dir_path = dir.path().to_string_lossy().into_owned();
+    vec![
+        config_check_with_env(&[&path], envs),
+        config_check_with_env(&["--file", &path], envs),
+        config_check_with_env(&["--dir", &dir_path], envs),
+    ]
+}
+
+/// The summary a passing check prints holds no connection string, no
+/// provider secret and no copy of the warnings, which go to stderr.
+#[test]
+fn the_summary_shows_no_secret_and_no_warning() {
+    let config = format!(
+        "{KEYS}[repository]\nadapter = \"postgres\"\n\
+         [repository.postgres]\nurl = \"postgres://app:CANARY-pg@db.example/app\"\n\
+         [session_repository]\nadapter = \"valkey\"\n\
+         [session_repository.valkey]\nurl = \"redis://:CANARY-valkey@cache.example:6379\"\n\
+         [internal_api]\nshared_secret = \"CANARY-0123456789abcdef0123456789abcdef\"\n\
+         [user_sync.webhook]\nurl = \"https://hooks.example.com/x\"\nsecret = \"CANARY-webhook\"\n\
+         [providers.idp]\nadapter = \"oidc\"\nissuer = \"https://idp.example.com\"\n\
+         client_id = \"shown-client-id\"\nclient_secret = \"CANARY-client\"\n\
+         [server]\nhostname = \"CANARY-unknown\"\n"
+    );
+    for output in every_form(&config, &[]) {
+        assert_passed(&output);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.contains("CANARY"), "{stdout}");
+        assert!(!stdout.contains("load_warnings"), "{stdout}");
+        assert!(stdout.contains("shown-client-id"), "{stdout}");
+        assert!(!stderr(&output).contains("CANARY"), "{}", stderr(&output));
+        assert_eq!(warning_lines(&output).len(), 1, "{}", stderr(&output));
+    }
+}
+
+/// A file that is not valid TOML is refused with the place of the error and
+/// without the line, which is where a secret missing its closing quote is.
+#[test]
+fn a_toml_syntax_error_is_reported_without_the_line() {
+    let config = format!("{STORE}{KEYS}[internal_api]\nshared_secret = \"CANARY-secret\n");
+    for output in every_form(&config, &[]) {
+        assert_refused(&output, &["config TOML is invalid", " at line 12, column "]);
+        assert!(!stderr(&output).contains("CANARY"), "{}", stderr(&output));
+    }
+}
+
+/// A secret made only of digits can be set through an environment variable,
+/// and is not printed.
+#[test]
+fn a_secret_of_digits_is_accepted_from_the_environment() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write(dir.path(), "default.toml", &format!("{STORE}{KEYS}"));
+    let dir_path = dir.path().to_string_lossy().into_owned();
+    let envs = [(
+        "OIDC_EXCHANGE__INTERNAL_API__SHARED_SECRET",
+        "00123456789012345678901234567890",
+    )];
+    for args in [
+        vec!["--file", path.as_str()],
+        vec!["--dir", dir_path.as_str()],
+    ] {
+        let output = config_check_with_env(&args, &envs);
+        assert_passed(&output);
+        assert!(warning_lines(&output).is_empty(), "{}", stderr(&output));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.contains("0012345678"), "{stdout}");
+    }
+}
+
+/// An `oidc` provider whose settings the server would refuse at start-up
+/// fails the check with the same message, where the role builds providers.
+#[test]
+fn a_provider_the_server_would_refuse_fails_the_check() {
+    let provider = "[providers.idp]\nadapter = \"oidc\"\nissuer = \"https://idp.example.com\"\n";
+    let config = format!("{STORE}{KEYS}{provider}");
+    for output in every_form(&config, &[]) {
+        assert_refused(
+            &output,
+            &["Error: config error: provider 'idp': missing 'client_id'"],
+        );
+    }
+
+    let admin = format!("[server]\nrole = \"admin\"\n{STORE}{provider}");
+    for output in every_form(&admin, &[]) {
+        assert_passed(&output);
+    }
+}

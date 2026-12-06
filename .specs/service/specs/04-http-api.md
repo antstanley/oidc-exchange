@@ -401,7 +401,8 @@ be network-isolated independently from one binary.
    layers configuration sources and runs the same resolve as step 2, prints the load warnings,
    runs the required-adapter check `build_service` starts with
    (`bootstrap::check_required_adapters`: every adapter the role needs is set and has its
-   table), prints a redacted summary, and exits non-zero on any `ConfigError` without building
+   table, and every `oidc` provider the role builds has valid settings), prints a redacted
+   summary, and exits non-zero on any `ConfigError` without building
    adapters, opening a store, making a network call or binding a socket
    ([06-configuration.md](06-configuration.md)). Any start-up error, here or in the steps below,
    is printed on stderr as `Error: <message>`, the error's `Display` form, and the process exits

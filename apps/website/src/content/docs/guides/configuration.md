@@ -343,7 +343,21 @@ repository.adapter: "oidc" is not an accepted value; expected one of "dynamodb",
 
 The error shows the value only if you wrote it directly and it looks like an adapter name. A value that came through a `${VAR}` placeholder is never shown, and any other value that does not look like a name is reported by its length, so that a secret does not reach the logs. The same rules apply to `session_repository.adapter`, `user_sync.adapter`, `audit.adapter`, `rate_limit.store`, `telemetry.exporter`, and `providers.<name>.adapter`.
 
-Errors about other settings quote a value you wrote directly, so you can find it, with two exceptions. The secret settings `internal_api.shared_secret`, `user_sync.webhook.secret`, `repository.postgres.url` and `session_repository.valkey.url` are never quoted: if one is not a string (for example, a secret written without quotes, or an environment variable made only of digits, which is read as a number), the error says so without the value. A URL that an error quotes has any `user:password@` before its host replaced with `(credentials not shown)@`.
+The check also covers the settings of each `oidc` provider, such as a missing `client_id`, on the roles that exchange tokens. An `apple` provider is checked only when the server starts, because checking it means reading its key file.
+
+Errors about other settings quote a value you wrote directly, so you can find it, with these exceptions:
+
+- The secret settings `internal_api.shared_secret`, `user_sync.webhook.secret`, `repository.postgres.url` and `session_repository.valkey.url` are never quoted. If one is not a string (for example, a secret written in a file without quotes), the error says so without the value.
+- A URL that an error quotes has any `user:password@` before its host replaced with `(credentials not shown)@`, and its query string replaced with `?(query not shown)`.
+- A file that is not valid TOML is reported by its line and column, without the line itself, because the line may hold a secret:
+
+  ```
+  config TOML is invalid: config file /app/config/production.toml does not parse at line 12, column 31: invalid basic string, expected `"` (the line is not shown, since it may hold a secret)
+  ```
+
+An environment variable whose value looks like a number or a boolean is read as one. The secret settings above and a provider's `client_secret` are the exception: they keep the variable's text, so a secret made only of digits can be set through its `OIDC_EXCHANGE__…` variable.
+
+The summary that `oidc-exchange config check` prints on success shows `<redacted>` in place of these secret settings and of a provider's `client_secret`.
 
 The server prints a startup error on stderr as `Error: ` followed by the message, and exits with a non-zero status. The language bindings raise an error with the same message.
 

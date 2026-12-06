@@ -113,6 +113,7 @@ pub fn load_config() -> Result<AppConfig, Box<dyn std::error::Error>> {
 /// Load and resolve a single TOML file with structural environment overrides.
 /// This is intentionally the same source shape used by inline FFI TOML.
 pub fn load_config_from_file(path: &str) -> Result<AppConfig, Box<dyn std::error::Error>> {
+    check_file_syntax(std::path::Path::new(path))?;
     let builder = Config::builder()
         .add_source(File::from(std::path::Path::new(path)).format(FileFormat::Toml))
         .add_source(
@@ -149,6 +150,9 @@ pub fn load_config_from_file(path: &str) -> Result<AppConfig, Box<dyn std::error
 /// deserialized result is `AppConfig::test_default()` (every field carries
 /// `#[serde(default)]`).
 pub fn load_config_from_dir(config_dir: &str) -> Result<AppConfig, Box<dyn std::error::Error>> {
+    if let Some(default) = file_with_name(&format!("{config_dir}/default")) {
+        check_file_syntax(&default)?;
+    }
     let mut builder = Config::builder().add_source(
         File::with_name(&format!("{config_dir}/default"))
             .format(FileFormat::Toml)
@@ -159,11 +163,12 @@ pub fn load_config_from_dir(config_dir: &str) -> Result<AppConfig, Box<dyn std::
     if let Ok(env) = std::env::var(ENV_SELECTOR_VAR) {
         if !env.is_empty() {
             let overlay = format!("{config_dir}/{env}");
-            if let Some(path) = missing_overlay(&overlay) {
-                warnings.push(ConfigWarning::MissingOverlay {
+            match file_with_name(&overlay) {
+                Some(file) => check_file_syntax(&file)?,
+                None => warnings.push(ConfigWarning::MissingOverlay {
                     env: env.clone(),
-                    path,
-                });
+                    path: absolute_path(&format!("{overlay}.toml")),
+                }),
             }
             builder = builder.add_source(
                 File::with_name(&overlay)
@@ -182,22 +187,68 @@ pub fn load_config_from_dir(config_dir: &str) -> Result<AppConfig, Box<dyn std::
     resolve_builder(builder, warnings)
 }
 
-/// The file an overlay named `name` (a path without its `.toml` extension)
-/// would have been read from, when it does not exist; `None` when it does.
-/// `File::with_name` takes `name` itself if it is a file, and otherwise
-/// `name.toml`, both relative to the working directory, so the same two are
-/// checked here. The path is made absolute so the warning says where the
-/// service looked.
-fn missing_overlay(name: &str) -> Option<String> {
-    let exact = std::path::Path::new(name);
-    let with_extension = std::path::PathBuf::from(format!("{name}.toml"));
-    if exact.is_file() || with_extension.is_file() {
-        return None;
+/// The file `File::with_name(name)` reads for a `name` given without its
+/// `.toml` extension, or `None` when there is none. `config` takes `name`
+/// itself if it is a file, and otherwise `name.toml`, both relative to the
+/// working directory, so the same two are tried here in the same order.
+fn file_with_name(name: &str) -> Option<std::path::PathBuf> {
+    let exact = std::path::PathBuf::from(name);
+    if exact.is_file() {
+        return Some(exact);
     }
-    let looked_for = std::env::current_dir()
-        .map(|cwd| cwd.join(&with_extension))
-        .unwrap_or(with_extension);
-    Some(looked_for.display().to_string())
+    let with_extension = std::path::PathBuf::from(format!("{name}.toml"));
+    with_extension.is_file().then_some(with_extension)
+}
+
+/// `path` made absolute against the working directory, so a message says
+/// where the service looked.
+fn absolute_path(path: &str) -> String {
+    let path = std::path::Path::new(path);
+    std::env::current_dir()
+        .map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+        .display()
+        .to_string()
+}
+
+/// Refuse a config file that is not valid TOML before `config` parses it,
+/// because its parse error quotes the offending line ([`toml_syntax_error`]).
+/// A file that cannot be read is left for `config` to report.
+fn check_file_syntax(path: &std::path::Path) -> Result<(), Error> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => check_toml_syntax(&text, &format!("config file {}", path.display())),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Refuse text that is not valid TOML, naming `source` as where it came from.
+fn check_toml_syntax(text: &str, source: &str) -> Result<(), Error> {
+    match toml::from_str::<toml::Value>(text) {
+        Ok(_) => Ok(()),
+        Err(err) => Err(toml_syntax_error(text, &err, source)),
+    }
+}
+
+/// The error for text that is not valid TOML. The parser's own rendering
+/// quotes the line it stopped at, and the line a quote was left off is as
+/// likely as any to hold a secret, so only the position and the parser's
+/// description of the problem are given.
+fn toml_syntax_error(text: &str, err: &toml::de::Error, source: &str) -> Error {
+    let place = err
+        .span()
+        .and_then(|span| text.get(..span.start))
+        .map(|before| {
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+            format!(" at line {line}, column {column}")
+        })
+        .unwrap_or_default();
+    Error::ConfigError {
+        detail: format!(
+            "config TOML is invalid: {source} does not parse{place}: {} (the line is not \
+             shown, since it may hold a secret)",
+            err.message()
+        ),
+    }
 }
 
 /// Apply the one common configuration tail after an entry point has assembled
@@ -211,6 +262,7 @@ fn resolve_builder(
     mut warnings: Vec<ConfigWarning>,
 ) -> Result<AppConfig, Box<dyn std::error::Error>> {
     let mut merged = builder.build()?;
+    restore_secret_env_text(&mut merged.cache);
     // Kept before placeholder resolution so an error can say which source set a
     // value, including a `${VAR}` it came through, without repeating the value.
     let sources = merged.cache.clone();
@@ -225,6 +277,58 @@ fn resolve_builder(
     let mut config = AppConfig::resolve(config).map_err(|err| with_value_source(err, &sources))?;
     config.load_warnings = warnings;
     Ok(config)
+}
+
+/// The settings that hold a secret as a string. `*` stands for any one key.
+const SECRET_STRING_PATHS: &[&[&str]] = &[
+    &["internal_api", "shared_secret"],
+    &["user_sync", "webhook", "secret"],
+    &["repository", "postgres", "url"],
+    &["session_repository", "valkey", "url"],
+    &["providers", "*", "client_secret"],
+];
+
+/// Give a secret set through an `OIDC_EXCHANGE__…` variable back the text the
+/// variable holds. The environment source reads a value that looks like a
+/// number or a boolean as one (`try_parsing`), which no secret setting accepts
+/// and which does not keep the text (`0123` becomes `123`), so a secret made
+/// only of digits could not be set that way. Only these settings are touched:
+/// for every other key the parsed value is what the setting expects.
+fn restore_secret_env_text(merged: &mut Value) {
+    fn restore(node: &mut Value, pattern: &[&str], path: &mut Vec<String>) {
+        let Some((step, rest)) = pattern.split_first() else {
+            let parsed = matches!(
+                node.kind,
+                ValueKind::Boolean(_)
+                    | ValueKind::I64(_)
+                    | ValueKind::I128(_)
+                    | ValueKind::U64(_)
+                    | ValueKind::U128(_)
+                    | ValueKind::Float(_)
+            );
+            if parsed && node.origin() == Some(ENVIRONMENT_ORIGIN) {
+                let text =
+                    matching_env_var(&path.join(".")).and_then(|name| std::env::var(name).ok());
+                if let Some(text) = text {
+                    node.kind = ValueKind::String(text);
+                }
+            }
+            return;
+        };
+        let ValueKind::Table(table) = &mut node.kind else {
+            return;
+        };
+        for (key, nested) in table.iter_mut() {
+            if *step == "*" || key == step {
+                path.push(key.clone());
+                restore(nested, rest, path);
+                path.pop();
+            }
+        }
+    }
+    for pattern in SECRET_STRING_PATHS {
+        restore(merged, pattern, &mut Vec::new());
+    }
 }
 
 /// One step of a config key path: a table key or an array index.
@@ -375,7 +479,10 @@ fn adapter_section_missing(field: &str, adapter: &str, section: &str) -> Error {
 /// anything and `config check` runs it in every form, so the pre-flight check
 /// fails on the config the server would refuse to start with, with the same
 /// message, and neither opens a store or makes a network call to find out.
-/// The checks run in the order `build_service` builds the adapters.
+/// The checks run in the order `build_service` builds the adapters. Last come
+/// the settings of each `oidc` provider, on the roles that build providers
+/// (`provider_config_to_oidc`: a missing `client_id`, a malformed
+/// `endpoint_origins`, conflicting email-verification keys).
 pub fn check_required_adapters(config: &AppConfig) -> Result<(), Error> {
     let Some(repository) = config.repository.adapter else {
         return Err(adapter_not_set(
@@ -424,6 +531,22 @@ pub fn check_required_adapters(config: &AppConfig) -> Result<(), Error> {
             "webhook",
             "user_sync.webhook",
         ));
+    }
+
+    // Providers are built only where tokens are exchanged. The settings of
+    // an `oidc` provider are checked by the function its builder starts
+    // with; an `apple` provider reads its key file as it is built, so it is
+    // not checked here. Taken in name order, so the first error reported is
+    // the same on every run.
+    if config.server.role != ServerRole::Admin {
+        let mut names: Vec<&String> = config.providers.keys().collect();
+        names.sort();
+        for name in names {
+            let provider = &config.providers[name];
+            if matches!(provider.adapter, IdentityProviderAdapter::Oidc) {
+                provider_config_to_oidc(name, provider)?;
+            }
+        }
     }
     Ok(())
 }
@@ -534,10 +657,19 @@ fn without_placeholder_value(detail: &str, value: &Value, path: &str) -> String 
     let Ok(resolved) = resolve_placeholders_in_str(text, path) else {
         return detail.to_string();
     };
-    detail.replace(
-        &format!("{resolved:?}"),
-        "a value from a placeholder (not shown)",
-    )
+    // An error quotes the value as written or, for a URL, in the form that
+    // leaves its credentials and query out; either may have been trimmed.
+    const NOT_SHOWN: &str = "a value from a placeholder (not shown)";
+    let mut shown = detail.to_string();
+    for value in [resolved.as_str(), resolved.trim()] {
+        for quoted in [
+            format!("{value:?}"),
+            oidc_exchange_core::config::shown_url(value),
+        ] {
+            shown = shown.replace(&quoted, NOT_SHOWN);
+        }
+    }
+    shown
 }
 
 /// Describe the source that set the scalar `value` found at `path`.
@@ -558,11 +690,13 @@ fn value_source(value: &Value, path: &str) -> String {
     }
 }
 
+/// The origin `config::Environment` stamps on every value it supplies.
+const ENVIRONMENT_ORIGIN: &str = "the environment";
+
 /// Describe the source a `config::Value` origin names, for the value at `path`.
 fn origin_description(origin: Option<&str>, path: &str) -> String {
     match origin {
-        // The origin `config::Environment` stamps on every value it supplies.
-        Some("the environment") => match matching_env_var(path) {
+        Some(ENVIRONMENT_ORIGIN) => match matching_env_var(path) {
             Some(name) => format!("the {name} environment variable"),
             None => "an OIDC_EXCHANGE__ environment variable".to_string(),
         },
@@ -635,9 +769,8 @@ pub fn resolve_config_toml(toml_str: &str) -> Result<AppConfig, Error> {
 
 /// [`resolve_config_toml`], naming `source` as where any unknown key was set.
 fn resolve_config_toml_from(toml_str: &str, source: &str) -> Result<AppConfig, Error> {
-    let raw: toml::Value = toml::from_str(toml_str).map_err(|err| Error::ConfigError {
-        detail: format!("config TOML is invalid: {err}"),
-    })?;
+    let raw: toml::Value =
+        toml::from_str(toml_str).map_err(|err| toml_syntax_error(toml_str, &err, source))?;
     let defaults: toml::Value = toml::from_str(include_str!("../../../config/default.toml"))
         .map_err(|err| Error::ConfigError {
             detail: format!("committed default config is invalid: {err}"),
@@ -663,6 +796,7 @@ fn resolve_config_toml_from(toml_str: &str, source: &str) -> Result<AppConfig, E
 /// [`load_config`] is so config supplied through the bindings is rejected at
 /// construction on the same terms as an invalid config on disk at startup.
 pub fn parse_config(toml_str: &str) -> Result<AppConfig, Box<dyn std::error::Error>> {
+    check_toml_syntax(toml_str, "the supplied config TOML")?;
     let builder = Config::builder()
         .add_source(File::from_str(toml_str, FileFormat::Toml))
         .add_source(
@@ -3370,6 +3504,170 @@ mod load_config_tests {
         assert!(
             warnings.iter().all(|w| !w.contains("canary")),
             "{warnings:?}"
+        );
+    }
+
+    /// A secret made only of digits, or one that reads as a boolean or a
+    /// float, can be set through an environment variable and keeps its text.
+    /// `config` parses such a value as a number, which no secret setting
+    /// accepts and which loses a leading zero. Other settings still get the
+    /// parsed value.
+    #[test]
+    fn a_secret_that_looks_like_a_number_is_read_from_the_environment_as_written() {
+        let _env_lock = lock_test_environment();
+        let _guard = EnvVarGuard::set(&[
+            (
+                "OIDC_EXCHANGE__INTERNAL_API__SHARED_SECRET",
+                "00123456789012345678901234567890",
+            ),
+            ("OIDC_EXCHANGE__USER_SYNC__WEBHOOK__SECRET", "0042"),
+            ("OIDC_EXCHANGE__PROVIDERS__MY_IDP__CLIENT_SECRET", "1e5"),
+            ("OIDC_EXCHANGE__Providers__Other__Client_Secret", "true"),
+            ("OIDC_EXCHANGE__SERVER__PORT", "9090"),
+        ]);
+        let config = parse_config(
+            r#"
+                [user_sync.webhook]
+                url = "https://hooks.example.com/sync"
+
+                [providers.my_idp]
+                adapter = "oidc"
+                issuer = "https://idp.example.com"
+                client_id = "abc"
+
+                [providers.other]
+                adapter = "oidc"
+                issuer = "https://other.example.com"
+                client_id = "abc"
+            "#,
+        )
+        .expect("a secret of digits set through the environment loads");
+
+        assert_eq!(
+            config
+                .internal_api
+                .shared_secret
+                .as_ref()
+                .map(|secret| secret.expose().as_str()),
+            Some("00123456789012345678901234567890")
+        );
+        assert_eq!(
+            config
+                .user_sync
+                .webhook
+                .as_ref()
+                .map(|webhook| webhook.secret.expose().as_str()),
+            Some("0042")
+        );
+        let client_secret = |name: &str| {
+            config.providers[name]
+                .extra
+                .get("client_secret")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+        };
+        assert_eq!(client_secret("my_idp").as_deref(), Some("1e5"));
+        assert_eq!(client_secret("other").as_deref(), Some("true"));
+        assert_eq!(config.server.port, 9090);
+        assert!(
+            config.load_warnings.is_empty(),
+            "{:?}",
+            config.load_warnings
+        );
+    }
+
+    /// Text that is not valid TOML is refused by every loader with the place
+    /// of the error and without the line, which may hold a secret: the usual
+    /// mistake is a quote left off the value.
+    #[test]
+    fn a_toml_syntax_error_does_not_quote_the_line() {
+        let _env_lock = lock_test_environment();
+        const CANARY: &str = "CANARY0123456789";
+        for broken in [
+            format!("[internal_api]\nshared_secret = \"{CANARY}\n"),
+            format!("[internal_api]\nshared_secret = {CANARY}\n"),
+            format!("[internal_api]\nshared_secret = '{CANARY}\n"),
+            format!("[internal_api]\nshared_secret = \"\"\"{CANARY}\n"),
+            format!("[internal_api]\nshared_secret = \"{CANARY}\\q\"\n"),
+            format!("[internal_api]\nshared_secret = 12{CANARY}\n"),
+            format!("[internal_api]\nshared_secret = \"{CANARY}\" trailing\n"),
+            format!("[internal_api]\nshared_secret = \"a\"\nshared_secret = \"{CANARY}\"\n"),
+            format!("[internal_api\nshared_secret = \"{CANARY}\"\n"),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_toml(dir.path(), "default", &broken);
+            let file = dir.path().join("default.toml");
+            let file_str = file.to_str().expect("UTF-8 path");
+
+            let overlay_dir = tempfile::tempdir().expect("tempdir");
+            write_toml(overlay_dir.path(), "default", "");
+            write_toml(overlay_dir.path(), "broken", &broken);
+
+            let errors = [
+                parse_config(&broken).map(|_| ()).map_err(|e| e.to_string()),
+                resolve_config_toml(&broken)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                check_config_file(&file)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                load_config_from_file(file_str)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                load_config_from_dir(dir_str(dir.path()))
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                {
+                    let _guard = EnvVarGuard::set(&[("OIDC_EXCHANGE_ENV", "broken")]);
+                    load_config_from_dir(dir_str(overlay_dir.path()))
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                },
+            ];
+            for (index, result) in errors.into_iter().enumerate() {
+                let err = result.expect_err("TOML that does not parse is refused");
+                assert!(
+                    !err.contains(CANARY),
+                    "loader {index} quoted the line of {broken:?}: {err}"
+                );
+                assert!(
+                    err.contains("config TOML is invalid") && err.contains(" at line "),
+                    "loader {index} says where {broken:?} stops parsing: {err}"
+                );
+            }
+        }
+
+        let err = resolve_config_toml("[server]\nport = 1\nhost = \"h\n")
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            err.contains("the supplied config TOML does not parse at line 3, column "),
+            "{err}"
+        );
+    }
+
+    /// A URL that came through a placeholder is not repeated by an error,
+    /// also where the error would have shown it without its credentials.
+    #[test]
+    fn a_url_from_a_placeholder_is_not_repeated_in_any_form() {
+        let _env_lock = lock_test_environment();
+        let _guard = EnvVarGuard::set(&[(
+            "CANARY_WEBHOOK_URL",
+            "http://user:hunter2@canary-host.example/canary-path?token=hunter2",
+        )]);
+        let err =
+            parse_config("[user_sync.webhook]\nurl = \"${CANARY_WEBHOOK_URL}\"\nsecret = \"s\"\n")
+                .map(|_| ())
+                .expect_err("an http webhook URL is refused")
+                .to_string();
+        assert!(
+            !err.contains("canary-host") && !err.contains("hunter2"),
+            "{err}"
+        );
+        assert!(
+            err.contains("a value from a placeholder (not shown)")
+                && err.contains("through ${CANARY_WEBHOOK_URL}"),
+            "{err}"
         );
     }
 

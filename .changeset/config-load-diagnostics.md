@@ -10,6 +10,15 @@ An adapter selected without the table that configures it, such as `repository.ad
 
 The server binary now prints a startup error on stderr as `Error: ` followed by the message, instead of the error's internal form (`Error: ConfigError { detail: "…" }` with escaped quotes). The exit status is still non-zero.
 
-`internal_api.shared_secret`, `user_sync.webhook.secret`, `repository.postgres.url` and `session_repository.valkey.url` are no longer quoted in the error for a value that is not a string, such as a secret written without quotes or an environment variable made only of digits. A URL quoted in a configuration error no longer shows a `user:password@` written before its host.
+`oidc-exchange config check` now also runs the settings checks of each `oidc` provider, so a provider with no `client_id` fails the check with the error the server prints, `provider 'google': missing 'client_id'`.
 
-**Upgrading needs no action.** No config that loaded before is refused, except one that selects an adapter without its table, which the server already refused at startup. If you run `config check` in a pipeline, that step now fails on such a config, and any tool that reads the binary's stderr sees the new error form. Check new startup warnings for misspelt keys.
+Secrets no longer appear in what the service prints about its configuration:
+
+- `internal_api.shared_secret`, `user_sync.webhook.secret`, `repository.postgres.url` and `session_repository.valkey.url` are no longer quoted in the error for a value that is not a string, such as a secret written in a file without quotes.
+- A URL quoted in a configuration error no longer shows a `user:password@` written before its host, or its query string.
+- A file that is not valid TOML is reported by line and column. The error used to quote the line, which showed a secret that was missing its closing quote.
+- The summary `config check` prints on success now shows `<redacted>` for `repository.postgres.url`, `session_repository.valkey.url` and a provider's `client_secret`. It used to print them in full.
+
+A secret made only of digits can now be set through its `OIDC_EXCHANGE__…` environment variable. Before, the value was read as a number and the service refused to start. This applies to the four settings above and to `providers.<name>.client_secret`, which was silently dropped.
+
+**Upgrading needs no action.** No config that loaded before is refused, except one the server already refused at startup: one that selects an adapter without its table, or an `oidc` provider with invalid settings. If you run `config check` in a pipeline, that step now fails on such a config, and any tool that reads the binary's stderr or the `config check` summary sees the new forms. Check new startup warnings for misspelt keys.
