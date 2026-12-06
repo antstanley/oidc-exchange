@@ -601,8 +601,7 @@ async fn seed_users_via_api(app: &Router, count: usize, tag: &str) -> Vec<String
 }
 
 /// GET /internal/users with an optional query string. The body is parsed as
-/// JSON when present — extractor-level rejections (e.g. a negative limit)
-/// answer with a plain-text body, rendered here as JSON null.
+/// JSON when present and rendered as JSON null otherwise.
 async fn get_users_page(app: &Router, query: &str) -> (StatusCode, serde_json::Value) {
     let uri = if query.is_empty() {
         "/internal/users".to_string()
@@ -774,9 +773,11 @@ async fn list_users_rejects_offset_zero_limit_and_tampered_cursor() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "invalid_request");
 
-    // A non-numeric limit is a malformed query, rejected by the extractor.
-    let (status, _) = get_users_page(&app, "limit=-3").await;
+    // A non-numeric limit is a malformed query, rejected by the extractor
+    // in the same envelope.
+    let (status, body) = get_users_page(&app, "limit=-3").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_request");
 
     // A tampered cursor never silently restarts the listing.
     let (status, body) = get_users_page(&app, "cursor=garbage").await;
@@ -2083,6 +2084,179 @@ async fn an_oversized_json_body_keeps_the_body_limit_413() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// The description of a path parameter whose percent-encoding is not UTF-8.
+const NOT_UTF8_PATH: &str = "malformed request path: a path parameter is not valid UTF-8";
+
+/// The description of a query string the route cannot read.
+const MALFORMED_QUERY: &str =
+    "malformed query string: a parameter is repeated or its value has the wrong type";
+
+/// Assert the `400 (invalid_request)` envelope with `description`, and that the
+/// body repeats none of the caller's input or axum's plain-text wording.
+async fn assert_invalid_request_envelope(
+    response: axum::response::Response,
+    description: &str,
+    what: &str,
+) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{what}");
+    assert_eq!(
+        response.headers().get("content-type").unwrap(),
+        "application/json",
+        "{what}"
+    );
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&bytes);
+    let body: serde_json::Value =
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| panic!("{what}: not JSON: {text}"));
+    assert_eq!(
+        body,
+        json!({"error": "invalid_request", "error_description": description}),
+        "{what}"
+    );
+    for leak in [
+        "Invalid URL",
+        "Invalid UTF-8",
+        "Failed to deserialize",
+        "invalid digit",
+        "duplicate field",
+        "abc",
+        "`id`",
+    ] {
+        assert!(!text.contains(leak), "{what}: body leaks {leak:?}: {text}");
+    }
+}
+
+/// A path parameter whose percent-encoding is not valid UTF-8 is the
+/// `400 (invalid_request)` envelope on every internal route that takes one,
+/// never axum's plain-text `Invalid URL: …`, and is refused before the body
+/// is read: a valid body changes nothing.
+#[tokio::test]
+async fn a_path_parameter_that_is_not_utf8_is_the_invalid_request_envelope() {
+    let app = build_admin_plane();
+    const JSON: Option<&str> = Some("application/json");
+    let cases: Vec<(&str, &str, Option<&str>, String)> = vec![
+        ("GET", "/internal/users/%ff", None, String::new()),
+        (
+            "PATCH",
+            "/internal/users/%ff",
+            JSON,
+            json!({"email": "x@example.com"}).to_string(),
+        ),
+        ("DELETE", "/internal/users/%ff", None, String::new()),
+        ("GET", "/internal/users/%ff/claims", None, String::new()),
+        (
+            "PUT",
+            "/internal/users/%ff/claims",
+            JSON,
+            json!({"a": 1}).to_string(),
+        ),
+        (
+            "PATCH",
+            "/internal/users/%ff/claims",
+            JSON,
+            json!({"a": 1}).to_string(),
+        ),
+        ("DELETE", "/internal/users/%ff/claims", None, String::new()),
+        ("GET", "/internal/users/%ff/sessions", None, String::new()),
+        (
+            "DELETE",
+            "/internal/users/%ff/sessions",
+            None,
+            String::new(),
+        ),
+        (
+            "DELETE",
+            "/internal/users/usr_x/sessions/%c3%28",
+            None,
+            String::new(),
+        ),
+        (
+            "PATCH",
+            "/internal/users/%ff/sessions/ses_x/scopes",
+            JSON,
+            json!({"scopes": []}).to_string(),
+        ),
+        (
+            "PATCH",
+            "/internal/users/usr_x/sessions/%ff/scopes",
+            JSON,
+            json!({"scopes": []}).to_string(),
+        ),
+        // The path is decided before the body: an unusable body on a bad
+        // path is still the path's refusal.
+        ("PATCH", "/internal/users/%ff", JSON, "{bogus".to_string()),
+    ];
+    for (method, uri, content_type, body) in cases {
+        let what = format!("{method} {uri} {body}");
+        let response = send_raw(&app, method, uri, content_type, body).await;
+        assert_invalid_request_envelope(response, NOT_UTF8_PATH, &what).await;
+    }
+}
+
+/// A `GET /internal/users` query the route cannot read — a `limit` that is not
+/// an unsigned 32-bit integer, or a repeated parameter — is the
+/// `400 (invalid_request)` envelope with a fixed description, never axum's
+/// plain-text `Failed to deserialize query string: …`, which repeats the
+/// caller's input.
+#[tokio::test]
+async fn an_unreadable_list_users_query_is_the_invalid_request_envelope() {
+    let app = build_admin_plane();
+    for query in [
+        "limit=abc",
+        "limit=-3",
+        "limit=1.5",
+        "limit=4294967296",
+        "limit=",
+        "limit=1&limit=2",
+        "cursor=abc&cursor=abc",
+    ] {
+        let uri = format!("/internal/users?{query}");
+        let response = send_raw(&app, "GET", &uri, None, Body::empty()).await;
+        assert_invalid_request_envelope(response, MALFORMED_QUERY, &uri).await;
+    }
+}
+
+/// Authentication is decided before the path, query and body are read: a
+/// request without a valid operator credential gets the `401`, whatever they
+/// are, so a refusal tells an unauthenticated caller nothing about a route.
+#[tokio::test]
+async fn a_bad_path_or_query_without_a_credential_is_still_the_401() {
+    let app = build_admin_plane();
+    for (method, uri) in [
+        ("GET", "/internal/users/%ff"),
+        ("PATCH", "/internal/users/%ff"),
+        ("DELETE", "/internal/users/%ff/sessions"),
+        ("DELETE", "/internal/users/usr_x/sessions/%ff"),
+        ("PATCH", "/internal/users/%ff/sessions/%ff/scopes"),
+        ("GET", "/internal/users?limit=abc"),
+        ("GET", "/internal/users?limit=1&limit=2"),
+        (
+            "DELETE",
+            "/internal/users/usr_x/sessions?session_kind=bogus",
+        ),
+    ] {
+        for authorization in [None, Some("Bearer wrong-secret")] {
+            let what = format!("{method} {uri} {authorization:?}");
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json");
+            if let Some(authorization) = authorization {
+                builder = builder.header("authorization", authorization);
+            }
+            let response = app
+                .clone()
+                .oneshot(builder.body(Body::from("{bogus")).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{what}");
+            let body = body_to_json(response.into_body()).await;
+            assert_eq!(body["error"], "unauthorized", "{what}");
+            assert!(!body.to_string().contains("malformed"), "{what}: {body}");
+        }
+    }
 }
 
 /// Authentication is decided before the body is read: a request without a

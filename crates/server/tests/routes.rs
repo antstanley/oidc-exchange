@@ -578,6 +578,112 @@ async fn revoke_empty_token_returns_400() {
     assert_eq!(json["error"], "invalid_request");
 }
 
+/// POST `body` to `path` with an optional `Content-Type`.
+async fn post_raw(
+    app: &Router,
+    path: &str,
+    content_type: Option<&str>,
+    body: impl Into<Body>,
+) -> axum::response::Response {
+    let mut builder = Request::builder().method("POST").uri(path);
+    if let Some(content_type) = content_type {
+        builder = builder.header("content-type", content_type);
+    }
+    app.clone()
+        .oneshot(builder.body(body.into()).unwrap())
+        .await
+        .unwrap()
+}
+
+/// Assert RFC 6749 §5.2's JSON `400 invalid_request` with `description`, and
+/// that nothing of axum's plain-text refusal reaches the caller.
+async fn assert_invalid_request_json(
+    response: axum::response::Response,
+    description: &str,
+    what: &str,
+) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{what}");
+    assert_eq!(
+        response.headers().get("content-type").unwrap(),
+        "application/json",
+        "{what}"
+    );
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&bytes);
+    let json: serde_json::Value =
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| panic!("{what}: not JSON: {text}"));
+    assert_eq!(
+        json,
+        serde_json::json!({"error": "invalid_request", "error_description": description}),
+        "{what}"
+    );
+    for leak in [
+        "Failed to deserialize",
+        "missing field",
+        "Content-Type",
+        "duplicate",
+    ] {
+        assert!(!text.contains(leak), "{what}: body leaks {leak:?}: {text}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4d. POST /revoke answers a form it cannot read with the JSON 400
+//     invalid_request (RFC 7009 §2.2.1 → RFC 6749 §5.2), never axum's
+//     plain-text 422 or 415
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn revoke_missing_token_is_400_invalid_request_envelope_not_422() {
+    let (app, _session_repo) = build_test_app();
+    const FORM: Option<&str> = Some("application/x-www-form-urlencoded");
+    for body in ["token_type_hint=refresh_token", ""] {
+        let response = post_raw(&app, "/revoke", FORM, body).await;
+        assert_invalid_request_json(response, "missing required parameter: token", body).await;
+    }
+}
+
+#[tokio::test]
+async fn revoke_unreadable_form_is_400_invalid_request_envelope_not_415() {
+    let (app, _session_repo) = build_test_app();
+    for (content_type, body) in [
+        (None, "token=abc"),
+        (Some("application/json"), r#"{"token":"abc"}"#),
+        (Some("text/plain"), "token=abc"),
+        // A repeated parameter is a form serde cannot read.
+        (
+            Some("application/x-www-form-urlencoded"),
+            "token=abc&token=def",
+        ),
+    ] {
+        let response = post_raw(&app, "/revoke", content_type, body).await;
+        assert_invalid_request_json(
+            response,
+            "malformed request body: expected a urlencoded form",
+            &format!("{content_type:?} {body}"),
+        )
+        .await;
+    }
+}
+
+/// A body over the body limit is not a malformed form: `/revoke` and `/token`
+/// both keep the body limit's `413`.
+#[tokio::test]
+async fn an_oversized_form_keeps_the_body_limit_413() {
+    let (app, _session_repo) = build_test_app();
+    let padding = "a".repeat(oidc_exchange_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES);
+    for (path, body) in [
+        ("/revoke", format!("token={padding}")),
+        (
+            "/token",
+            format!("grant_type=refresh_token&refresh_token={padding}"),
+        ),
+    ] {
+        let response = post_raw(&app, path, Some("application/x-www-form-urlencoded"), body).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5. GET /keys returns JWKS
 // ---------------------------------------------------------------------------

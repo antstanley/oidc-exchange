@@ -14,7 +14,7 @@ pub struct RenderedOAuthErrorCode(pub &'static str);
 
 #[derive(Serialize)]
 struct ErrorResponse {
-    error: String,
+    error: &'static str,
     error_description: String,
 }
 
@@ -39,10 +39,10 @@ impl IntoResponse for ApiError {
         match self {
             ApiError::UnsupportedGrantType => {
                 let body = ErrorResponse {
-                    error: "unsupported_grant_type".to_string(),
+                    error: "unsupported_grant_type",
                     error_description: "The grant_type parameter is not supported".to_string(),
                 };
-                oauth_error_response(StatusCode::BAD_REQUEST, body, "unsupported_grant_type")
+                oauth_error_response(StatusCode::BAD_REQUEST, body)
             }
             ApiError::Domain(err) => {
                 let retry_after = match &err {
@@ -53,10 +53,9 @@ impl IntoResponse for ApiError {
                 let mut response = oauth_error_response(
                     status,
                     ErrorResponse {
-                        error: error_code.clone(),
+                        error: error_code,
                         error_description: description,
                     },
-                    &error_code,
                 );
                 if let Some(retry_after_secs) = retry_after {
                     let value =
@@ -74,29 +73,19 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn oauth_error_response(status: StatusCode, body: ErrorResponse, error_code: &str) -> Response {
+/// Render the envelope and record its `error` code for the access log. The
+/// code is the body's own `&'static str`, so every code the mapping can emit
+/// is recorded; there is no second list of codes to fall out of step with it.
+fn oauth_error_response(status: StatusCode, body: ErrorResponse) -> Response {
+    let error_code = body.error;
     let mut response = (status, Json(body)).into_response();
     response
         .extensions_mut()
-        .insert(RenderedOAuthErrorCode(match error_code {
-            "invalid_request" => "invalid_request",
-            "invalid_grant" => "invalid_grant",
-            "invalid_token" => "invalid_token",
-            "invalid_client" => "invalid_client",
-            "invalid_target" => "invalid_target",
-            "invalid_scope" => "invalid_scope",
-            "unsupported_grant_type" => "unsupported_grant_type",
-            "access_denied" => "access_denied",
-            "not_found" => "not_found",
-            "conflict" => "conflict",
-            "server_error" => "server_error",
-            "slow_down" => "slow_down",
-            _ => unreachable!("map_domain_error emits a closed OAuth error code set"),
-        }));
+        .insert(RenderedOAuthErrorCode(error_code));
     response
 }
 
-fn map_domain_error(err: &Error) -> (StatusCode, String, String) {
+fn map_domain_error(err: &Error) -> (StatusCode, &'static str, String) {
     let (status, error_code, description) = map_domain_error_inner(err);
 
     // Every mapped class — not only server errors — logs its full internal Display
@@ -130,17 +119,17 @@ fn map_domain_error(err: &Error) -> (StatusCode, String, String) {
     (status, error_code, description)
 }
 
-fn map_domain_error_inner(err: &Error) -> (StatusCode, String, String) {
+fn map_domain_error_inner(err: &Error) -> (StatusCode, &'static str, String) {
     let description_for = |err: &Error| err.client_description().to_string();
     match err {
         Error::InvalidGrant { .. } => (
             StatusCode::BAD_REQUEST,
-            "invalid_grant".to_string(),
+            "invalid_grant",
             description_for(err),
         ),
         Error::InvalidToken { .. } => (
             StatusCode::UNAUTHORIZED,
-            "invalid_token".to_string(),
+            "invalid_token",
             description_for(err),
         ),
         // `InvalidRequest` reasons are curated at the parse boundary from a
@@ -148,11 +137,9 @@ fn map_domain_error_inner(err: &Error) -> (StatusCode, String, String) {
         // "X is not a parameter of the Y grant") — they never embed caller
         // values or upstream detail, so naming the offending parameter is
         // safe and required by the strict-parse contract (04-http-api.md).
-        Error::InvalidRequest { reason } => (
-            StatusCode::BAD_REQUEST,
-            "invalid_request".to_string(),
-            reason.clone(),
-        ),
+        Error::InvalidRequest { reason } => {
+            (StatusCode::BAD_REQUEST, "invalid_request", reason.clone())
+        }
         // RFC 6749 §5.2 `invalid_client`, but 400 rather than 401: every
         // OAuth 2.1 client is public, so there is no authentication scheme to
         // name in a `WWW-Authenticate` challenge. The fixed description never
@@ -163,49 +150,37 @@ fn map_domain_error_inner(err: &Error) -> (StatusCode, String, String) {
         // `400 invalid_client`, never a 500 or internal detail.
         Error::InvalidClient { .. } | Error::CimdRejected { .. } => (
             StatusCode::BAD_REQUEST,
-            "invalid_client".to_string(),
+            "invalid_client",
             description_for(err),
         ),
         Error::InvalidTarget { .. } => (
             StatusCode::BAD_REQUEST,
-            "invalid_target".to_string(),
+            "invalid_target",
             description_for(err),
         ),
         Error::InvalidScope { .. } => (
             StatusCode::BAD_REQUEST,
-            "invalid_scope".to_string(),
+            "invalid_scope",
             description_for(err),
         ),
         Error::UnknownProvider { .. } => (
             StatusCode::BAD_REQUEST,
-            "invalid_request".to_string(),
+            "invalid_request",
             description_for(err),
         ),
-        Error::AccessDenied { .. } => (
-            StatusCode::FORBIDDEN,
-            "access_denied".to_string(),
-            description_for(err),
-        ),
-        Error::UserSuspended { user_id: _ } => (
-            StatusCode::FORBIDDEN,
-            "access_denied".to_string(),
-            description_for(err),
-        ),
+        Error::AccessDenied { .. } => {
+            (StatusCode::FORBIDDEN, "access_denied", description_for(err))
+        }
+        Error::UserSuspended { user_id: _ } => {
+            (StatusCode::FORBIDDEN, "access_denied", description_for(err))
+        }
         Error::Unauthorized { .. } => (
             StatusCode::UNAUTHORIZED,
-            "unauthorized".to_string(),
+            "unauthorized",
             description_for(err),
         ),
-        Error::Conflict { .. } => (
-            StatusCode::CONFLICT,
-            "conflict".to_string(),
-            description_for(err),
-        ),
-        Error::NotFound { .. } => (
-            StatusCode::NOT_FOUND,
-            "not_found".to_string(),
-            description_for(err),
-        ),
+        Error::Conflict { .. } => (StatusCode::CONFLICT, "conflict", description_for(err)),
+        Error::NotFound { .. } => (StatusCode::NOT_FOUND, "not_found", description_for(err)),
         // A throttled caller must back off; the Retry-After header on the
         // auth layer's own 429 carries the authoritative window. This arm is
         // the defensive in-handler mapping for the same variant.
@@ -213,17 +188,17 @@ fn map_domain_error_inner(err: &Error) -> (StatusCode, String, String) {
             retry_after_secs: _,
         } => (
             StatusCode::TOO_MANY_REQUESTS,
-            "slow_down".to_string(),
+            "slow_down",
             "too many authentication attempts".to_string(),
         ),
         Error::ProviderError { .. } => (
             StatusCode::BAD_GATEWAY,
-            "server_error".to_string(),
+            "server_error",
             description_for(err),
         ),
         Error::ProviderTimeout { .. } => (
             StatusCode::GATEWAY_TIMEOUT,
-            "server_error".to_string(),
+            "server_error",
             description_for(err),
         ),
         Error::StoreError { .. }
@@ -233,7 +208,7 @@ fn map_domain_error_inner(err: &Error) -> (StatusCode, String, String) {
         | Error::SyncError { .. }
         | Error::ConfigError { .. } => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error".to_string(),
+            "server_error",
             description_for(err),
         ),
     }
@@ -299,7 +274,9 @@ mod tests {
     /// returns `(status, error_code, description, all_captured_events)` so a test can
     /// assert on both the response mapping and the log side effect — at any level — in
     /// one place. Callers filter by level: 5xx mappings log at `error`, 4xx at `warn`.
-    fn map_domain_error_capturing(err: &Error) -> (StatusCode, String, String, Vec<CapturedEvent>) {
+    fn map_domain_error_capturing(
+        err: &Error,
+    ) -> (StatusCode, &'static str, String, Vec<CapturedEvent>) {
         let events: Arc<Mutex<Vec<CapturedEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let capture = EventCaptureLayer {
             events: events.clone(),
@@ -716,6 +693,122 @@ mod tests {
             !body.to_string().contains("SENTINEL"),
             "invalid_client body must never echo the presented client_id"
         );
+    }
+
+    /// Every domain error renders, and the code recorded for the access log is
+    /// the body's `error`. `Unauthorized` (401 `unauthorized`) once had a
+    /// mapping but no recorded code, so rendering it panicked.
+    #[tokio::test]
+    async fn every_domain_error_renders_and_records_its_code() {
+        use oidc_exchange_core::domain::CimdRejectionReason;
+        let detail = || "detail".to_string();
+        let cases = [
+            (
+                Error::InvalidGrant { reason: detail() },
+                400,
+                "invalid_grant",
+            ),
+            (
+                Error::InvalidToken { reason: detail() },
+                401,
+                "invalid_token",
+            ),
+            (
+                Error::InvalidRequest { reason: detail() },
+                400,
+                "invalid_request",
+            ),
+            (
+                Error::InvalidTarget { reason: detail() },
+                400,
+                "invalid_target",
+            ),
+            (
+                Error::InvalidScope { reason: detail() },
+                400,
+                "invalid_scope",
+            ),
+            (
+                Error::InvalidClient { reason: detail() },
+                400,
+                "invalid_client",
+            ),
+            (
+                Error::CimdRejected {
+                    reason: CimdRejectionReason::FetchFailed,
+                    detail: detail(),
+                },
+                400,
+                "invalid_client",
+            ),
+            (
+                Error::UnknownProvider { provider: detail() },
+                400,
+                "invalid_request",
+            ),
+            (
+                Error::AccessDenied { reason: detail() },
+                403,
+                "access_denied",
+            ),
+            (
+                Error::UserSuspended { user_id: detail() },
+                403,
+                "access_denied",
+            ),
+            (
+                Error::Unauthorized { reason: detail() },
+                401,
+                "unauthorized",
+            ),
+            (Error::Conflict { detail: detail() }, 409, "conflict"),
+            (Error::NotFound { detail: detail() }, 404, "not_found"),
+            (
+                Error::TooManyRequests {
+                    retry_after_secs: 3,
+                },
+                429,
+                "slow_down",
+            ),
+            (
+                Error::ProviderError {
+                    provider: detail(),
+                    detail: detail(),
+                },
+                502,
+                "server_error",
+            ),
+            (
+                Error::ProviderTimeout { provider: detail() },
+                504,
+                "server_error",
+            ),
+            (Error::StoreError { detail: detail() }, 500, "server_error"),
+            (Error::KeyError { detail: detail() }, 500, "server_error"),
+            (Error::AuditError { detail: detail() }, 500, "server_error"),
+            (
+                Error::SecurityAuditDurability { detail: detail() },
+                500,
+                "server_error",
+            ),
+            (Error::SyncError { detail: detail() }, 500, "server_error"),
+            (Error::ConfigError { detail: detail() }, 500, "server_error"),
+        ];
+        for (err, status, code) in cases {
+            let what = format!("{err:?}");
+            let response = ApiError::Domain(err).into_response();
+            assert_eq!(
+                response
+                    .extensions()
+                    .get::<RenderedOAuthErrorCode>()
+                    .map(|code| code.0),
+                Some(code),
+                "{what}"
+            );
+            let (rendered, body) = response_to_json(response).await;
+            assert_eq!(rendered.as_u16(), status, "{what}");
+            assert_eq!(body["error"], code, "{what}");
+        }
     }
 
     #[test]

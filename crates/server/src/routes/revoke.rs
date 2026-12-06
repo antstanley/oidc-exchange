@@ -1,17 +1,51 @@
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, FromRequest, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::{Form, Json};
+use axum::Json;
 use serde::{Deserialize, Serialize};
 
+use crate::error::ApiError;
+use crate::extract::FormBody;
 use crate::middleware::audit_context::AuditContext;
 use crate::state::AppState;
+use oidc_exchange_core::error::Error;
 use oidc_exchange_core::service::revoke::RevokeRequest;
 
-#[derive(Deserialize)]
+/// The `POST /revoke` form (RFC 7009 §2.1).
 pub struct RevokeForm {
     pub token: String,
     pub token_type_hint: Option<String>,
+}
+
+/// All-optional mirror of `RevokeForm`, read only inside its extractor: a
+/// form without `token` must deserialize here so the extractor can answer
+/// RFC 6749 §5.2's JSON `400 invalid_request` (RFC 7009 §2.2.1) instead of
+/// axum's plain-text `422`.
+#[derive(Deserialize)]
+struct RawRevokeForm {
+    token: Option<String>,
+    token_type_hint: Option<String>,
+}
+
+impl<S> FromRequest<S> for RevokeForm
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
+        let FormBody(raw) = FormBody::<RawRevokeForm>::from_request(req, state).await?;
+        let Some(token) = raw.token else {
+            return Err(ApiError::from(Error::InvalidRequest {
+                reason: "missing required parameter: token".to_string(),
+            })
+            .into_response());
+        };
+        Ok(RevokeForm {
+            token,
+            token_type_hint: raw.token_type_hint,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -23,9 +57,9 @@ struct RevokeErrorBody {
 pub async fn revoke_handler(
     State(state): State<AppState>,
     Extension(audit_ctx): Extension<AuditContext>,
-    Form(form): Form<RevokeForm>,
+    form: RevokeForm,
 ) -> impl IntoResponse {
-    // Validate at the boundary: axum's `Form` extractor accepts an empty
+    // Validate at the boundary: the form extractor accepts an empty
     // `token=` value as a valid (blank) `String`, but a blank token can
     // never verify or hash to a real session. Reject it here as
     // `invalid_request` rather than letting untrusted client input reach
