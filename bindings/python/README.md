@@ -44,7 +44,7 @@ issuer = "https://auth.example.com"
 application = oidc.wsgi_app()
 ```
 
-A request body sent with `Transfer-Encoding: chunked` works under servers that de-chunk it, such as gunicorn, waitress and Werkzeug's development server. wsgiref and Django's `runserver` pass a chunked body on without a length, so the app answers it with `411 Length Required`; clients of those servers need to send a `Content-Length`.
+A request body sent with `Transfer-Encoding: chunked` works under servers that de-chunk it, such as gunicorn, waitress and Werkzeug's development server. wsgiref and Django's `runserver` pass a chunked body on without a length, so the app answers it with `411 Length Required`; clients of those servers need to send a `Content-Length`. A request that reaches the app with both a `Content-Length` and a `Transfer-Encoding` is answered with `400`.
 
 ### Direct request handling
 

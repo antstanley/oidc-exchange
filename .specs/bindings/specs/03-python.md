@@ -80,7 +80,11 @@ empty path counts as `/`. Invalid config raises `RuntimeError` at construction.
     with an empty one.
 
   A server that buffers a chunked body and sets `CONTENT_LENGTH` itself, such as waitress, takes
-  the ordinary path. Standard WSGI merges repeated headers; a server that keeps them can pass
+  the ordinary path. A request that reaches the app with both a `CONTENT_LENGTH` and a
+  `transfer-encoding` is framed two ways (RFC 9112 §6.3) and is answered with `400` before the body
+  is read. gunicorn refuses such a request itself and waitress passes only the length of the body
+  it de-chunked, so this applies to servers that pass both on: Werkzeug's development server,
+  wsgiref and Django's `runserver`. Standard WSGI merges repeated headers; a server that keeps them can pass
   ordered pairs in `environ["oidc_exchange.headers"]`.
 
 Neither adapter builds a URI, strips a prefix, or collapses a header; the WSGI app changes only the
@@ -102,7 +106,8 @@ built in a `manylinux_2_28` container; platforms: `manylinux_2_28_{x86_64,aarch6
 health/keys/discovery endpoints, 404, async handling, invalid request dicts, and the release of the
 GIL during a request. `test_asgi.py` (with `httpx`) and `test_wsgi.py` (with `werkzeug`) cover the
 adapters, including bodies at and just above the limit, bad and empty `CONTENT_LENGTH` values,
-bodies with no length on terminated and unterminated input, and a chunked request sent over a
+bodies with no length on terminated and unterminated input, a length beside a
+`transfer-encoding`, and a chunked request sent over a
 socket to the WSGI app served by Werkzeug's server and by `wsgiref.simple_server`.
 
 ## Assumptions and open questions

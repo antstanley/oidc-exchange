@@ -117,6 +117,12 @@ def make_wsgi_app(oidc: OidcExchange, max_request_body_bytes: int | None = None)
             return _error(start_response, "400 Bad Request")
         headers = _headers(environ)
         stream = environ["wsgi.input"]
+        if content_length is not None and _declares_transfer_coding(headers):
+            # Two framings for one body (RFC 9112 6.3). Servers that settle it themselves never
+            # show the app both: gunicorn refuses the request and waitress keeps only the length
+            # of what it de-chunked. From the others the length is the client's own figure, which
+            # would cut a de-chunked body short or take raw chunk framing for the body.
+            return _error(start_response, "400 Bad Request")
         if content_length is not None:
             if content_length > limit:
                 return _error(start_response, "413 Payload Too Large")

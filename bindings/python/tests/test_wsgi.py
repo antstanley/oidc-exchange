@@ -448,6 +448,83 @@ def test_wsgi_asks_for_a_length_when_a_coded_body_has_no_end(environ):
     assert recorder.request == {}
 
 
+@pytest.mark.parametrize(
+    "environ",
+    [
+        # Werkzeug's server de-chunks the body but passes the client's Content-Length on.
+        {"CONTENT_LENGTH": "3", "HTTP_TRANSFER_ENCODING": "chunked", "wsgi.input_terminated": True},
+        # wsgiref and Django's runserver pass both on, over the raw chunked stream.
+        {"CONTENT_LENGTH": "3", "HTTP_TRANSFER_ENCODING": "chunked"},
+        {"CONTENT_LENGTH": "3", "HTTP_TRANSFER_ENCODING": "gzip"},
+        {"CONTENT_LENGTH": "0", "HTTP_TRANSFER_ENCODING": "chunked"},
+        {"CONTENT_LENGTH": "3", "oidc_exchange.headers": [("Transfer-Encoding", "chunked")]},
+    ],
+)
+def test_wsgi_refuses_a_body_framed_by_both_a_length_and_a_transfer_coding(environ):
+    """A length and a transfer-encoding disagree about where the body ends: 400, nothing read."""
+    from oidc_exchange._wsgi import make_wsgi_app
+
+    recorder = _Recorder()
+    app = make_wsgi_app(cast(OidcExchange, recorder))
+    stream = _CountingStream(b"abcdef")
+    status, body = _call(
+        app, {"REQUEST_METHOD": "POST", "PATH_INFO": "/token", "wsgi.input": stream, **environ}
+    )
+    assert (status, body) == (400, b"")
+    assert stream.taken == 0
+    assert recorder.request == {}
+
+
+def test_wsgi_ignores_an_empty_transfer_encoding_beside_a_length():
+    """An empty transfer-encoding declares no coding, so the length frames the body as usual."""
+    from oidc_exchange._wsgi import make_wsgi_app
+
+    recorder = _Recorder()
+    app = make_wsgi_app(cast(OidcExchange, recorder))
+    status, _ = _call(
+        app,
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/token",
+            "CONTENT_LENGTH": "3",
+            "HTTP_TRANSFER_ENCODING": " ",
+            "wsgi.input": io.BytesIO(b"abc"),
+        },
+    )
+    assert status == 200
+    assert recorder.request["body"] == b"abc"
+
+
+class _TrickleStream(_CountingStream):
+    """A stream that hands over one byte per read, however many are asked for."""
+
+    def read(self, size: int | None = -1) -> bytes:
+        return super().read(1 if size else 0)
+
+
+@pytest.mark.parametrize(("length", "expected"), [(4, 200), (5, 413), (64, 413)])
+def test_wsgi_caps_a_terminated_body_that_arrives_in_short_reads(length, expected):
+    """Short reads are added up to the end of the stream, and still stop one byte past the cap."""
+    from oidc_exchange._wsgi import make_wsgi_app
+
+    recorder = _Recorder()
+    app = make_wsgi_app(cast(OidcExchange, recorder), max_request_body_bytes=4)
+    stream = _TrickleStream(b"x" * length)
+    status, _ = _call(
+        app,
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/token",
+            "wsgi.input_terminated": True,
+            "wsgi.input": stream,
+        },
+    )
+    assert status == expected
+    assert stream.taken == min(length, 5)
+    if expected == 200:
+        assert recorder.request["body"] == b"x" * length
+
+
 def _post_chunked(port: int) -> bytes:
     """Send a chunked form POST to /token over a raw socket and return the whole response."""
     request = (
