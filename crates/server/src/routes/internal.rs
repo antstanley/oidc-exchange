@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::ApiError;
+use crate::extract::JsonBody;
 use crate::middleware::cache_control::no_store_layer;
 use crate::middleware::internal_auth::internal_auth_layer;
 use crate::state::AppState;
@@ -100,14 +101,16 @@ pub async fn get_oauth_transaction(
 }
 
 /// `POST /internal/oauth/transactions/{txId}/approve`: `200`
-/// `OAuthApproveResponse`; `403` on a consent-nonce mismatch (transaction
+/// `OAuthApproveResponse`; `400 invalid_request` for a body that is not an
+/// `OAuthApproveRequest` ([`JsonBody`] refuses it before this runs, so the
+/// transaction is untouched); `403` on a consent-nonce mismatch (transaction
 /// preserved) or for a suspended user (transaction consumed); `404` when
 /// unknown, expired, or in any other state, or for a deleted user.
 pub async fn approve_oauth_transaction(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
     Path(tx_id): Path<String>,
-    Json(request): Json<OAuthApproveRequest>,
+    JsonBody(request): JsonBody<OAuthApproveRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let response = state
         .service
@@ -117,13 +120,16 @@ pub async fn approve_oauth_transaction(
 }
 
 /// `POST /internal/oauth/transactions/{txId}/deny`: `200`
-/// `OAuthDenyResponse`; `403` on a consent-nonce mismatch (transaction
-/// preserved); `404` when unknown, expired, or in any other state.
+/// `OAuthDenyResponse`; `400 invalid_request` for a body that is not an
+/// `OAuthDenyRequest`, such as an unsupported `error` ([`JsonBody`] refuses
+/// it before this runs, so the transaction is untouched); `403` on a
+/// consent-nonce mismatch (transaction preserved); `404` when unknown,
+/// expired, or in any other state.
 pub async fn deny_oauth_transaction(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
     Path(tx_id): Path<String>,
-    Json(request): Json<OAuthDenyRequest>,
+    JsonBody(request): JsonBody<OAuthDenyRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let response = state
         .service
@@ -326,7 +332,7 @@ pub async fn narrow_user_session_scopes(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
     Path((id, session_id)): Path<(String, String)>,
-    Json(request): Json<NarrowSessionScopesRequest>,
+    JsonBody(request): JsonBody<NarrowSessionScopesRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let summary = state
         .service
@@ -342,7 +348,7 @@ pub async fn narrow_user_session_scopes(
 pub async fn create_user(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
-    Json(new_user): Json<NewUser>,
+    JsonBody(new_user): JsonBody<NewUser>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = state
         .service
@@ -373,7 +379,7 @@ pub async fn update_user(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
     Path(id): Path<String>,
-    Json(patch): Json<UserPatch>,
+    JsonBody(patch): JsonBody<UserPatch>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = state
         .service
@@ -407,7 +413,7 @@ pub async fn set_claims(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
     Path(id): Path<String>,
-    Json(claims): Json<HashMap<String, Value>>,
+    JsonBody(claims): JsonBody<HashMap<String, Value>>,
 ) -> Result<impl IntoResponse, ApiError> {
     state
         .service
@@ -420,7 +426,7 @@ pub async fn merge_claims(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
     Path(id): Path<String>,
-    Json(claims): Json<HashMap<String, Value>>,
+    JsonBody(claims): JsonBody<HashMap<String, Value>>,
 ) -> Result<impl IntoResponse, ApiError> {
     state
         .service

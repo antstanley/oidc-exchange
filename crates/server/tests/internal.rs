@@ -1913,3 +1913,219 @@ async fn patch_scopes_rejections_map_to_400_and_404() {
         "rejections change nothing"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Request bodies the routes cannot use
+// ---------------------------------------------------------------------------
+
+/// Send `body` to `uri` with `method` and the operator credential.
+async fn send_raw(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    content_type: Option<&str>,
+    body: impl Into<Body>,
+) -> axum::response::Response {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {TEST_SECRET}"));
+    if let Some(content_type) = content_type {
+        builder = builder.header("content-type", content_type);
+    }
+    app.clone()
+        .oneshot(builder.body(body.into()).unwrap())
+        .await
+        .unwrap()
+}
+
+/// Every JSON-bodied internal route answers a body it cannot use with the
+/// `400 (invalid_request)` envelope naming the schema type, never axum's
+/// plain-text `415`, `400` or `422`, and changes nothing.
+#[tokio::test]
+async fn json_routes_refuse_unusable_bodies_with_the_invalid_request_envelope() {
+    let app = build_admin_plane();
+    let created = send_raw(
+        &app,
+        "POST",
+        "/internal/users",
+        Some("application/json"),
+        json!({"external_id": "ext-bodies", "provider": "google", "email": "old@example.com"})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let user_id = body_to_json(created.into_body()).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let user = format!("/internal/users/{user_id}");
+    let claims = format!("/internal/users/{user_id}/claims");
+    let scopes = format!("/internal/users/{user_id}/sessions/ses_x/scopes");
+    const JSON: Option<&str> = Some("application/json");
+
+    let cases: Vec<(&str, &str, Option<&str>, &str, &str)> = vec![
+        (
+            "POST",
+            "/internal/users",
+            JSON,
+            r#"{"provider":"google"}"#,
+            "NewUser",
+        ),
+        (
+            "POST",
+            "/internal/users",
+            JSON,
+            r#"{"external_id":1,"provider":"google"}"#,
+            "NewUser",
+        ),
+        ("POST", "/internal/users", JSON, "{bogus", "NewUser"),
+        (
+            "PATCH",
+            &user,
+            JSON,
+            r#"{"email":"new@example.com","status":"bogus"}"#,
+            "UserPatch",
+        ),
+        ("PATCH", &user, JSON, "[1]", "UserPatch"),
+        ("PUT", &claims, JSON, "[1]", "ClaimsMap"),
+        ("PATCH", &claims, JSON, r#"{"a":"#, "ClaimsMap"),
+        (
+            "PATCH",
+            &scopes,
+            JSON,
+            r#"{"scopes":"a"}"#,
+            "NarrowSessionScopesRequest",
+        ),
+        (
+            "PATCH",
+            &scopes,
+            JSON,
+            r#"{"scopes":[],"bogus":1}"#,
+            "NarrowSessionScopesRequest",
+        ),
+    ];
+    for (method, uri, content_type, body, schema_name) in cases {
+        let what = format!("{method} {uri} {body}");
+        let response = send_raw(&app, method, uri, content_type, body.to_string()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/json",
+            "{what}"
+        );
+        assert_eq!(
+            body_to_json(response.into_body()).await,
+            json!({
+                "error": "invalid_request",
+                "error_description": format!("malformed request body: not a valid {schema_name}"),
+            }),
+            "{what}"
+        );
+    }
+
+    // A missing or wrong Content-Type is the same envelope, on every route.
+    for (method, uri) in [
+        ("POST", "/internal/users"),
+        ("PATCH", user.as_str()),
+        ("PUT", claims.as_str()),
+        ("PATCH", claims.as_str()),
+        ("PATCH", scopes.as_str()),
+    ] {
+        for content_type in [None, Some("text/plain")] {
+            let response = send_raw(&app, method, uri, content_type, "{}").await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{method} {uri} {content_type:?}"
+            );
+            assert_eq!(
+                body_to_json(response.into_body()).await,
+                json!({
+                    "error": "invalid_request",
+                    "error_description":
+                        "malformed request body: expected Content-Type: application/json",
+                }),
+                "{method} {uri} {content_type:?}"
+            );
+        }
+    }
+
+    // Nothing changed: the refused PATCH carried a valid email too.
+    let response = send_raw(&app, "GET", &user, None, Body::empty()).await;
+    let fetched = body_to_json(response.into_body()).await;
+    assert_eq!(fetched["email"], "old@example.com");
+    assert_eq!(fetched["status"], "active");
+    let response = send_raw(&app, "GET", "/internal/users", None, Body::empty()).await;
+    assert_eq!(
+        body_to_json(response.into_body()).await["users"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "no refused POST created a user"
+    );
+}
+
+/// A body over `server.max_request_body_bytes` is not a malformed body: it
+/// keeps the body limit's `413`.
+#[tokio::test]
+async fn an_oversized_json_body_keeps_the_body_limit_413() {
+    let app = build_admin_plane();
+    let padding = "a".repeat(oidc_exchange_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES);
+    let body = json!({"external_id": padding, "provider": "google"}).to_string();
+    let response = send_raw(
+        &app,
+        "POST",
+        "/internal/users",
+        Some("application/json"),
+        body,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// Authentication is decided before the body is read: a request without a
+/// valid operator credential gets the `401`, whatever its body, so the body
+/// refusal tells an unauthenticated caller nothing about a route's schema.
+#[tokio::test]
+async fn an_unusable_body_without_a_credential_is_still_the_401() {
+    let app = build_admin_plane();
+    for (method, uri) in [
+        ("POST", "/internal/users"),
+        ("PATCH", "/internal/users/usr_x"),
+        ("PUT", "/internal/users/usr_x/claims"),
+        ("PATCH", "/internal/users/usr_x/claims"),
+        ("PATCH", "/internal/users/usr_x/sessions/ses_x/scopes"),
+    ] {
+        for authorization in [None, Some("Bearer wrong-secret")] {
+            for (content_type, body) in [
+                (Some("application/json"), "{bogus"),
+                (Some("application/json"), r#"{"bogus":1}"#),
+                (None, "{}"),
+                (Some("text/plain"), "{}"),
+            ] {
+                let what = format!("{method} {uri} {authorization:?} {content_type:?} {body}");
+                let mut builder = Request::builder().method(method).uri(uri);
+                if let Some(authorization) = authorization {
+                    builder = builder.header("authorization", authorization);
+                }
+                if let Some(content_type) = content_type {
+                    builder = builder.header("content-type", content_type);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(builder.body(Body::from(body)).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{what}");
+                let body = body_to_json(response.into_body()).await;
+                assert_ne!(body["error"], "invalid_request", "{what}");
+                assert!(
+                    !body.to_string().contains("malformed request body"),
+                    "{what}: {body}"
+                );
+            }
+        }
+    }
+}

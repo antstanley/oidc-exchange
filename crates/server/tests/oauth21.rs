@@ -879,3 +879,220 @@ async fn token_oauth_grant_parameter_table_and_resource_mismatch() {
         "/token never consults the resolver"
     );
 }
+
+/// A consent-route request with a raw body and an optional `Content-Type`,
+/// so a test can send what `internal` (always valid JSON) cannot.
+fn internal_raw(uri: &str, content_type: Option<&str>, body: &str) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("authorization", format!("Bearer {TEST_SECRET}"));
+    if let Some(content_type) = content_type {
+        builder = builder.header("content-type", content_type);
+    }
+    builder.body(Body::from(body.to_string())).unwrap()
+}
+
+/// Assert the service's `400 invalid_request` envelope with exactly
+/// `description`, and that no part of serde's or axum's plain-text refusal
+/// reaches the caller.
+async fn assert_invalid_request(response: Response<Body>, description: &str, what: &str) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{what}: status");
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.as_bytes()),
+        Some(&b"application/json"[..]),
+        "{what}: content type"
+    );
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&bytes);
+    let body: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| panic!("{what}: body is not JSON: {text}"));
+    assert_eq!(
+        body,
+        json!({"error": "invalid_request", "error_description": description}),
+        "{what}: body"
+    );
+    for leak in [
+        "deserialize",
+        "unknown variant",
+        "unknown field",
+        "missing field",
+        "invalid type",
+        "line 1",
+        "interaction_required",
+        "bogus",
+    ] {
+        assert!(!text.contains(leak), "{what}: body leaks {leak:?}: {text}");
+    }
+}
+
+/// The decision routes answer a body they cannot use with the published
+/// `400 (invalid_request)` envelope, never axum's plain-text `415`, `400` or
+/// `422`; the refusal comes before the nonce is compared (a wrong nonce in a
+/// malformed body is still `400`, not `403`) and leaves the transaction
+/// awaiting consent, so the same nonce can still decide it.
+#[tokio::test]
+async fn decision_routes_refuse_unusable_bodies_with_the_json_400_and_keep_the_transaction() {
+    let p = planes(config(true));
+    let (tx_id, nonce, _, _) = to_consent(&p).await;
+    let deny = format!("/internal/oauth/transactions/{tx_id}/deny");
+    let approve = format!("/internal/oauth/transactions/{tx_id}/approve");
+    const JSON: Option<&str> = Some("application/json");
+    let not_deny = "malformed request body: not a valid OAuthDenyRequest";
+    let not_approve = "malformed request body: not a valid OAuthApproveRequest";
+    let no_json = "malformed request body: expected Content-Type: application/json";
+    let n = nonce.as_str();
+    let cases: Vec<(&str, &str, Option<&str>, String, &str)> = vec![
+        (
+            "deny: unsupported error",
+            &deny,
+            JSON,
+            format!(r#"{{"nonce":"{n}","error":"interaction_required"}}"#),
+            not_deny,
+        ),
+        (
+            "deny: unsupported error, wrong nonce",
+            &deny,
+            JSON,
+            r#"{"nonce":"wrong","error":"interaction_required"}"#.to_string(),
+            not_deny,
+        ),
+        (
+            "deny: unknown field",
+            &deny,
+            JSON,
+            format!(r#"{{"nonce":"{n}","bogus":1}}"#),
+            not_deny,
+        ),
+        (
+            "deny: missing nonce",
+            &deny,
+            JSON,
+            r#"{"error":"access_denied"}"#.to_string(),
+            not_deny,
+        ),
+        (
+            "deny: error of the wrong type",
+            &deny,
+            JSON,
+            format!(r#"{{"nonce":"{n}","error":5}}"#),
+            not_deny,
+        ),
+        (
+            "deny: not JSON",
+            &deny,
+            JSON,
+            "{bogus".to_string(),
+            not_deny,
+        ),
+        ("deny: empty body", &deny, JSON, String::new(), not_deny),
+        (
+            "deny: no content type",
+            &deny,
+            None,
+            format!(r#"{{"nonce":"{n}"}}"#),
+            no_json,
+        ),
+        (
+            "deny: text/plain",
+            &deny,
+            Some("text/plain"),
+            format!(r#"{{"nonce":"{n}"}}"#),
+            no_json,
+        ),
+        (
+            "approve: missing approved_scopes",
+            &approve,
+            JSON,
+            format!(r#"{{"nonce":"{n}"}}"#),
+            not_approve,
+        ),
+        (
+            "approve: approved_scopes of the wrong type",
+            &approve,
+            JSON,
+            format!(r#"{{"nonce":"{n}","approved_scopes":"mcp:read"}}"#),
+            not_approve,
+        ),
+        (
+            "approve: unknown field",
+            &approve,
+            JSON,
+            format!(r#"{{"nonce":"{n}","approved_scopes":[],"bogus":true}}"#),
+            not_approve,
+        ),
+    ];
+    for (what, uri, content_type, body, description) in cases {
+        let response = send(&p.admin, internal_raw(uri, content_type, &body)).await;
+        assert_no_store(&response, what);
+        assert_invalid_request(response, description, what).await;
+    }
+
+    // The handler's own 400s keep their descriptions and their place before
+    // the nonce comparison: a wrong nonce does not turn them into a 403.
+    let response = send(
+        &p.admin,
+        internal(
+            "POST",
+            &deny,
+            Some(json!({"nonce": "wrong", "error_description": "a\"b"})),
+        ),
+    )
+    .await;
+    assert_invalid_request(
+        response,
+        "malformed error_description",
+        "deny: malformed error_description",
+    )
+    .await;
+    let response = send(
+        &p.admin,
+        internal(
+            "POST",
+            &approve,
+            Some(json!({"nonce": "wrong", "approved_scopes": ["nope"]})),
+        ),
+    )
+    .await;
+    assert_invalid_request(
+        response,
+        "approved_scopes must be a subset of the resource's scopes",
+        "approve: scope outside the profile",
+    )
+    .await;
+    // A well-formed body with the wrong nonce is still the 403.
+    let response = send(
+        &p.admin,
+        internal("POST", &deny, Some(json!({"nonce": "wrong"}))),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // Nothing above consumed the transaction.
+    let response = send(
+        &p.admin,
+        internal(
+            "GET",
+            &format!("/internal/oauth/transactions/{tx_id}"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = send(
+        &p.admin,
+        internal(
+            "POST",
+            &deny,
+            Some(json!({"nonce": nonce, "error": "temporarily_unavailable"})),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let query = query_of(body["redirect_to"].as_str().unwrap());
+    assert_eq!(query["error"], "temporarily_unavailable");
+}

@@ -102,8 +102,8 @@ impl AdminPlane {
             .method(method)
             .uri(uri)
             .header("host", "admin.test")
-            // Always JSON-typed: mutating handlers extract Json bodies, and a
-            // missing content-type would 415 before auth even matters.
+            // Always JSON-typed: mutating handlers read a JSON body, and with
+            // a valid credential a missing content-type would be their `400`.
             .header("content-type", "application/json");
         if let Some(token) = bearer {
             builder = builder.header("authorization", format!("Bearer {token}"));
