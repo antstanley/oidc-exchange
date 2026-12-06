@@ -1654,18 +1654,20 @@ impl DynamoRepository {
 
     /// One user's share of [`SessionRepository::revoke_family`]: the
     /// converging read-delete-clear protocol described there, plus
-    /// the exact-removal count for the entries this user's roster named.
+    /// the count of the items it deleted.
     async fn revoke_family_for_user(&self, family_id: &str, user_id: &str) -> Result<u64> {
-        // Entries whose deletion has already been counted across attempts, so
-        // a retry that re-names them cannot double-report the removal.
-        let mut counted: std::collections::HashSet<String> = std::collections::HashSet::new();
+        use futures::{StreamExt as _, TryStreamExt as _};
+
+        // Items deleted across attempts. An item is deleted only once, so a
+        // retry that names it again does not count it again.
+        let mut removed: u64 = 0;
 
         for _attempt in 1..=REVOCATION_MAX_ATTEMPTS {
             let roster = self.get_user_roster(user_id).await?;
             let Some(family) = roster.families.get(family_id) else {
                 // Nothing left under this family for this user: earlier
                 // attempts (or another writer) already cleared it.
-                return Ok(counted.len() as u64);
+                return Ok(removed);
             };
             assert!(
                 family.live.is_empty() || roster.sessions.contains(&family.live),
@@ -1674,47 +1676,44 @@ impl DynamoRepository {
 
             // The deletion set is exactly what the roster names: the live
             // generation's session item, and a retirement record for every
-            // remembered member that is not the live one. Each entry gets a
-            // stable name ("SESSION#<hash>" / "RETIRED#<hash>") used both for
-            // the delete request and the de-duplicated count.
-            let mut entries: Vec<(String, AttributeValue, AttributeValue)> = Vec::new();
+            // remembered member that is not the live one.
+            let mut entries: Vec<(AttributeValue, AttributeValue)> = Vec::new();
             if !family.live.is_empty() {
-                entries.push((
-                    format!("SESSION#{}", family.live),
-                    Self::session_pk(&family.live),
-                    Self::session_sk(),
-                ));
+                entries.push((Self::session_pk(&family.live), Self::session_sk()));
             }
             for hash in &family.members {
                 if *hash != family.live {
                     entries.push((
-                        format!("RETIRED#{hash}"),
                         Self::retired_pk(hash),
                         AttributeValue::S(RETIRED_SK.to_string()),
                     ));
                 }
             }
-            for (name, _, _) in &entries {
-                counted.insert(name.clone());
-            }
 
-            for chunk in entries.chunks(BATCH_WRITE_MAX_ITEMS) {
-                let requests = chunk
-                    .iter()
-                    .map(|(_, pk, sk)| {
-                        WriteRequest::builder()
-                            .delete_request(
-                                DeleteRequest::builder()
-                                    .key("pk", pk.clone())
-                                    .key("sk", sk.clone())
-                                    .build()
-                                    .expect("valid delete request"),
-                            )
-                            .build()
-                    })
-                    .collect();
-                self.batch_write_with_retry(requests).await?;
-            }
+            // A member can name nothing: the generation that was signed out
+            // (`revoke_session` keeps it among the members), or a record that
+            // has expired. So each item is deleted on its own and counted only
+            // if DynamoDB returns the item it deleted. That uses the same write
+            // capacity as a batch and no reads; at most a batch's worth run at
+            // once.
+            let deleted: Vec<bool> = futures::stream::iter(entries)
+                .map(|(pk, sk)| async move {
+                    let output = self
+                        .client
+                        .delete_item()
+                        .table_name(&self.table_name)
+                        .key("pk", pk)
+                        .key("sk", sk)
+                        .return_values(aws_sdk_dynamodb::types::ReturnValue::AllOld)
+                        .send()
+                        .await
+                        .map_err(Self::store_err)?;
+                    Ok::<bool, Error>(output.attributes.is_some_and(|item| !item.is_empty()))
+                })
+                .buffer_unordered(BATCH_WRITE_MAX_ITEMS)
+                .try_collect()
+                .await?;
+            removed += deleted.into_iter().filter(|&was_there| was_there).count() as u64;
 
             // Remove the family's entry and its live hash, unless a refresh
             // moved the live pointer. The next attempt then absorbs its effects.
@@ -1731,7 +1730,7 @@ impl DynamoRepository {
                 .condition_expression("families.#f.live = :deleted")
                 .expression_attribute_values(":deleted", AttributeValue::S(family.live.clone()));
             if Self::clear_roster(clear).await? {
-                return Ok(counted.len() as u64);
+                return Ok(removed);
             }
         }
 
@@ -8993,6 +8992,107 @@ mod tests {
             .is_none());
 
         let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
+    /// A family whose live session has ended (signed out here; a pruning
+    /// leaves the same state) keeps its entry and the retirement records of
+    /// earlier generations. Revoking it, as reuse of one of those tokens or a
+    /// revocation by access token does, must clear the entry and the records.
+    /// `sibling` gives the user another live session, so that `sessions` is
+    /// present while the family is cleared; without it `sessions` is absent.
+    ///
+    /// The clear step then sends `DELETE sessions :live` with
+    /// `:live = {"SS":[""]}`. Real DynamoDB was checked by hand to accept that
+    /// and to remove the family correctly. These tests run only on an
+    /// emulator (and CI does not run them), so they cannot check that again.
+    async fn revoke_family_without_a_live_session(table: &'static str, sibling: bool) {
+        let client = create_test_client().await;
+        create_test_table(&client, table).await;
+        let user = "usr_revoke_family_live_less";
+        seed_fixture_users(&client, table, &[user]).await;
+        let chain = session_contract::family_chain("dynamo:revoke-live-less", 0, user);
+        let other = session_contract::family_chain("dynamo:revoke-live-less", 1, user);
+
+        let repo =
+            DynamoRepository::new(client.clone(), table.to_string(), TEST_REUSE_RETENTION_SECS);
+        repo.store_refresh_token(&chain.gen0).await.expect("store");
+        assert!(repo
+            .rotate_refresh_token(chain.gen0.refresh_token_hash.expose(), &chain.gen1)
+            .await
+            .expect("refresh"));
+        assert!(repo
+            .revoke_session(&chain.gen1.refresh_token_hash)
+            .await
+            .expect("sign out"));
+        if sibling {
+            repo.store_refresh_token(&other.gen0)
+                .await
+                .expect("sign in");
+        }
+        let before = repo.get_user_roster(user).await.expect("roster");
+        assert_eq!(
+            before.families[&chain.family_id].live, "",
+            "no live session"
+        );
+        assert_eq!(before.sessions.is_empty(), !sibling);
+
+        assert_eq!(
+            repo.revoke_family(&chain.family_id)
+                .await
+                .expect("revoking a family without a live session"),
+            1,
+            "gen0's retirement record is the only item left; the signed-out gen1 has none"
+        );
+
+        assert!(
+            !retired_item_exists(&client, table, chain.gen0.refresh_token_hash.expose()).await,
+            "the retirement record must not outlive the revocation"
+        );
+        assert_eq!(
+            repo.resolve_refresh_token(chain.gen0.refresh_token_hash.expose())
+                .await
+                .expect("resolve"),
+            RefreshResolution::Unknown
+        );
+        let after = repo.get_user_roster(user).await.expect("roster");
+        assert!(
+            !after.families.contains_key(&chain.family_id),
+            "the family's entry must be gone"
+        );
+        if sibling {
+            assert_eq!(
+                after.sessions,
+                vec![other.gen0.refresh_token_hash.expose().clone()]
+            );
+            assert!(after.families.contains_key(&other.family_id));
+            assert!(matches!(
+                repo.resolve_refresh_token(other.gen0.refresh_token_hash.expose())
+                    .await
+                    .expect("resolve sibling"),
+                RefreshResolution::Live(_)
+            ));
+        } else {
+            assert_eq!(after, UserRoster::default());
+        }
+
+        let _ = client.delete_table().table_name(table).send().await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn revoke_family_clears_a_family_without_a_live_session() {
+        revoke_family_without_a_live_session("oidc-exchange-test-dynamo-revoke-live-less", false)
+            .await;
+    }
+
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn revoke_family_clears_a_family_without_a_live_session_beside_another() {
+        revoke_family_without_a_live_session(
+            "oidc-exchange-test-dynamo-revoke-live-less-sibling",
+            true,
+        )
+        .await;
     }
 
     /// A sign-in that lands just before `revoke_all_user_sessions` empties the
