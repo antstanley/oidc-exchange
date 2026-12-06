@@ -38,7 +38,7 @@
     },
     "count_by_status": {
       "operation": "GetItem (consistent)",
-      "description": "Reads the three counts from the UserStatsCounter item. A missing item reads as no users.",
+      "description": "Reads the three counts from the UserStatsCounter item. A missing item reads as no users. A count below zero or not a whole number reads as 0 and logs a warning (counter_clamped = true), at most once an hour per process for an unchanged value.",
       "pk": "STATS#USERS",
       "sk": "COUNTS"
     },
@@ -254,7 +254,7 @@
     "UserStatsCounter": {
       "pk": "STATS#USERS",
       "sk": "COUNTS",
-      "description": "How many users have each status. Every create_user and every status change moves it with an ADD in the same TransactWriteItems call as the user write, so it never counts a write that did not commit. The first write creates it. No GSI keys and no TTL. Users written before the counters existed are not in them.",
+      "description": "How many users have each status. Every create_user and every status change moves it with an ADD in the same TransactWriteItems call as the user write, so it never counts a write that did not commit. The first write creates it. No GSI keys and no TTL. Users written before the counters existed (before 0.3.0) are not in them, and a status change of such a user can take a count below zero, where it stays; count_by_status reads it as 0. Nothing recomputes the counts.",
       "attributes": {
         "active": "N",
         "suspended": "N",
