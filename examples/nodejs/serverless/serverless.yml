@@ -27,11 +27,8 @@ provider:
             - dynamodb:UpdateItem
             - dynamodb:DeleteItem
             - dynamodb:BatchWriteItem
-            - dynamodb:Query
             - dynamodb:Scan
-          Resource:
-            - !GetAtt Table.Arn
-            - !Join ["", [!GetAtt Table.Arn, /index/*]]
+          Resource: !GetAtt Table.Arn
         - Effect: Allow
           Action:
             - kms:Sign
@@ -56,17 +53,9 @@ resources:
         AttributeDefinitions:
           - { AttributeName: pk, AttributeType: S }
           - { AttributeName: sk, AttributeType: S }
-          - { AttributeName: GSI1pk, AttributeType: S }
-          - { AttributeName: GSI1sk, AttributeType: S }
         KeySchema:
           - { AttributeName: pk, KeyType: HASH }
           - { AttributeName: sk, KeyType: RANGE }
-        GlobalSecondaryIndexes:
-          - IndexName: GSI1
-            KeySchema:
-              - { AttributeName: GSI1pk, KeyType: HASH }
-              - { AttributeName: GSI1sk, KeyType: RANGE }
-            Projection: { ProjectionType: ALL }
         # Delete expired sessions.
         TimeToLiveSpecification: { AttributeName: ttl, Enabled: true }
 

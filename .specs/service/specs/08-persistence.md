@@ -40,8 +40,8 @@ Configuration therefore caps every duration at 1000 years (`MAX_DURATION_SECS`,
 
 ## DynamoDB (`adapters/dynamo`)
 
-Single-table design with one global secondary index (`GSI1`). Keys `pk`/`sk`, GSI keys
-`GSI1pk`/`GSI1sk` (projection `ALL`).
+Single-table design. Keys `pk`/`sk`. Some items also carry `GSI1pk`/`GSI1sk`, the keys of a
+global secondary index `GSI1` (projection `ALL`) that the table does not need (below).
 
 | Item | pk | sk | GSI1pk | GSI1sk |
 |---|---|---|---|---|
@@ -58,7 +58,9 @@ Single-table design with one global secondary index (`GSI1`). Keys `pk`/`sk`, GS
 
 No code path queries GSI1 any more: listings and revocations read the per-user roster
 (below), and a user is looked up through the guard item. Session and retirement items still
-carry GSI1 keys, and the reference tables still define the index. `schemas/dynamodb/table-design.json`
+carry GSI1 keys, but the table does not need the index: the reference tables no longer define
+it, and a table that has it from an earlier deployment can keep or drop it. No release since
+0.3.0 queries it; 0.2.0 and earlier do. `schemas/dynamodb/table-design.json`
 lists every item and access pattern.
 
 Access patterns:
@@ -650,15 +652,18 @@ mirror it.
   [04-http-api.md](04-http-api.md) → Bootstrap), and Lambda deployments drive
   `POST /internal/sessions/cleanup` from an external scheduler.
 - The DynamoDB table exists before the service starts (created by the deployment's IaC, not by
-  the adapter). The reference deployments also create GSI1 and grant `dynamodb:Query`, but the
-  adapter makes no `Query` call and reads no index, so it runs without either.
+  the adapter). The adapter makes no `Query` call and reads no index, so the table needs no GSI and the
+  IAM policy needs no `dynamodb:Query` and no `index/*` resource. The actions it does need are
+  `GetItem`, `BatchGetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `BatchWriteItem` and `Scan`
+  on the table; `TransactGetItems` and `TransactWriteItems` are authorized per item against
+  `GetItem`, `PutItem`, `UpdateItem` and `DeleteItem`, and no transaction uses `ConditionCheck`.
 
 ### Decisions
 
 - *Single-table DynamoDB.* **Users and sessions share one table.** Direct `GetItem`
   on the token hash for refresh, a strongly consistent read of the user's roster for revoke-all,
-  and TTL-driven cleanup with no extra infrastructure. GSI1 is still defined and its keys are still
-  written, but nothing reads it.
+  and TTL-driven cleanup with no extra infrastructure. GSI1's keys are still written, but nothing
+  reads the index and the reference tables no longer define it.
 - *JSON columns for extensible maps.* **`metadata`/`claims` are JSONB (Postgres) / TEXT JSON
   (SQLite) / JSON strings (DynamoDB).** Schema-less extension fields without migrations per claim.
 - *SQLite write lock before the first read.* **A SQLite transaction that reads before it writes

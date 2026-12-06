@@ -32,6 +32,10 @@ Deploys oidc-exchange as an AWS Lambda function behind an API Gateway HTTP API. 
 
 To use Arm functions, install with `--cpu=arm64` and set `architecture: arm64` in `serverless.yml`.
 
+## Upgrading an existing stack
+
+Earlier versions of `serverless.yml` gave the table a global secondary index, `GSI1`, and granted `dynamodb:Query` on it. No version of the service since 0.3.0 reads the index, so this version defines neither. Running `npx osls@4 deploy` on a stack that was created from an earlier version deletes the index. The table and its items stay, and the service keeps working while the index is deleted.
+
 ## Sign users in
 
 1. Request a nonce with `POST /auth/nonce`.

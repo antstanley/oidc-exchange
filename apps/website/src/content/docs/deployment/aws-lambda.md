@@ -41,7 +41,7 @@ This produces `target/lambda/oidc-exchange/bootstrap` for the `provided.al2023` 
 
 **2. Create the DynamoDB table**
 
-The table uses a single-table design with a partition key (`pk`), sort key (`sk`), and one global secondary index (`GSI1`). The base-table key attributes are lowercase `pk`/`sk`; the GSI attributes are `GSI1pk`/`GSI1sk`. These names are case-sensitive and must match exactly. See `schemas/dynamodb/table-design.json` for the full schema.
+The table uses a single-table design with a partition key (`pk`) and a sort key (`sk`), and needs no secondary index. The key attributes are lowercase `pk`/`sk`. These names are case-sensitive and must match exactly. See `schemas/dynamodb/table-design.json` for the full schema.
 
 ```bash
 aws dynamodb create-table \
@@ -49,13 +49,9 @@ aws dynamodb create-table \
   --attribute-definitions \
     AttributeName=pk,AttributeType=S \
     AttributeName=sk,AttributeType=S \
-    AttributeName=GSI1pk,AttributeType=S \
-    AttributeName=GSI1sk,AttributeType=S \
   --key-schema \
     AttributeName=pk,KeyType=HASH \
     AttributeName=sk,KeyType=RANGE \
-  --global-secondary-indexes \
-    'IndexName=GSI1,KeySchema=[{AttributeName=GSI1pk,KeyType=HASH},{AttributeName=GSI1sk,KeyType=RANGE}],Projection={ProjectionType=ALL}' \
   --billing-mode PAY_PER_REQUEST
 
 aws dynamodb wait table-exists --table-name oidc-exchange
@@ -64,6 +60,14 @@ aws dynamodb wait table-exists --table-name oidc-exchange
 aws dynamodb update-time-to-live \
   --table-name oidc-exchange \
   --time-to-live-specification 'Enabled=true,AttributeName=ttl'
+```
+
+Tables created from earlier versions of this guide also have a global secondary index, `GSI1`. You don't need to change such a table. The service still writes the index's key attributes on some items, but no version since 0.3.0 reads the index. Deleting it is optional and saves the cost of writing to it. Keep it while any instance of 0.2.0 or earlier uses the table:
+
+```bash
+aws dynamodb update-table \
+  --table-name oidc-exchange \
+  --global-secondary-index-updates '[{"Delete": {"IndexName": "GSI1"}}]'
 ```
 
 **3. Create the signing key, audit queue, and client secret**
@@ -140,10 +144,9 @@ cat > permissions.json <<EOF
         "dynamodb:UpdateItem",
         "dynamodb:DeleteItem",
         "dynamodb:BatchWriteItem",
-        "dynamodb:Query",
         "dynamodb:Scan"
       ],
-      "Resource": ["$TABLE_ARN", "$TABLE_ARN/index/GSI1"]
+      "Resource": "$TABLE_ARN"
     },
     {
       "Effect": "Allow",
@@ -383,12 +386,14 @@ Step 4 grants the Lambda execution role these Identity and Access Management (IA
 
 | Actions | Resource | Used for |
 |---------|----------|----------|
-| `dynamodb:GetItem`, `BatchGetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `BatchWriteItem`, `Query`, `Scan` | The table and its `GSI1` index | Users and sessions |
+| `dynamodb:GetItem`, `BatchGetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `BatchWriteItem`, `Scan` | The table | Users and sessions |
 | `kms:Sign`, `kms:GetPublicKey` | The signing key | Signing tokens and publishing the public key |
 | `sqs:SendMessage` | The audit queue | Audit events, if you use a queue |
 | `secretsmanager:GetSecretValue` | The client secret | Reading the secret at cold start |
 
 Do not leave out `dynamodb:Scan` or `dynamodb:BatchWriteItem`. The service uses both to end a session when an already-used refresh token is presented again. Without them, that request fails and the session stays active.
+
+These are all the DynamoDB actions the service uses. Its transactions need no action of their own: AWS checks each item in a transaction against `GetItem`, `PutItem`, `UpdateItem` or `DeleteItem`. The service makes no `Query` and reads no index, so it needs neither `dynamodb:Query` nor any `index/*` resource. Earlier versions of this guide granted `dynamodb:Query` on the `GSI1` index too. No version since 0.3.0 uses it, so you can remove it from an existing policy.
 
 ## Cold start considerations
 

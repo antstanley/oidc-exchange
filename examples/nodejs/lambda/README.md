@@ -36,6 +36,10 @@ To use Arm functions, install with `--cpu=arm64` and set `Architectures: [arm64]
 
 To sign users in, follow [the steps in the Serverless example](../serverless/README.md#sign-users-in). They are the same here.
 
+## Upgrading an existing stack
+
+Earlier versions of `template.yaml` gave the table a global secondary index, `GSI1`, and granted `dynamodb:Query` on it. No version of the service since 0.3.0 reads the index, so this version defines neither. Running `sam deploy` on a stack that was created from an earlier version deletes the index. The table and its items stay, and the service keeps working while the index is deleted.
+
 ## Other triggers
 
 The handler also accepts events from API Gateway REST APIs, Lambda function URLs and Application Load Balancers. Set `ISSUER_URL` to the public URL of the service, including a REST API's stage if its URL has one. `basePath` in `handler.js` is the part of the path before `/token`, without the stage. Remove it if the service is at the root.

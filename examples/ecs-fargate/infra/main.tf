@@ -229,23 +229,6 @@ resource "aws_dynamodb_table" "main" {
     type = "S"
   }
 
-  attribute {
-    name = "GSI1pk"
-    type = "S"
-  }
-
-  attribute {
-    name = "GSI1sk"
-    type = "S"
-  }
-
-  global_secondary_index {
-    name            = "GSI1"
-    hash_key        = "GSI1pk"
-    range_key       = "GSI1sk"
-    projection_type = "ALL"
-  }
-
   ttl {
     attribute_name = "ttl"
     enabled        = true
@@ -266,15 +249,15 @@ resource "aws_elasticache_subnet_group" "valkey" {
 }
 
 resource "aws_elasticache_replication_group" "valkey" {
-  replication_group_id = "${var.project_name}-valkey"
-  description          = "Valkey cluster for oidc-exchange sessions"
-  engine               = "valkey"
-  node_type            = "cache.t4g.micro"
-  num_cache_clusters   = 2
+  replication_group_id       = "${var.project_name}-valkey"
+  description                = "Valkey cluster for oidc-exchange sessions"
+  engine                     = "valkey"
+  node_type                  = "cache.t4g.micro"
+  num_cache_clusters         = 2
   automatic_failover_enabled = false
-  subnet_group_name    = aws_elasticache_subnet_group.valkey.name
-  security_group_ids   = [aws_security_group.valkey.id]
-  port                 = 6379
+  subnet_group_name          = aws_elasticache_subnet_group.valkey.name
+  security_group_ids         = [aws_security_group.valkey.id]
+  port                       = 6379
 
   tags = {
     Name = "${var.project_name}-valkey"
@@ -466,8 +449,10 @@ resource "aws_iam_role_policy" "ecs_task_permissions" {
     Statement = [
       {
         Effect = "Allow"
-        # The Batch actions are for sessions, which move to DynamoDB if you
-        # remove [session_repository] from config/fargate.toml.
+        # Every DynamoDB action the service uses. Its transactions are checked
+        # against GetItem, PutItem, UpdateItem and DeleteItem. The Batch
+        # actions are for sessions, which move to DynamoDB if you remove
+        # [session_repository] from config/fargate.toml.
         Action = [
           "dynamodb:GetItem",
           "dynamodb:BatchGetItem",
@@ -475,13 +460,9 @@ resource "aws_iam_role_policy" "ecs_task_permissions" {
           "dynamodb:UpdateItem",
           "dynamodb:DeleteItem",
           "dynamodb:BatchWriteItem",
-          "dynamodb:Query",
           "dynamodb:Scan"
         ]
-        Resource = [
-          aws_dynamodb_table.main.arn,
-          "${aws_dynamodb_table.main.arn}/index/*"
-        ]
+        Resource = aws_dynamodb_table.main.arn
       },
       {
         Effect = "Allow"
@@ -618,7 +599,8 @@ resource "aws_ecs_task_definition" "main" {
         { name = "VALKEY_URL", value = "redis://${aws_elasticache_replication_group.valkey.primary_endpoint_address}:6379" },
         { name = "AUDIT_QUEUE_URL", value = aws_sqs_queue.audit.url },
         { name = "DYNAMODB_TABLE_NAME", value = aws_dynamodb_table.main.name },
-        { name = "ISSUER_URL", value = var.issuer_url }
+        { name = "ISSUER_URL", value = var.issuer_url },
+        { name = "AUDIENCE_URL", value = var.audience_url }
       ]
 
       secrets = [

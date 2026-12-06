@@ -451,7 +451,7 @@ pub trait ClientResolver: Send + Sync {
 
 | Port | Adapter | Module | Notes |
 |---|---|---|---|
-| UserRepository + SessionRepository | DynamoDB | `adapters/dynamo` | single-table, GSI1; sessions, retirement items, single-use records, OAuth 2.1 `AUTH_TX#` and `AUTH_CODE#` items, and a transactionally maintained per-user roster of sessions and index of codes; see [08-persistence.md](08-persistence.md) |
+| UserRepository + SessionRepository | DynamoDB | `adapters/dynamo` | single-table, no index needed; sessions, retirement items, single-use records, OAuth 2.1 `AUTH_TX#` and `AUTH_CODE#` items, and a transactionally maintained per-user roster of sessions and index of codes; see [08-persistence.md](08-persistence.md) |
 | UserRepository + SessionRepository | Postgres | `adapters/postgres` | `users` + `sessions` + `retired_refresh_tokens` + `single_use` + `oauth_auth_transactions` + `oauth_auth_codes` tables, JSONB columns, `sqlx` |
 | UserRepository + SessionRepository | SQLite | `adapters/sqlite` | JSON-as-TEXT, WAL mode, `sqlx`; same six tables |
 | SessionRepository | LMDB | `adapters/lmdb` | embedded; `heed`; seven DBs — `sessions`, `user_sessions`, `retired_tokens`, `family_index`, `single_use`, `oauth_auth_tx`, `oauth_auth_codes`; batched cleanup |

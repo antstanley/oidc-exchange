@@ -28,9 +28,19 @@ Resources:
           KMS_KEY_ID: !GetAtt SigningKey.Arn
           TABLE_NAME: !Ref Table
       Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref Table
         - Statement:
+            # Every DynamoDB action the service uses. Its transactions are
+            # checked against GetItem, PutItem, UpdateItem and DeleteItem.
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:BatchGetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+                - dynamodb:BatchWriteItem
+                - dynamodb:Scan
+              Resource: !GetAtt Table.Arn
             - Effect: Allow
               Action:
                 - kms:Sign
@@ -82,17 +92,9 @@ Resources:
       AttributeDefinitions:
         - { AttributeName: pk, AttributeType: S }
         - { AttributeName: sk, AttributeType: S }
-        - { AttributeName: GSI1pk, AttributeType: S }
-        - { AttributeName: GSI1sk, AttributeType: S }
       KeySchema:
         - { AttributeName: pk, KeyType: HASH }
         - { AttributeName: sk, KeyType: RANGE }
-      GlobalSecondaryIndexes:
-        - IndexName: GSI1
-          KeySchema:
-            - { AttributeName: GSI1pk, KeyType: HASH }
-            - { AttributeName: GSI1sk, KeyType: RANGE }
-          Projection: { ProjectionType: ALL }
       # Delete expired sessions.
       TimeToLiveSpecification: { AttributeName: ttl, Enabled: true }
 

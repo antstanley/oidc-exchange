@@ -8,6 +8,8 @@
     "global_secondary_indexes": [
       {
         "index_name": "GSI1",
+        "required": false,
+        "description": "Not needed. Session and retirement items still carry GSI1pk/GSI1sk, but no access pattern queries the index (none has since 0.3.0; 0.2.0 and earlier do), so the IAM policy needs no dynamodb:Query and no index resource. The reference tables no longer define it; a table that has it can keep it or delete it.",
         "key_schema": {
           "GSI1pk": { "type": "S" },
           "GSI1sk": { "type": "S" }
