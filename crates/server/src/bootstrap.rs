@@ -218,10 +218,44 @@ fn adapter_not_set(field: &str, accepted: &str) -> Error {
     }
 }
 
+/// Refuse a config that leaves unset an adapter its role cannot start without:
+/// `repository.adapter` for every role, and `key_manager.adapter` for every
+/// role that signs or verifies tokens. Neither key has a default, so this is
+/// where a deployment whose settings never arrived is told which key is
+/// missing. `build_service` and `config check` both run it, so the pre-flight
+/// check fails on the config the server would refuse to start with.
+pub fn check_required_adapters(config: &AppConfig) -> Result<(), Error> {
+    if config.repository.adapter.is_none() {
+        return Err(adapter_not_set(
+            "repository.adapter",
+            &RepositoryAdapter::accepted(),
+        ));
+    }
+    if needs_key_manager(config) && config.key_manager.adapter.is_none() {
+        return Err(adapter_not_set(
+            "key_manager.adapter",
+            &KeyManagerAdapter::accepted(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the role builds a real key manager. Only `admin` without the
+/// `operator_token` mechanism runs on the noop one: it neither signs tokens
+/// nor verifies them.
+fn needs_key_manager(config: &AppConfig) -> bool {
+    config.server.role != ServerRole::Admin || config.internal_api.uses_operator_token()
+}
+
 /// Append which source set the value a load-time `ConfigError` is about, when
 /// the error names a config path (`section.key: …`) that a source set: a config
 /// file, inline TOML, or an `OIDC_EXCHANGE__…` variable, and any `${VAR}` the
 /// value came through. Only the source is named, never the value.
+///
+/// A value that came through a `${VAR}` placeholder is also taken back out of
+/// the message. Placeholders are how secrets reach the config, and a secret
+/// expanded into the wrong key can look exactly like a short name, so the
+/// "looks like a name" rule the closed domains apply is not enough for it.
 fn with_value_source(err: Error, sources: &Value) -> Error {
     let Error::ConfigError { detail } = err else {
         return err;
@@ -230,17 +264,19 @@ fn with_value_source(err: Error, sources: &Value) -> Error {
         .split(|c: char| c == ':' || c.is_whitespace())
         .next()
         .unwrap_or_default();
-    match value_source(sources, path) {
-        Some(source) => Error::ConfigError {
-            detail: format!("{detail} (value set by {source})"),
-        },
-        None => Error::ConfigError { detail },
+    let Some(value) = source_scalar(sources, path) else {
+        return Error::ConfigError { detail };
+    };
+    let source = value_source(value, path);
+    let shown = without_placeholder_value(&detail, value, path);
+    Error::ConfigError {
+        detail: format!("{shown} (value set by {source})"),
     }
 }
 
-/// Describe the source of the scalar at `path` in the merged, unresolved tree,
-/// or `None` when no source set it (it then came from the committed defaults).
-fn value_source(sources: &Value, path: &str) -> Option<String> {
+/// The scalar a config source set at `path` in the merged, unresolved tree, or
+/// `None` when no source set it (it then came from the committed defaults).
+fn source_scalar<'a>(sources: &'a Value, path: &str) -> Option<&'a Value> {
     if !path.contains('.') {
         return None;
     }
@@ -254,6 +290,34 @@ fn value_source(sources: &Value, path: &str) -> Option<String> {
     if matches!(value.kind, ValueKind::Table(_) | ValueKind::Array(_)) {
         return None;
     }
+    Some(value)
+}
+
+/// `detail` with the resolved value of `value` removed, when `value` is a
+/// string that holds a `${VAR}` placeholder. The resolved text is looked for as
+/// the errors print it (`{value:?}`), so the accepted values an error lists
+/// stay in place.
+fn without_placeholder_value(detail: &str, value: &Value, path: &str) -> String {
+    let ValueKind::String(text) = &value.kind else {
+        return detail.to_string();
+    };
+    if placeholder_names(text).is_empty() {
+        return detail.to_string();
+    }
+    // Resolution already succeeded once for this string, on the way to the
+    // error being reported; a failure here means the environment changed in
+    // between, and then there is no known value to take out.
+    let Ok(resolved) = resolve_placeholders_in_str(text, path) else {
+        return detail.to_string();
+    };
+    detail.replace(
+        &format!("{resolved:?}"),
+        "a value from a placeholder (not shown)",
+    )
+}
+
+/// Describe the source that set the scalar `value` found at `path`.
+fn value_source(value: &Value, path: &str) -> String {
     let source = match value.origin() {
         // The origin `config::Environment` stamps on every value it supplies.
         Some("the environment") => match matching_env_var(path) {
@@ -268,13 +332,13 @@ fn value_source(sources: &Value, path: &str) -> Option<String> {
         _ => Vec::new(),
     };
     if placeholders.is_empty() {
-        Some(source)
+        source
     } else {
         let names: Vec<String> = placeholders
             .iter()
             .map(|name| format!("${{{name}}}"))
             .collect();
-        Some(format!("{source}, through {}", names.join(", ")))
+        format!("{source}, through {}", names.join(", "))
     }
 }
 
@@ -501,6 +565,10 @@ fn scan_placeholder_name(rest: &str) -> Option<(&str, usize)> {
 pub async fn build_service(config: &AppConfig) -> Result<AppService, Box<dyn std::error::Error>> {
     let role = config.server.role.as_str();
 
+    // Name every missing adapter the role needs before anything is built, so
+    // no store is opened or migrated by a process that cannot start.
+    check_required_adapters(config)?;
+
     // Build adapters (skip unused ones based on role)
     let user_repo = build_user_repository(config).await?;
     let session_repo = build_session_repository(config).await?;
@@ -508,14 +576,13 @@ pub async fn build_service(config: &AppConfig) -> Result<AppService, Box<dyn std
     // Key manager and providers only needed for exchange role — except that
     // the operator_token mechanism verifies tokens against a real key manager
     // even under role = "admin", where signing is otherwise unused (the
-    // configuration validation refuses the noop manager in exactly that
-    // combination, so this branch cannot be reached with adapter = "noop").
-    let keys: Box<dyn KeyManager> = if role == "admin" && !config.internal_api.uses_operator_token()
-    {
-        Box::new(oidc_exchange_adapters::noop::NoopKeyManager)
-    } else {
+    // configuration validation refuses an unset key manager in exactly that
+    // combination, so the noop manager never serves operator tokens).
+    let keys: Box<dyn KeyManager> = if needs_key_manager(config) {
         warn_on_256_bit_curves(&config.key_manager);
         build_key_manager(config)?
+    } else {
+        Box::new(oidc_exchange_adapters::noop::NoopKeyManager)
     };
 
     let audit = build_audit_log(config).await?;
@@ -3778,6 +3845,144 @@ mod load_config_tests {
             ],
         );
         assert!(!message.contains("hunter2"), "secret leaked: {message}");
+    }
+
+    /// A secret can look exactly like an adapter name: 32 hex characters pass
+    /// the "looks like a name" rule. A value that came through a placeholder is
+    /// never repeated, whatever it looks like, from a config file, inline TOML
+    /// or an override variable alike.
+    #[test]
+    fn a_placeholder_value_that_looks_like_a_name_is_not_shown() {
+        const SECRET: &str = "0123456789abcdef0123456789abcdef";
+        let _env_lock = lock_test_environment();
+        let _unset = EnvVarGuard::remove(&["OIDC_EXCHANGE_ENV"]);
+        let _guard = EnvVarGuard::set(&[("ADAPTER_TEST_API_KEY", SECRET)]);
+
+        let inline = parse_config("[repository]\nadapter = \"${ADAPTER_TEST_API_KEY}\"\n")
+            .expect_err("a key is not a store")
+            .to_string();
+        let from_env = {
+            let _guard = EnvVarGuard::set(&[(
+                "OIDC_EXCHANGE__KEY_MANAGER__ADAPTER",
+                "${ADAPTER_TEST_API_KEY}",
+            )]);
+            parse_config("")
+                .expect_err("a key is not a key manager")
+                .to_string()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_toml(
+            dir.path(),
+            "default",
+            "[providers.idp]\nadapter = \"${ADAPTER_TEST_API_KEY}\"\n",
+        );
+        let from_file = load_config_from_dir(dir_str(dir.path()))
+            .expect_err("a key is not a provider adapter")
+            .to_string();
+
+        for (message, field, accepted) in [
+            (&inline, "repository.adapter", RepositoryAdapter::accepted()),
+            (
+                &from_env,
+                "key_manager.adapter",
+                KeyManagerAdapter::accepted(),
+            ),
+            (
+                &from_file,
+                "providers.idp.adapter",
+                IdentityProviderAdapter::accepted(),
+            ),
+        ] {
+            assert!(!message.contains(SECRET), "secret leaked: {message}");
+            assert_mentions(
+                message,
+                &[
+                    field,
+                    "a value from a placeholder (not shown)",
+                    &accepted,
+                    "through ${ADAPTER_TEST_API_KEY}",
+                ],
+            );
+        }
+    }
+
+    /// A value the operator wrote directly, with no placeholder, is still shown:
+    /// it is what they need to see to find the typo.
+    #[test]
+    fn a_value_written_without_a_placeholder_is_still_shown() {
+        let _env_lock = lock_test_environment();
+        let _unset = EnvVarGuard::remove(&["OIDC_EXCHANGE__REPOSITORY__ADAPTER"]);
+        let message = parse_config("[repository]\nadapter = \"postgress\"\n")
+            .expect_err("a misspelt store is rejected")
+            .to_string();
+        assert_mentions(&message, &["repository.adapter", "\"postgress\""]);
+    }
+
+    /// The pre-flight both `build_service` and `config check` run: every role
+    /// needs a store, and every role but an `admin` instance without
+    /// `operator_token` needs a key manager.
+    #[test]
+    fn required_adapters_follow_the_role() {
+        const STORE: &str = "[repository]\nadapter = \"sqlite\"\n";
+        const KEYS: &str = "[key_manager]\nadapter = \"local\"\n";
+        let role = |role: &str| format!("[server]\nrole = \"{role}\"\n");
+        let missing = |toml: String| {
+            let config = resolve_config_toml(&toml).expect("the fixture resolves");
+            check_required_adapters(&config)
+                .err()
+                .map(|err| err.to_string())
+        };
+
+        for name in ["exchange", "all", "admin"] {
+            let message = missing(format!("{}{KEYS}", role(name)))
+                .unwrap_or_else(|| panic!("role {name} must not start without a store"));
+            assert_mentions(
+                &message,
+                &[
+                    "repository.adapter is not set",
+                    "OIDC_EXCHANGE__REPOSITORY__ADAPTER",
+                    &RepositoryAdapter::accepted(),
+                ],
+            );
+        }
+        for name in ["exchange", "all"] {
+            let message = missing(format!("{}{STORE}", role(name)))
+                .unwrap_or_else(|| panic!("role {name} must not start without a key manager"));
+            assert_mentions(
+                &message,
+                &[
+                    "key_manager.adapter is not set",
+                    "OIDC_EXCHANGE__KEY_MANAGER__ADAPTER",
+                    &KeyManagerAdapter::accepted(),
+                ],
+            );
+            assert_eq!(missing(format!("{}{STORE}{KEYS}", role(name))), None);
+        }
+        // An admin instance that never signs or verifies runs without one.
+        assert_eq!(missing(format!("{}{STORE}", role("admin"))), None);
+    }
+
+    /// With nothing set, the store is named first: every role needs it.
+    #[tokio::test]
+    async fn build_service_refuses_an_unset_adapter_before_building_anything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = dir.path().join("never-created.db");
+        let config = resolve_config_toml(&format!(
+            "[repository]\nadapter = \"sqlite\"\n[repository.sqlite]\npath = {:?}\n",
+            database.to_string_lossy()
+        ))
+        .expect("a config without a key manager resolves");
+
+        let err = build_service(&config)
+            .await
+            .err()
+            .expect("an exchange instance must not start without a key manager");
+
+        assert_mentions(&err.to_string(), &["key_manager.adapter is not set"]);
+        assert!(
+            !database.exists(),
+            "the store must not be opened by a process that cannot start"
+        );
     }
 
     /// The variable a hint names is the one the override loader reads.

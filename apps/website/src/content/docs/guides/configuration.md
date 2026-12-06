@@ -313,7 +313,7 @@ Examples:
 
 ## Adapter selection errors
 
-`key_manager.adapter` and `repository.adapter` have no default. If no config file or environment variable sets one that the server needs, the server refuses to start with an error that names the key, the environment variable that sets it, and the accepted values:
+`key_manager.adapter` and `repository.adapter` have no default. Every deployment needs `repository.adapter`. Every deployment needs `key_manager.adapter` too, except one with the `admin` role that does not use the `operator_token` authentication method. If no config file or environment variable sets one that the server needs, the server refuses to start, and `oidc-exchange config check` fails, with an error that names the key, the environment variable that sets it, and the accepted values:
 
 ```
 repository.adapter is not set: no config file or environment variable gave it a value. Set `adapter` under [repository], or the OIDC_EXCHANGE__REPOSITORY__ADAPTER environment variable, to one of "dynamodb", "postgres", "sqlite". ...
@@ -325,7 +325,7 @@ A value that the setting does not accept fails at load, and in `oidc-exchange co
 repository.adapter: "oidc" is not an accepted value; expected one of "dynamodb", "postgres", "sqlite" (value set by the OIDC_EXCHANGE__REPOSITORY__ADAPTER environment variable)
 ```
 
-The error shows the value only if it looks like an adapter name. Any other value, such as a database URL from the wrong placeholder, is reported by its length so that a secret does not reach the logs. The same rules apply to `session_repository.adapter`, `user_sync.adapter`, `audit.adapter`, `rate_limit.store`, `telemetry.exporter`, and `providers.<name>.adapter`.
+The error shows the value only if you wrote it directly and it looks like an adapter name. A value that came through a `${VAR}` placeholder is never shown, and any other value that does not look like a name is reported by its length, so that a secret does not reach the logs. The same rules apply to `session_repository.adapter`, `user_sync.adapter`, `audit.adapter`, `rate_limit.store`, `telemetry.exporter`, and `providers.<name>.adapter`.
 
 ## Secret placeholder syntax
 

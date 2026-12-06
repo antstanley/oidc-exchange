@@ -217,6 +217,7 @@ fn run_config_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     if let [path] = &args[1..] {
         if !path.starts_with("--") {
             let config = bootstrap::check_config_file(path)?;
+            bootstrap::check_required_adapters(&config)?;
             println!("{}", bootstrap::render_checked_config(&config));
             return Ok(());
         }
@@ -249,6 +250,10 @@ fn run_config_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         (None, None) => bootstrap::load_config()?,
         (Some(_), Some(_)) => unreachable!("validated mutually exclusive options"),
     };
+    // A config that resolves can still leave out an adapter the role cannot
+    // start without; the server refuses it in `build_service`, so the check
+    // refuses it here with the same message.
+    bootstrap::check_required_adapters(&config)?;
     println!("{}", bootstrap::render_checked_config(&config));
     Ok(())
 }

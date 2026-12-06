@@ -154,12 +154,7 @@ You can publish extra public keys alongside your active signing key using `[key_
 
 ### Noop
 
-The noop adapter returns an error for every signing operation. Use it for deployments with the `admin` role that do not issue access tokens.
-
-```toml
-[key_manager]
-adapter = "noop"
-```
+The noop adapter returns an error for every signing operation. You cannot select it: `key_manager.adapter` accepts only `"local"` and `"kms"`. The service uses it by itself for a deployment with the `admin` role that does not use the `operator_token` authentication method, because such a deployment neither signs nor verifies tokens. Leave `adapter` out of `[key_manager]` for that deployment. Every other deployment must set it.
 
 ## Audit logging
 

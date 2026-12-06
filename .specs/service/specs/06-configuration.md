@@ -66,7 +66,8 @@ whatever assembled it.
 
 Errors raised during resolution or validation name the environment variable and the config
 path, never the resolved value (an adapter-selection error repeats a value only when it looks
-like an adapter name; see [Adapter selection errors](#adapter-selection-errors)). `internal_api.shared_secret` and `user_sync.webhook.secret`
+like an adapter name and did not come through a placeholder; see
+[Adapter selection errors](#adapter-selection-errors)). `internal_api.shared_secret` and `user_sync.webhook.secret`
 stay redacted on every error and diagnostic path, exactly as they are in `Debug`.
 
 ## Configuration entry points
@@ -96,6 +97,10 @@ oidc-exchange config check [<path>] [--dir <config-dir>] [--file <path>]
 `config check` layers the sources for the shape being checked — `--dir` (default `config/`) for
 the server layering, `--file` for the single-document layering the bindings use — runs the same
 resolve, and exits without constructing an adapter, binding a socket, or writing anything.
+After the resolve it runs the required-adapter check `build_service` starts with
+(`bootstrap::check_required_adapters`; see [Adapter selection errors](#adapter-selection-errors)),
+in all three forms, so a config that sets no store, or no key manager for a role that signs,
+fails the check rather than passing it and failing at startup.
 Exit `0` prints a summary of the resolved configuration with every secret-bearing field
 rendered through its redacting `Debug`; any `ConfigError` exits non-zero with the message the
 server would have printed at startup. It is the supported way to prove that a deployment's
@@ -581,9 +586,14 @@ Cargo feature compiles an adapter out, so every listed value is buildable.
   the source that set the value: `config file <path>`, `the supplied config TOML` (FFI inline
   TOML), or `the OIDC_EXCHANGE__… environment variable` as spelt in the environment, plus
   `through ${VAR}` when the value came through a placeholder. The same source suffix is added
-  to any load error that begins with a config path some source set.
-- **An unset `repository.adapter`** (every role) **or `key_manager.adapter`** (a role that
-  signs) stops `build_service` with a `ConfigError` naming the key, its
+  to any load error that begins with a config path some source set. A value that came through a
+  placeholder is never repeated, whatever it looks like: placeholders carry secrets, and a
+  secret can look like a name. Where such an error would quote the value, it says
+  `a value from a placeholder (not shown)` instead. This too applies to any load error that
+  begins with a config path some source set.
+- **An unset `repository.adapter`** (every role) **or `key_manager.adapter`** (every role but
+  an `admin` instance without `operator_token`) stops `build_service`, before it builds any
+  adapter, and fails `config check`, with a `ConfigError` naming the key, its
   `OIDC_EXCHANGE__{SECTION}__{KEY}` variable and the accepted values, and pointing at the two
   usual reasons a value the operator wrote never arrived: unknown section and key names are
   ignored rather than rejected, and a missing overlay file is skipped. With `operator_token`
