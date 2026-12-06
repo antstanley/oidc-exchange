@@ -34,10 +34,11 @@ class OidcExchange:
             raise NotImplementedError("ASGI adapter will be implemented in Task 4.2")
         return make_asgi_app(self)
 
-    def wsgi_app(self) -> Any:
+    def wsgi_app(self, *, input_terminated: bool = False) -> Any:
+        """See make_wsgi_app for when to set input_terminated."""
         if make_wsgi_app is None:
             raise NotImplementedError("WSGI adapter will be implemented in Task 4.2")
-        return make_wsgi_app(self)
+        return make_wsgi_app(self, input_terminated=input_terminated)
 
     def shutdown(self) -> None:
         self._inner.shutdown()

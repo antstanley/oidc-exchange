@@ -44,7 +44,26 @@ issuer = "https://auth.example.com"
 application = oidc.wsgi_app()
 ```
 
-A request body sent with `Transfer-Encoding: chunked` works under servers that de-chunk it, such as gunicorn, waitress and Werkzeug's development server. wsgiref and Django's `runserver` pass a chunked body on without a length, so the app answers it with `411 Length Required`; clients of those servers need to send a `Content-Length`. A request that reaches the app with both a `Content-Length` and a `Transfer-Encoding` is answered with `400`.
+#### Chunked request bodies
+
+A request body sent with `Transfer-Encoding: chunked` has no length, so the app reads it only when it knows the stream ends where the body ends: when the server sets `wsgi.input_terminated`, or when you pass `input_terminated=True`. Otherwise it answers `411 Length Required` rather than wait on an open connection. Measured with each server:
+
+| Server | Chunked body | `input_terminated=True` |
+|---|---|---|
+| gunicorn 27, waitress 3, cheroot 11, Werkzeug 3.1 development server | read | not needed |
+| mod_wsgi 6.1 on Apache 2.4 | mod_wsgi answers `411` itself; with `WSGIChunkedRequest On`, read | not needed |
+| Twisted Web 26.10, Hypercorn 0.18 (WSGI mode), a2wsgi 1.10 | `411` | set it: these servers end the stream with the body but do not set the flag |
+| uWSGI 2.0 | `411` | do not set: its `wsgi.input` holds none of a chunked body |
+| wsgiref | `411` | do not set: the stream is the connection, and every request would wait on the client |
+| Django's `runserver` | `411` | do not set: a chunked body would read as empty |
+
+```python
+application = oidc.wsgi_app(input_terminated=True)  # Twisted Web, Hypercorn or a2wsgi only
+```
+
+Clients of a server that answers `411` need to send a `Content-Length`. A request that reaches the app with both a length and a `Transfer-Encoding` is answered with `400`. The app returns its own `400`, `411` and `413` answers without a length, so Django's `runserver` closes the connection after them rather than read the body the app left unread as the next request.
+
+A chunked body with broken framing makes the server's `wsgi.input` raise, and the server answers: `400` under gunicorn and mod_wsgi, `500` under Werkzeug's development server and cheroot.
 
 ### Direct request handling
 
@@ -80,7 +99,7 @@ class OidcExchange:
     def handle_request_sync(self, request: dict) -> dict: ...
     async def handle_request(self, request: dict) -> dict: ...
     def asgi_app(self) -> Any: ...  # mountable ASGI application
-    def wsgi_app(self) -> Any: ...  # mountable WSGI application
+    def wsgi_app(self, *, input_terminated: bool = False) -> Any: ...  # mountable WSGI application
     def shutdown(self) -> None: ...
 ```
 
