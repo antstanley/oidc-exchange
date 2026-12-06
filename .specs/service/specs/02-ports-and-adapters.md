@@ -251,7 +251,8 @@ suite covers, at minimum:
 - a retirement record is readable the instant its rotation is (SR4);
 - a generation retired more than one rotation ago resolves as `Retired`, not `Unknown`;
 - `revoke_family` removes the live generation and every retirement record, and its count
-  matches (SR5);
+  matches (SR5); after a sign-in, a refresh and a sign-out it counts the one retirement record
+  left, and nothing for the generation that was signed out;
 - `resolve_refresh_token` immediately after `revoke_session` returns `Unknown` (SR1);
 - `resolve_refresh_token`, repeated while the token is refreshed, returns `Live` or `Superseded` with
   the replacement each time (SR1);

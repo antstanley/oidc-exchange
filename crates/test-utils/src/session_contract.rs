@@ -56,6 +56,7 @@
 //! | [`assert_older_generation_resolves_as_retired`] | SR1/SR4 (retained history) |
 //! | [`assert_family_revocation_removes_everything_and_returns_count`] | SR5 |
 //! | [`assert_resolution_unknown_immediately_after_revoke`] | SR1 (negative space) |
+//! | [`assert_family_revocation_without_a_live_generation_counts_its_records`] | SR5 (count without a live generation) |
 //! | [`assert_rotation_preserves_absolute_expiry`] | SR2 (expiry inheritance) |
 //! | [`assert_listing_returns_live_generations_newest_first`] | listing |
 //! | [`assert_unlimited_listing_returns_every_session`] | listing (no limit) |
@@ -828,6 +829,57 @@ pub async fn assert_resolution_unknown_immediately_after_revoke<S: SessionReposi
     }
 }
 
+/// **SR5 (count without a live generation).** Sign in, refresh once, sign
+/// out: the family keeps the first generation's retirement record and has no
+/// live generation. Revoking it (as reuse of the old token or a revocation by
+/// access token does) removes that one record and counts only it: the
+/// signed-out generation left nothing behind to remove.
+pub async fn assert_family_revocation_without_a_live_generation_counts_its_records<
+    S: SessionRepository + ?Sized,
+>(
+    repo: &S,
+    tag: &str,
+) {
+    let chain = family_chain(tag, 0, "usr_conformance");
+    repo.store_refresh_token(&chain.gen0)
+        .await
+        .expect("sign in");
+    assert!(
+        repo.rotate_refresh_token(chain.gen0.refresh_token_hash.expose(), &chain.gen1)
+            .await
+            .expect("refresh"),
+        "the refresh must win"
+    );
+    assert!(
+        repo.revoke_session(&chain.gen1.refresh_token_hash)
+            .await
+            .expect("sign out"),
+        "the sign-out must end the live session"
+    );
+
+    assert_eq!(
+        repo.revoke_family(&chain.family_id)
+            .await
+            .expect("revoke the family"),
+        1,
+        "only the retirement record was left to remove (SR5)"
+    );
+    assert_eq!(
+        repo.resolve_refresh_token(chain.gen0.refresh_token_hash.expose())
+            .await
+            .expect("resolve the retired generation"),
+        RefreshResolution::Unknown,
+        "the retirement record must be gone"
+    );
+    assert_eq!(
+        repo.revoke_family(&chain.family_id)
+            .await
+            .expect("revoke the family again"),
+        0,
+        "revoking an already-empty family must report zero removals"
+    );
+}
+
 /// **Expiry inheritance.** The replacement inherits the family's absolute
 /// `expires_at` and `created_at` unchanged: rotation advances the
 /// generation, never the deadline. Recomputing either would convert a
@@ -1467,6 +1519,11 @@ pub async fn assert_full_conformance<S: SessionRepository + Send + Sync + ?Sized
     assert_family_revocation_removes_everything_and_returns_count(repo, &format!("{tag}:revoke"))
         .await;
     assert_resolution_unknown_immediately_after_revoke(repo, &format!("{tag}:unknown")).await;
+    assert_family_revocation_without_a_live_generation_counts_its_records(
+        repo,
+        &format!("{tag}:liveless"),
+    )
+    .await;
     assert_rotation_preserves_absolute_expiry(repo, &format!("{tag}:expiry")).await;
     assert_listing_returns_live_generations_newest_first(repo, &format!("{tag}:listing")).await;
     assert_unlimited_listing_returns_every_session(repo, &format!("{tag}:listall")).await;
