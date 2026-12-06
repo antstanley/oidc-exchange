@@ -7,7 +7,7 @@
 import { env } from "#lib/server/env";
 
 import { requestViaTls } from "./tls-transport";
-import type { ClaimsMap, NarrowSessionScopesRequest, NewUser, OAuthApproveRequest, OAuthApproveResponse, OAuthDenyRequest, OAuthDenyResponse, OAuthTransactionDetailsResponse, SessionKind, SessionList, SessionSummary, SessionsRevokedResponse, Stats, User, UserPage, UserPatch } from "./types";
+import type { ClaimsMap, NarrowSessionScopesRequest, NewUser, OAuthApproveRequest, OAuthApproveResponse, OAuthDenyRequest, OAuthDenyResponse, OAuthTransactionDetailsResponse, SessionKind, SessionList, SessionSummary, SessionsRevokedResponse, Stats, User, UserPage, UserPatch, UserRecount } from "./types";
 
 /** The documented default is the admin listener, not the public one. */
 const INTERNAL_API_URL = env.INTERNAL_API_URL || "http://localhost:8081";
@@ -221,6 +221,12 @@ export async function narrowUserSessionScopes(id: string, sessionId: string, bod
     body: JSON.stringify(body),
   };
   return (await request(target, init)) as SessionSummary;
+}
+
+export async function recountUsers(): Promise<UserRecount> {
+  const target = "/internal/stats/recount";
+  const init: RequestInit = { method: "POST" };
+  return (await request(target, init)) as UserRecount;
 }
 
 export async function revokeUserSession(id: string, sessionId: string): Promise<void> {

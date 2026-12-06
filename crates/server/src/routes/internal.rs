@@ -37,6 +37,7 @@ use oidc_exchange_core::error::Error;
 pub fn router(state: AppState) -> Router<AppState> {
     let mut router = Router::new()
         .route("/stats", get(stats))
+        .route("/stats/recount", post(recount_users))
         .route("/users", get(list_users).post(create_user))
         .route("/sessions/cleanup", post(cleanup_sessions))
         .route(
@@ -138,6 +139,20 @@ pub async fn deny_oauth_transaction(
 pub async fn stats(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     let stats = state.service.admin_stats().await?;
     Ok(Json(stats))
+}
+
+/// `POST /internal/stats/recount`: one bounded step of a recount of the
+/// per-status user counts. The body says whether the recount is `running` or
+/// `complete`, and how many users the step examined and counted; the operator
+/// repeats the call until it is `complete`. Only DynamoDB keeps counts that
+/// can need it; the other stores count on every read and answer `complete` at
+/// once. `409` if another recount started while this step ran.
+pub async fn recount_users(
+    State(state): State<AppState>,
+    Extension(operator): Extension<OperatorPrincipal>,
+) -> Result<impl IntoResponse, ApiError> {
+    let step = state.service.admin_recount_users(&operator).await?;
+    Ok(Json(step))
 }
 
 // ---------------------------------------------------------------------------

@@ -152,6 +152,11 @@
         "next_cursor": { "type": ["string", "null"], "x-cursor": true }
       }
     },
+    "UserCountsRecount": {
+      "type": "string",
+      "enum": ["running", "needed"],
+      "description": "Why the user counts are known to be off: running while a recount has started and not finished (the counts are partial), needed when a stored count was unusable (below zero, or not a whole number) and was read as 0. Only DynamoDB, which keeps counts of its own, reports it."
+    },
     "Stats": {
       "type": "object",
       "required": ["users", "sessions"],
@@ -163,7 +168,8 @@
             "total": { "type": "integer" },
             "active": { "type": "integer" },
             "suspended": { "type": "integer" },
-            "deleted": { "type": "integer" }
+            "deleted": { "type": "integer" },
+            "recount": { "$ref": "#/$defs/UserCountsRecount" }
           }
         },
         "sessions": {
@@ -253,6 +259,21 @@
         "redirect_to": { "type": "string", "description": "Client redirect_uri carrying error, optional error_description, optional state, and iss; send the browser here." }
       }
     },
+    "UserRecountState": {
+      "type": "string",
+      "enum": ["running", "complete"]
+    },
+    "UserRecount": {
+      "type": "object",
+      "description": "One step of a recount of the user counts. Call again until state is complete; the counts are partial until then. A call in the first minute after a recount completed does nothing and answers complete; a later one starts a new recount.",
+      "additionalProperties": false,
+      "required": ["state", "examined", "counted"],
+      "properties": {
+        "state": { "$ref": "#/$defs/UserRecountState" },
+        "examined": { "type": "integer", "minimum": 0, "description": "Users this step looked at." },
+        "counted": { "type": "integer", "minimum": 0, "description": "Users this step added to the counts." }
+      }
+    },
     "ErrorResponse": {
       "type": "object",
       "description": "The stable OAuth-style error envelope every non-2xx response renders.",
@@ -272,6 +293,18 @@
         "responses": {
           "200": { "$ref": "#/$defs/Stats" },
           "401": { "$ref": "#/$defs/ErrorResponse" },
+          "429": { "$ref": "#/$defs/ErrorResponse", "x-throttled": true }
+        }
+      }
+    },
+    "/internal/stats/recount": {
+      "post": {
+        "operationId": "recountUsers",
+        "description": "One bounded step (about ten seconds, plus the page it is on) of a recount of the per-status user counts, safe while the service runs. Repeat until state is complete. Only DynamoDB keeps counts that can need it; the other stores answer complete at once. 409 if another recount started while the step ran, or the step collided with other writes too often: call again.",
+        "responses": {
+          "200": { "$ref": "#/$defs/UserRecount" },
+          "401": { "$ref": "#/$defs/ErrorResponse" },
+          "409": { "$ref": "#/$defs/ErrorResponse" },
           "429": { "$ref": "#/$defs/ErrorResponse", "x-throttled": true }
         }
       }

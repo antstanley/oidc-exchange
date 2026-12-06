@@ -40,6 +40,50 @@ pub fn clamp_admin_page_limit(limit: u32) -> Result<u32> {
     Ok(limit.min(MAX_ADMIN_PAGE_SIZE))
 }
 
+/// The number of users in each status, as a store reports them for the
+/// admin stats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserCounts {
+    pub active: u64,
+    pub suspended: u64,
+    pub deleted: u64,
+    /// What the store knows to be wrong with these counts, if anything.
+    /// `None` promises no more than that the store knows of nothing.
+    pub recount: Option<UserCountsRecount>,
+}
+
+/// Why the counts in [`UserCounts`] are known to be off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserCountsRecount {
+    /// A recount has started and not finished, so the counts are partial.
+    Running,
+    /// A stored count was unusable (below zero, or not a whole number) and
+    /// was read as 0. A recount corrects it.
+    Needed,
+}
+
+/// Whether a recount of the user counts is finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserRecountState {
+    /// More steps are needed. The counts are partial until the last one.
+    Running,
+    /// The counts match the users. A later call starts a new recount.
+    Complete,
+}
+
+/// The outcome of one step of a recount of the user counts
+/// ([`crate::ports::UserRepository::recount_users`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserRecount {
+    pub state: UserRecountState,
+    /// How many users this step looked at.
+    pub examined: u64,
+    /// How many of them this step added to the counts.
+    pub counted: u64,
+}
+
 /// One bounded page of a cursor-paginated user listing.
 ///
 /// `next_cursor` is opaque and adapter-issued: `None` means the listing is

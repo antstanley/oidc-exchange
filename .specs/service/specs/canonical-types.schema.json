@@ -746,6 +746,14 @@
             "deleted": {
               "type": "integer",
               "minimum": 0
+            },
+            "recount": {
+              "type": "string",
+              "enum": [
+                "running",
+                "needed"
+              ],
+              "description": "Present only when the store knows the counts to be off: running while a recount has not finished, needed when a stored count was unusable and read as 0."
             }
           }
         },

@@ -379,6 +379,7 @@ shared_secret = "${INTERNAL_API_SECRET}"
 | Method | Path | Description |
 |---|---|---|
 | GET | `/internal/stats` | Aggregate user and session counts |
+| POST | `/internal/stats/recount` | One step of a recount of the user counts (DynamoDB); returns `{ "state", "examined", "counted" }` |
 | POST | `/internal/sessions/cleanup` | Sweep expired sessions; returns `{ "deleted": <count> }` |
 | GET | `/internal/users` | List users (query: `cursor`, `limit`) |
 | POST | `/internal/users` | Create a user |
@@ -398,6 +399,79 @@ shared_secret = "${INTERNAL_API_SECRET}"
 | POST | `/internal/oauth/transactions/{txId}/deny` | Deny a pending authorization; returns `{ "redirect_to" }` |
 
 The three `/internal/oauth/transactions/*` routes are mounted only when `oauth21.enabled = true` as well as `internal_api.enabled = true`.
+
+### GET /internal/stats
+
+Returns `{ "users": { "total", "active", "suspended", "deleted" }, "sessions": { "active" } }`.
+`users` also has `recount` when the service knows the user counts to be wrong:
+
+- `"needed"`: a stored count was below zero, or not a whole number, and is shown as `0`. Run a
+  recount.
+- `"running"`: a recount has started and not finished, so the counts are partial.
+
+Only DynamoDB keeps counts of its own, so only DynamoDB reports `recount`. PostgreSQL and SQLite
+count the users on every request. On DynamoDB the absence of `recount` does not prove the counts
+right: a table that holds users created before 0.3.0 undercounts them until it is recounted once.
+
+### POST /internal/stats/recount
+
+Recounts the users in each status, one step at a time. Each call does one step of about ten
+seconds and returns:
+
+```json
+{ "state": "running", "examined": 4210, "counted": 4198 }
+```
+
+Call it again until `state` is `"complete"`. The counts are then right; until then
+`GET /internal/stats` shows partial counts with `"recount": "running"`: a recount starts from
+zero, so don't start one that you won't finish. A call in the first minute after a recount
+completed answers `"complete"` and does nothing, so that a last call sent twice is harmless. A call
+after that starts a new recount.
+
+```sh
+while true; do
+  step=$(curl -sS -w '\n%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" \
+    https://admin.example.com/internal/stats/recount) || exit 1
+  echo "$step"
+  case "$step" in
+    *'"complete"'*) break ;;   # done
+    *200) ;;                   # running: next step
+    *409) sleep 1 ;;           # collided with other writes: call again
+    *) exit 1 ;;               # anything else: stop and look
+  esac
+done
+```
+
+Run it once after upgrading a DynamoDB table that holds users from before 0.3.0, when
+`GET /internal/stats` shows `"recount": "needed"`, or after the counter item
+(`STATS#USERS` / `COUNTS`) was edited or lost. You don't need to stop the service: sign-ups and
+status changes during a recount are counted correctly. You don't need to stop and restart a
+recount either: if a call fails or is interrupted, call again and it carries on. Calls from more
+than one client at once share the same recount.
+
+Upgrade every instance before the first recount, and don't roll back to an older version after
+it. An instance from before this route existed doesn't know about the recount: the users it
+creates while one runs can be counted twice, and each user it updates afterwards is counted
+wrongly at their next status change. Nothing else is affected, and another recount, run once
+every instance is current, corrects the counts.
+
+A step can take a little longer than ten seconds, because it finishes the page it is on. Keep
+`server.request_timeout` (default `30s`) and the timeout of any gateway in front of the admin
+listener above that.
+
+A `409` means that another recount started while the step ran, or that the step collided with
+other writes too often. Call again.
+
+A recount reads the whole table once with strongly consistent reads, which costs 1 read capacity
+unit for each 4 KB of items of every kind, and writes each user's item once in a transaction,
+about 2 write capacity units for each 1 KB of the item. It pauses briefly between its writes so
+that sign-ups are not held up, and counts about 99 users for each pause. It uses no DynamoDB
+action beyond those the service already has.
+
+PostgreSQL and SQLite have nothing to recount and answer `{ "state": "complete", "examined": 0, "counted": 0 }`.
+
+The call is logged with the operator who made it, like `POST /internal/sessions/cleanup`, and is
+not written to the audit log, because it changes no user.
 
 ### GET /internal/users/{id}/sessions
 

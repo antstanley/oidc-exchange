@@ -77,7 +77,8 @@ Access patterns:
 | `revoke_family` / `revoke_all_user_sessions` / `revoke_user_sessions_by_kind` | strongly consistent `GetItem` of the user item's roster, deletes (for `revoke_family` one `DeleteItem` per item with `ReturnValues = ALL_OLD`, up to 25 at once, so that only items that existed are counted; a delete that DynamoDB refuses with `TransactionConflictException` because a transaction is writing the item, such as the refresh of the session being revoked, or that it throttles, is sent again with backoff, bounded by `BATCH_WRITE_MAX_ATTEMPTS`; every delete is sent even if one fails, and a failure leaves the roster as it was, so that revoking the family again finishes the work; for the others `BatchWrite`, unprocessed items retried), and a roster `UpdateItem` conditioned on the roster still being as read: for `revoke_family`, the family's `live` hash is unchanged; for `revoke_all_user_sessions`, the whole `sessions` set and the whole `families` map are unchanged; for `revoke_user_sessions_by_kind`, which removes only matching families and their live hashes in chunks, `sessions` still contains the deleted live hashes (below); a failed condition, or a conflict with a transaction on the roster, starts again, bounded by `REVOCATION_MAX_ATTEMPTS`. `revoke_family` first finds the family's owner with a strongly consistent `Scan`, repeated once if it finds nothing |
 | `update_session_scopes` | one `UpdateItem` on `SESSION#<hash>` / `SESSION` setting `scopes`, conditioned on `attribute_exists(pk) AND family_id = :family_id AND scopes = :expected`; a `TransactionConflictException` (a refresh of the session committing) writes nothing and is retried with backoff, bounded by `OAUTH21_CAS_MAX_ATTEMPTS` |
 | `list_live_sessions` | strongly consistent `GetItem` of the user item's `families` roster, then `BatchGetItem` of the live generations; if any are missing, `TransactGetItems` of the user item and the missing ones, at most 99 at a time; GSI1 is never queried |
-| `count_by_status` | strongly consistent `GetItem` on `STATS#USERS` / `COUNTS`; a missing item reads as no users, and a bucket below zero or not a whole number reads as `0` with a warning (see the counters paragraph after `update_user`) |
+| `count_by_status` / `count_users` | strongly consistent `GetItem` on `STATS#USERS` / `COUNTS`; a missing item reads as no users, and a bucket below zero or not a whole number reads as `0` with a warning. `count_users` also reports `recount = running` while the item's `recount` is `running`, and otherwise `needed` if a bucket was read as `0` that way (see the counters paragraphs after `update_user`) |
+| `recount_users` | strongly consistent `GetItem` on `STATS#USERS` / `COUNTS`; to start a recount, an `UpdateItem` of it conditioned on it being as read; then strongly consistent `Scan` pages (`Limit` 500, filtered on `sk = PROFILE`, projecting `pk`, `status`, `counted_in`), a `TransactWriteItems` for each 99 users not yet counted (an `Update` of each `PROFILE` item and of the counter item), with a `GetItem` of each user whose condition failed, and an `UpdateItem` of the counter item after each page (below) |
 | `count_active_sessions` | paginated `Scan` filtered on `sk = SESSION`, counting the sessions that have not expired; the count is cached in the process for `internal_api.stats_cache_ttl` |
 | `list_users` | one `Scan` for each page, filtered on `sk = PROFILE`, with the page size as its `Limit` and the cursor (the previous page's `LastEvaluatedKey` as base64url JSON) as its `ExclusiveStartKey`. `Limit` counts items before the filter, so a page can be short or empty while `next_cursor` is set. The order is the table's scan order, not `created_at` |
 | `put_auth_transaction` | `PutItem` on `AUTH_TX#<tx_id>` / `AUTH_TX` conditioned on `attribute_not_exists(pk)`, numeric `expires_at` (decimal epoch seconds, nanosecond-exact) and `ttl` (whole epoch seconds, rounded up) |
@@ -274,11 +275,16 @@ since the User item no longer carries a GSI1 key.
 `create_user` is one `TransactWriteItems` of four statements: `Put`s of the user item, a uniqueness-guard
 item (`EXT#<provider>#<external_id>` / `UNIQUE`, attribute `user_id`) and an empty session roster
 (`USER#<id>` / `USER`, `families = {}`), and an `Update` that adds 1 to `active` on the
-`STATS#USERS` / `COUNTS` counters. The three `Put`s are each conditioned on
+`STATS#USERS` / `COUNTS` counters. The user item's `counted_in` names the counters' epoch, and the
+counter `Update` is conditioned on the counter still being in it (see the counters paragraphs
+below). The process remembers the epoch it last read; it reads it with a `GetItem` of the counter
+item before its first sign-up. The three `Put`s are each conditioned on
 `attribute_not_exists(pk)`, making `(provider, external_id)` unique at write time. A
-`TransactionCanceledException` whose cancellation reasons include `ConditionalCheckFailed`
-means the guard already existed (a racing duplicate `create_user`) and is mapped to
-`Error::Conflict`. A `TransactionConflict` cancellation or a `TransactionInProgressException` (another
+`TransactionCanceledException` whose cancellation reasons have `ConditionalCheckFailed` on one of
+the three `Put`s means the guard already existed (a racing duplicate `create_user`) and is mapped to
+`Error::Conflict`. `ConditionalCheckFailed` on the counter `Update` alone means a recount started a
+new epoch: the epoch is read again and the sign-up sent again, within the same
+`UPDATE_MAX_ATTEMPTS`. A `TransactionConflict` cancellation or a `TransactionInProgressException` (another
 sign-up or status change writing the `STATS#USERS` counters at that moment) writes nothing and is retried with backoff, up to
 `UPDATE_MAX_ATTEMPTS`; any other transaction failure (e.g. a missing table, throttling) maps to
 `Error::StoreError`. Guard items for users written before this invariant existed are backfilled
@@ -289,9 +295,10 @@ this guard-based `get_user_by_external_id`; a guard-less pre-existing user is in
 even though its profile item still exists.
 
 `update_user` writes conditionally on the integer `version` read at the start of the
-read-modify-write (`ConditionExpression: version = :read_version OR attribute_not_exists(version)`,
-a missing attribute counting as the migration default `1`), incrementing `version` on every
-write; a `ConditionalCheckFailedException` means a concurrent writer already advanced the
+read-modify-write (`ConditionExpression: (version = :read_version OR attribute_not_exists(version))
+AND <counted_in as read>`, a missing `version` counting as the migration default `1`, and
+`counted_in` compared with `=` or, when it was absent, `attribute_not_exists`), incrementing
+`version` on every write; a `ConditionalCheckFailedException` means a concurrent writer already advanced the
 item's `version`, and the read-modify-write is retried against the fresh value up to
 `UPDATE_MAX_ATTEMPTS` before erroring with `Conflict` — a lost update cannot silently revert a
 concurrent status change. DynamoDB can also refuse a write because another transaction on the same
@@ -315,24 +322,88 @@ losing to the guard's `attribute_not_exists(pk)` condition. The deleted user's p
 itself is never removed — only its guard.
 
 The `STATS#USERS` / `COUNTS` counters arrived in 0.3.0 and count only the users whose create
-went through them. Nothing counts the users of an older table afterwards. A status change of
-such a user still adds -1 to its old bucket, which can take that bucket below zero, and it
-stays there: the `ADD` cannot be bounded, and a condition on the counter would cancel the
-user's whole status change. The adapter's own writes cannot cause this, because every
-counter adjustment commits or is cancelled with its user write, and the `version` condition
-makes a retried status change find the new status and adjust nothing. A user item written
-outside the adapter (a restore or an import) has the same effect as an old one.
+went through them. A user written before that (or written outside the adapter, by a restore or an
+import) is not in them, and a status change of such a user on a table that was never recounted
+adds -1 to its old bucket, which can take that bucket below zero. The adapter's own writes cannot
+cause drift: every counter adjustment commits or is cancelled with its user write, and the
+conditions on the user item make a retried status change find the new status and adjust nothing.
 `count_by_status` reads a bucket below zero, or one that is not a whole number, as `0` and logs
 a warning (`counter_clamped = true`, with `bucket` and the `observed` value) rather than
-failing, so `GET /internal/stats` keeps answering. The bucket keeps its stored value, so the
-warning is not logged on every read: a process logs it when it first reads the bucket that
-way, when the stored value changes, and once an hour while it stays the same
-(`COUNTER_CLAMP_WARNING_INTERVAL`); the reads in between log at debug level. A bucket that is
-not a number at all (written by hand) also reads as `0`, and `observed` then names only its
-type; the writers do not tolerate it, because DynamoDB refuses the `ADD` and with it the
-user write in the same transaction. Such a table under-reports those buckets
-until the counters are recomputed from the `PROFILE` items, which needs a full scan while no
-user is written. The adapter has no step for that.
+failing, so `GET /internal/stats` keeps answering, and `count_users` then reports
+`recount = needed`. The bucket keeps its stored value, so the warning is not logged on every read:
+a process logs it when it first reads the bucket that way, when the stored value changes, and once
+an hour while it stays the same (`COUNTER_CLAMP_WARNING_INTERVAL`); the reads in between log at
+debug level. A bucket that is not a number at all (written by hand) also reads as `0`, and
+`observed` then names only its type; the writers do not tolerate it, because DynamoDB refuses the
+`ADD` and with it the user write in the same transaction. A recount sets every bucket to a number.
+
+**Counting epochs.** The counter item has an `epoch` (a ULID string, written by a recount), and each
+`PROFILE` item has `counted_in`, the epoch in which that user is counted. An absent attribute is
+the epoch of a counter that was never recounted, so a table that has never been recounted works
+as before. The adapter keeps one invariant: in the counter's current epoch `E`, each bucket holds
+exactly the number of users with that status whose `counted_in` is `E`. Every write keeps it:
+
+- `create_user` writes `counted_in = E` and adds 1 to `active`, conditioned on the counter's
+  `epoch` being `E`.
+- A status change of a user counted in `E` adds -1 and 1 as before; of a user not counted in `E`, it
+  only adds 1 to the new status and sets `counted_in = E`. Either way the counter `Update` is
+  conditioned on `epoch = E` and the user `Put` on the `counted_in` read. The writer takes `E` to be
+  the epoch its process last read, or else the user's own `counted_in`; if the condition on the
+  counter fails, it reads the epoch again and starts again.
+- A patch that does not change the status writes `counted_in` back as read, conditioned on it.
+- Starting a recount is one `UpdateItem` that sets a fresh `epoch`, every bucket to `0`, `recount` to
+  `running` and `recount_started_at`, and removes `recount_cursor` and `recount_completed_at`,
+  conditioned on the counter's `epoch` being as read and no recount running. No user is counted in a
+  fresh epoch, so the invariant holds.
+- A recount transaction sets `counted_in = E` on up to 99 users, each conditioned on its status
+  being the one the scan read and `counted_in` not being `E`, and adds them to the buckets of those
+  statuses, conditioned on `epoch = E`.
+
+**Recount (`recount_users`, `POST /internal/stats/recount`).** Each call is one step. It resumes the
+running recount (the counter's `recount = running`) or starts one. The caller cannot say which it
+means, so a step that finds a recount completed less than a minute ago (`recount_completed_at`,
+`RecountTuning::restart_after`) does neither and answers `complete`: otherwise a last call sent
+twice, or the next call of a second client stepping the same recount, would set the counts to zero
+for a recount that no one may finish. The step then reads strongly consistent
+`Scan` pages from `recount_cursor` (the encoded `LastEvaluatedKey` of the last page done), counts
+the users on the page whose `counted_in` is not `E`, and moves `recount_cursor` past the page with
+an `UpdateItem` conditioned on `epoch = E`, `recount = running` and the cursor it started from. A
+user whose condition fails in a recount transaction is read again (`GetItem`) and dropped if a
+writer counted them meanwhile, or kept with the status read; a `TransactionConflict` or throttling
+is retried after a backoff, at most `RECOUNT_MAX_ATTEMPTS` (8) times, then the step fails with
+`Error::Conflict`. The step's plain `UpdateItem`s of the counter item (the start, and each move of
+the cursor) are refused with `TransactionConflictException` while a sign-up or status change is
+writing that item in its transaction; the SDK does not retry that, so the step does, within the
+same limit. After each transaction the step pauses 100 ms, so that sign-ups and status
+changes, which write the same counter item, are not refused while it runs. After about ten
+seconds a step returns `running` at the end of its page; the step that reads the last page sets
+`recount = complete` and `recount_completed_at` and removes `recount_cursor`. A step whose move of
+the cursor fails because another step moved it carries on from there; one that finds a different
+`epoch` fails with `Error::Conflict`. Steps from several processes may run at once.
+
+Why a complete recount is right: once `E` starts, no user item leaves `counted_in = E` (writers set
+or keep it, and writes prepared in an older epoch fail their condition), `PROFILE` items are never
+deleted and keep their keys, and the scan pages, which are read after `E` started, cover the
+whole table. `recount_cursor` only moves past a page once every user on it has `counted_in = E`,
+and users created after `E` started have it from the start. So when the recount is complete,
+every user is counted in `E`, once, and by the invariant the buckets equal the users' statuses.
+While it runs, the buckets count only the users counted so far, and `count_users` reports
+`recount = running`.
+
+Cost: every step reads the counter item, and the recount as a whole reads the whole table once with
+strongly consistent reads (1 RCU for each 4 KB of items of every kind, since the filter applies after
+the read), plus about 2 WCU for each 1 KB of each user's `PROFILE` item and 2 WCU for the counter
+for each transaction of up to 99 users. A step that fails, or a recount that is started again, does
+not count anyone twice. It needs only `Scan`, `GetItem`, `UpdateItem` and the item actions of
+`TransactWriteItems`.
+
+Instances from before counting epochs must not write to a table once it has been recounted. Their
+writes carry no condition on `epoch` or `counted_in`: a sign-up adds to the counter without
+`counted_in`, so a running recount counts that user again, and an update replaces the whole
+`PROFILE` item and so drops `counted_in`, after which the user's next status change is counted as
+that of a user not yet counted. Neither breaks anything but the counts, and another recount, run
+once only current instances write, corrects them. Until the first recount there is no difference:
+no item has `epoch` or `counted_in`, and both versions write the same items.
 
 ## PostgreSQL (`adapters/postgres`)
 
@@ -688,7 +759,6 @@ mirror it.
 
 - `count_active_sessions` on DynamoDB relies on a scan, cached for `internal_api.stats_cache_ttl`;
   at large table sizes a maintained counter item or a stream-fed aggregate may be needed. Not yet
-  addressed. (`count_by_status` reads the `STATS#USERS` counters. They count only users created
-  since the counters existed, and a status change of an older user can take a bucket below zero,
-  which reads as `0`. A table from before 0.3.0 needs a one-off recount, which the adapter does
-  not provide.)
+  addressed. (`count_by_status` reads the `STATS#USERS` counters. On a table from before 0.3.0
+  they are wrong until an operator runs a recount, `POST /internal/stats/recount`, which can run
+  while the service does.)

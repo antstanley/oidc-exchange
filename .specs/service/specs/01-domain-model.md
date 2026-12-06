@@ -458,9 +458,16 @@ Converting a `ClientMetadataDocument` into `ResolvedClient` copies `client_id`, 
 
 ### AdminStats (`service/user_admin.rs`)
 
-Aggregate returned by `/internal/stats`: `users { total, active, suspended, deleted }` and
-`sessions { active }`, computed from `UserRepository::count_by_status` and
-`SessionRepository::count_active_sessions`.
+Aggregate returned by `/internal/stats`: `users { total, active, suspended, deleted, recount? }` and
+`sessions { active }`, computed from `UserRepository::count_users` (`UserCounts`) and
+`SessionRepository::count_active_sessions`. `recount` is omitted unless the store knows the counts
+to be off (`UserCountsRecount`: `running`, `needed`).
+
+### UserRecount (`domain/user.rs`)
+
+One step of a recount of the user counts, returned by `UserRepository::recount_users` and
+`POST /internal/stats/recount`: `state` (`UserRecountState`: `running` or `complete`), `examined`
+(users the step looked at) and `counted` (users it added to the counts).
 
 ### UserPage (`domain/user.rs`)
 

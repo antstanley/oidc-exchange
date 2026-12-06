@@ -21,8 +21,17 @@ async fn create_user(&self, user: &NewUser) -> Result<User>;
 async fn update_user(&self, user_id: &str, patch: &UserPatch) -> Result<User>;
 async fn delete_user(&self, user_id: &str) -> Result<()>;
 async fn count_by_status(&self) -> Result<HashMap<String, u64>>;
+async fn count_users(&self) -> Result<UserCounts>;      // default: count_by_status, recount None
+async fn recount_users(&self) -> Result<UserRecount>;   // default: complete, nothing examined
 async fn list_users(&self, cursor: Option<&str>, limit: u32) -> Result<UserPage>;
 ```
+
+`count_users` and `recount_users` have default implementations, which are right for a store that
+counts its users on every read (PostgreSQL, SQLite): nothing is known to be wrong, and there is
+nothing to recount. A store that keeps counts of its own (DynamoDB) overrides both. `recount_users`
+does one bounded step and reports whether the recount is complete; the caller repeats it until it
+is. Once complete, the counts match the users' statuses, also when users were written while it
+ran; a failed step leaves the counts consistent with the work done so far, so it can be repeated.
 
 `list_users` reads one page. `cursor` is the opaque `next_cursor` of the previous page (`None` starts
 the listing), valid only against the adapter that issued it; an unparseable or tampered one is
