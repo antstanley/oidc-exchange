@@ -186,14 +186,16 @@ Prefer the claim mapping wherever the tenant permits it.
 
 ## Provider registry
 
-The bootstrap builds the registry from every `[providers.*]` block whose `adapter` is
-recognised:
+The bootstrap builds the registry from every `[providers.*]` block:
 
 ```
 "oidc"  → OidcProvider::from_config
 "apple" → AppleProvider::from_config
-other   → error (unknown adapter)
 ```
+
+Any other `adapter` value is rejected at config load, before bootstrap, naming
+`providers.<name>.adapter` and the accepted values
+([06-configuration.md](06-configuration.md#adapter-selection-errors)).
 
 For roles that do not serve `/token` (`admin`), the registry is not built. At request time an
 unrecognised `provider` value yields `UnknownProvider` → HTTP 400 `invalid_request`.

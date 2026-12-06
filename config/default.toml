@@ -38,13 +38,9 @@ refresh_reuse_retention = "24h"
 # refresh_token_ttl = "30d"           # optional; falls back to [token].refresh_token_ttl
 # scopes = ["mcp:read", "mcp:write"]
 
-[key_manager]
-# Deliberate raw default for a minimal config; deployment overlays select a key adapter.
-adapter = "oidc"
-
-[repository]
-# Deliberate raw default for a minimal config; deployment overlays select a repository adapter.
-adapter = "oidc"
+# No [key_manager] or [repository] defaults: a deployment must choose its signing
+# adapter (`key_manager.adapter`) and its store (`repository.adapter`), and the
+# server refuses to start, naming the key, when one its role needs is missing.
 
 [session_repository]
 cleanup_interval = "1h"

@@ -9,7 +9,8 @@ use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::timeout::TimeoutLayer;
 
 use oidc_exchange_core::config::{
-    Config as AppConfig, IdentityProviderAdapter, ProviderConfig, RawConfig, ServerRole,
+    AuditAdapter, Config as AppConfig, IdentityProviderAdapter, KeyManagerAdapter, ProviderConfig,
+    RawConfig, RepositoryAdapter, ServerRole, SessionRepositoryAdapter, UserSyncAdapter,
 };
 use oidc_exchange_core::error::Error;
 use oidc_exchange_core::ports::{
@@ -179,11 +180,128 @@ fn resolve_builder(
     builder: config::ConfigBuilder<config::builder::DefaultState>,
 ) -> Result<AppConfig, Box<dyn std::error::Error>> {
     let mut merged = builder.build()?;
+    // Kept before placeholder resolution so an error can say which source set a
+    // value, including a `${VAR}` it came through, without repeating the value.
+    let sources = merged.cache.clone();
     resolve_placeholders(&mut merged.cache, "<root>")?;
     let raw: toml::Value = merged.try_deserialize()?;
     let defaults: toml::Value = toml::from_str(include_str!("../../../config/default.toml"))?;
     let config: RawConfig = merge_raw_defaults(defaults, raw).try_into()?;
-    AppConfig::resolve(config).map_err(Into::into)
+    AppConfig::resolve(config)
+        .map_err(|err| with_value_source(err, &sources))
+        .map_err(Into::into)
+}
+
+/// The `OIDC_EXCHANGE__{section}__{key}` variable that overrides a config path.
+fn env_override_name(path: &str) -> String {
+    let segments: Vec<String> = path.split('.').map(str::to_uppercase).collect();
+    format!(
+        "{ENV_OVERRIDE_PREFIX}{ENV_OVERRIDE_SEPARATOR}{}",
+        segments.join(ENV_OVERRIDE_SEPARATOR)
+    )
+}
+
+/// The error for an adapter-selection key no config source set. There is no
+/// default adapter for these keys, so the message says how to set one and the
+/// two usual reasons a value the operator wrote never arrived.
+fn adapter_not_set(field: &str, accepted: &str) -> Error {
+    let (section, key) = field.rsplit_once('.').unwrap_or(("", field));
+    Error::ConfigError {
+        detail: format!(
+            "{field} is not set: no config file or environment variable gave it a value. Set \
+             `{key}` under [{section}], or the {env} environment variable, to one of \
+             {accepted}. Unknown section and key names are ignored rather than rejected, and \
+             a config/<OIDC_EXCHANGE_ENV>.toml overlay that does not exist is skipped, so check \
+             spelling and file locations",
+            env = env_override_name(field),
+        ),
+    }
+}
+
+/// Append which source set the value a load-time `ConfigError` is about, when
+/// the error names a config path (`section.key: …`) that a source set: a config
+/// file, inline TOML, or an `OIDC_EXCHANGE__…` variable, and any `${VAR}` the
+/// value came through. Only the source is named, never the value.
+fn with_value_source(err: Error, sources: &Value) -> Error {
+    let Error::ConfigError { detail } = err else {
+        return err;
+    };
+    let path = detail
+        .split(|c: char| c == ':' || c.is_whitespace())
+        .next()
+        .unwrap_or_default();
+    match value_source(sources, path) {
+        Some(source) => Error::ConfigError {
+            detail: format!("{detail} (value set by {source})"),
+        },
+        None => Error::ConfigError { detail },
+    }
+}
+
+/// Describe the source of the scalar at `path` in the merged, unresolved tree,
+/// or `None` when no source set it (it then came from the committed defaults).
+fn value_source(sources: &Value, path: &str) -> Option<String> {
+    if !path.contains('.') {
+        return None;
+    }
+    let mut value = sources;
+    for segment in path.split('.') {
+        match &value.kind {
+            ValueKind::Table(table) => value = table.get(segment)?,
+            _ => return None,
+        }
+    }
+    if matches!(value.kind, ValueKind::Table(_) | ValueKind::Array(_)) {
+        return None;
+    }
+    let source = match value.origin() {
+        // The origin `config::Environment` stamps on every value it supplies.
+        Some("the environment") => match matching_env_var(path) {
+            Some(name) => format!("the {name} environment variable"),
+            None => "an OIDC_EXCHANGE__ environment variable".to_string(),
+        },
+        Some(file) => format!("config file {file}"),
+        None => "the supplied config TOML".to_string(),
+    };
+    let placeholders = match &value.kind {
+        ValueKind::String(text) => placeholder_names(text),
+        _ => Vec::new(),
+    };
+    if placeholders.is_empty() {
+        Some(source)
+    } else {
+        let names: Vec<String> = placeholders
+            .iter()
+            .map(|name| format!("${{{name}}}"))
+            .collect();
+        Some(format!("{source}, through {}", names.join(", ")))
+    }
+}
+
+/// The environment variable, as spelt in the environment, that the
+/// case-insensitive override matching mapped onto `path`.
+fn matching_env_var(path: &str) -> Option<String> {
+    let wanted = env_override_name(path).to_lowercase();
+    std::env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok())
+        .find(|key| key.to_lowercase() == wanted)
+}
+
+/// The `${NAME}` placeholder names in an unresolved string, skipping `$${` escapes.
+fn placeholder_names(text: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("${") {
+        let escaped = open > 0 && rest.as_bytes()[open - 1] == b'$';
+        let after = &rest[open + 2..];
+        if !escaped {
+            if let Some((name, _)) = scan_placeholder_name(after) {
+                names.push(name);
+            }
+        }
+        rest = after;
+    }
+    names
 }
 
 /// Parse raw TOML, merge it onto the committed defaults, and resolve the
@@ -1356,8 +1474,14 @@ async fn build_dynamo_client(
 async fn build_user_repository(
     config: &AppConfig,
 ) -> Result<Box<dyn UserRepository>, Box<dyn std::error::Error>> {
-    match config.repository.adapter.as_str() {
-        "dynamodb" => {
+    let Some(adapter) = config.repository.adapter else {
+        return Err(Box::new(adapter_not_set(
+            "repository.adapter",
+            &RepositoryAdapter::accepted(),
+        )));
+    };
+    match adapter {
+        RepositoryAdapter::Dynamodb => {
             let (client, table_name) = build_dynamo_client(config).await?;
             Ok(Box::new(
                 oidc_exchange_adapters::dynamo::DynamoRepository::new(
@@ -1368,7 +1492,7 @@ async fn build_user_repository(
                 .with_stats_cache_ttl(stats_cache_ttl(config)),
             ))
         }
-        "postgres" => {
+        RepositoryAdapter::Postgres => {
             let pg_cfg = config.repository.postgres.as_ref().ok_or_else(|| {
                 Error::ConfigError {
                     detail:
@@ -1389,7 +1513,7 @@ async fn build_user_repository(
                 ),
             ))
         }
-        "sqlite" => {
+        RepositoryAdapter::Sqlite => {
             let sq_cfg = config
                 .repository
                 .sqlite
@@ -1407,12 +1531,6 @@ async fn build_user_repository(
                 ),
             ))
         }
-        "" => Err(Box::new(Error::ConfigError {
-            detail: "repository.adapter is not configured".into(),
-        })),
-        other => Err(Box::new(Error::ConfigError {
-            detail: format!("unknown repository adapter: {other}"),
-        })),
     }
 }
 
@@ -1421,15 +1539,19 @@ async fn build_session_repository(
 ) -> Result<Box<dyn SessionRepository>, Box<dyn std::error::Error>> {
     // If a separate session_repository adapter is configured, use it.
     // Otherwise, fall back to the same adapter as the user repository.
-    let adapter = config
-        .session_repository
-        .adapter
-        .as_ref()
-        .map(|adapter| adapter.as_str())
-        .unwrap_or(config.repository.adapter.as_str());
+    let adapter = match (config.session_repository.adapter, config.repository.adapter) {
+        (Some(adapter), _) => adapter,
+        (None, Some(adapter)) => SessionRepositoryAdapter::from(adapter),
+        (None, None) => {
+            return Err(Box::new(adapter_not_set(
+                "repository.adapter",
+                &RepositoryAdapter::accepted(),
+            )))
+        }
+    };
 
     match adapter {
-        "dynamodb" => {
+        SessionRepositoryAdapter::Dynamodb => {
             let (client, table_name) = build_dynamo_client(config).await?;
             Ok(Box::new(
                 oidc_exchange_adapters::dynamo::DynamoRepository::new(
@@ -1440,7 +1562,7 @@ async fn build_session_repository(
                 .with_stats_cache_ttl(stats_cache_ttl(config)),
             ))
         }
-        "postgres" => {
+        SessionRepositoryAdapter::Postgres => {
             let pg_cfg = config.repository.postgres.as_ref().ok_or_else(|| {
                 Error::ConfigError {
                     detail:
@@ -1461,7 +1583,7 @@ async fn build_session_repository(
                 ),
             ))
         }
-        "sqlite" => {
+        SessionRepositoryAdapter::Sqlite => {
             let sq_cfg = config.repository.sqlite.as_ref().ok_or_else(|| {
                 Error::ConfigError {
                     detail:
@@ -1477,7 +1599,7 @@ async fn build_session_repository(
                 ),
             ))
         }
-        "valkey" => {
+        SessionRepositoryAdapter::Valkey => {
             let vk_cfg = config.session_repository.valkey.as_ref().ok_or_else(|| {
                 Error::ConfigError {
                     detail:
@@ -1496,7 +1618,7 @@ async fn build_session_repository(
             .await?;
             Ok(Box::new(client))
         }
-        "lmdb" => {
+        SessionRepositoryAdapter::Lmdb => {
             let lm_cfg = config.session_repository.lmdb.as_ref().ok_or_else(|| {
                 Error::ConfigError {
                     detail:
@@ -1511,12 +1633,6 @@ async fn build_session_repository(
             )?;
             Ok(Box::new(repo))
         }
-        "" => Err(Box::new(Error::ConfigError {
-            detail: "repository.adapter is not configured".into(),
-        })),
-        other => Err(Box::new(Error::ConfigError {
-            detail: format!("unknown session_repository adapter: {other}"),
-        })),
     }
 }
 
@@ -1578,8 +1694,14 @@ fn build_key_manager(
 fn build_signing_key_manager(
     config: &AppConfig,
 ) -> Result<Box<dyn KeyManager>, Box<dyn std::error::Error>> {
-    match config.key_manager.adapter.as_str() {
-        "local" => {
+    let Some(adapter) = config.key_manager.adapter else {
+        return Err(Box::new(adapter_not_set(
+            "key_manager.adapter",
+            &KeyManagerAdapter::accepted(),
+        )));
+    };
+    match adapter {
+        KeyManagerAdapter::Local => {
             let local_cfg =
                 config
                     .key_manager
@@ -1600,7 +1722,7 @@ fn build_signing_key_manager(
             )?;
             Ok(Box::new(mgr))
         }
-        "kms" => {
+        KeyManagerAdapter::Kms => {
             let kms_cfg = config
                 .key_manager
                 .kms
@@ -1623,12 +1745,6 @@ fn build_signing_key_manager(
                 kms_cfg.kid.as_ref().to_string(),
             )))
         }
-        "" => Err(Box::new(Error::ConfigError {
-            detail: "key_manager.adapter is not configured".into(),
-        })),
-        other => Err(Box::new(Error::ConfigError {
-            detail: format!("unknown key_manager adapter: {other}"),
-        })),
     }
 }
 
@@ -1659,18 +1775,13 @@ fn build_rate_limiter(
 async fn build_audit_log(
     config: &AppConfig,
 ) -> Result<Box<dyn AuditLog>, Box<dyn std::error::Error>> {
-    match config.audit.adapter.as_str() {
-        "noop" => Ok(Box::new(oidc_exchange_adapters::noop::NoopAuditLog::new())),
-        "stdout" | "stderr" | "auto" => {
-            use oidc_exchange_adapters::stdout_audit::{OutputTarget, StdoutAuditLog};
-            let target = match config.audit.adapter.as_str() {
-                "stdout" => OutputTarget::Stdout,
-                "stderr" => OutputTarget::Stderr,
-                _ => OutputTarget::Auto,
-            };
-            Ok(Box::new(StdoutAuditLog::new(target)))
-        }
-        "sqs" => {
+    use oidc_exchange_adapters::stdout_audit::{OutputTarget, StdoutAuditLog};
+    match config.audit.adapter {
+        AuditAdapter::Noop => Ok(Box::new(oidc_exchange_adapters::noop::NoopAuditLog::new())),
+        AuditAdapter::Stdout => Ok(Box::new(StdoutAuditLog::new(OutputTarget::Stdout))),
+        AuditAdapter::Stderr => Ok(Box::new(StdoutAuditLog::new(OutputTarget::Stderr))),
+        AuditAdapter::Auto => Ok(Box::new(StdoutAuditLog::new(OutputTarget::Auto))),
+        AuditAdapter::Sqs => {
             let sqs_cfg = config
                 .audit
                 .sqs
@@ -1693,9 +1804,6 @@ async fn build_audit_log(
                 ),
             ))
         }
-        other => Err(Box::new(Error::ConfigError {
-            detail: format!("unknown audit adapter: {other}"),
-        })),
     }
 }
 
@@ -1704,13 +1812,8 @@ fn build_user_sync(config: &AppConfig) -> Result<Box<dyn UserSync>, Box<dyn std:
         return Ok(Box::new(oidc_exchange_adapters::noop::NoopUserSync::new()));
     }
 
-    match config
-        .user_sync
-        .adapter
-        .as_ref()
-        .map(|adapter| adapter.as_str())
-    {
-        Some("webhook") => {
+    match config.user_sync.adapter {
+        Some(UserSyncAdapter::Webhook) => {
             let wh_cfg = config
                 .user_sync
                 .webhook
@@ -1735,9 +1838,6 @@ fn build_user_sync(config: &AppConfig) -> Result<Box<dyn UserSync>, Box<dyn std:
                 ),
             ))
         }
-        Some(other) => Err(Box::new(Error::ConfigError {
-            detail: format!("unknown user_sync adapter: {other}"),
-        })),
         None => {
             // enabled=true but no adapter specified — default to noop
             Ok(Box::new(oidc_exchange_adapters::noop::NoopUserSync::new()))
@@ -2571,7 +2671,7 @@ mod provider_adapter_resolution_tests {
     }
 
     /// An unknown provider adapter value fails resolution with a `ConfigError`
-    /// naming `providers.adapter` — the failure point moved to config load.
+    /// naming `providers.<name>.adapter` — the failure point moved to config load.
     #[test]
     fn unknown_provider_adapter_is_rejected_at_config_load() {
         let err = resolve_with_provider_block(
@@ -2581,8 +2681,8 @@ mod provider_adapter_resolution_tests {
         match err {
             Error::ConfigError { detail } => {
                 assert!(
-                    detail.contains("providers.adapter"),
-                    "the error must name providers.adapter, got: {detail}"
+                    detail.contains("providers.myidp.adapter"),
+                    "the error must name providers.myidp.adapter, got: {detail}"
                 );
                 assert!(
                     detail.contains("atproto"),
@@ -2593,8 +2693,8 @@ mod provider_adapter_resolution_tests {
         }
     }
 
-    /// A storage/key adapter value the *shared* `ProviderAdapter` enum used to
-    /// admit (e.g. `postgres`) is now rejected at config load on a provider
+    /// A storage/key adapter value a shared adapter enum once admitted on every
+    /// adapter field (e.g. `postgres`) is now rejected at config load on a provider
     /// block, pinning the failure point S1 moves earlier — previously this
     /// passed `Config::resolve` and failed only at registry build.
     #[test]
@@ -2606,8 +2706,8 @@ mod provider_adapter_resolution_tests {
         match err {
             Error::ConfigError { detail } => {
                 assert!(
-                    detail.contains("providers.adapter"),
-                    "the error must name providers.adapter, got: {detail}"
+                    detail.contains("providers.myidp.adapter"),
+                    "the error must name providers.myidp.adapter, got: {detail}"
                 );
                 assert!(
                     detail.contains("postgres"),
@@ -3501,6 +3601,200 @@ mod load_config_tests {
             !config.token.refresh_rotation,
             "OIDC_EXCHANGE__TOKEN__REFRESH_ROTATION=false must survive the defaults merge"
         );
+    }
+
+    fn assert_mentions(message: &str, expected: &[&str]) {
+        for fragment in expected {
+            assert!(
+                message.contains(fragment),
+                "expected {fragment:?} in the error, got: {message}"
+            );
+        }
+    }
+
+    /// The reported trigger. When the operator's config never reaches the loader
+    /// (no `config/` directory in the working directory, an `OIDC_EXCHANGE_ENV`
+    /// overlay that does not exist, or a misspelt section, which is ignored), the
+    /// committed default's `adapter = "oidc"` placeholder used to fill
+    /// `repository.adapter` and `key_manager.adapter`, so startup failed with
+    /// `unknown repository adapter: oidc`. Neither key has a default now.
+    #[test]
+    fn config_that_never_arrives_leaves_the_adapters_unset_rather_than_oidc() {
+        let _env_lock = lock_test_environment();
+        let _unset = EnvVarGuard::remove(&[
+            "OIDC_EXCHANGE__REPOSITORY__ADAPTER",
+            "OIDC_EXCHANGE__KEY_MANAGER__ADAPTER",
+        ]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_toml(
+            dir.path(),
+            "misspelt",
+            "[repositories]\nadapter = \"sqlite\"\n[repositories.sqlite]\npath = \":memory:\"\n",
+        );
+        let empty = tempfile::tempdir().expect("tempdir");
+
+        for (config_dir, overlay) in [
+            (empty.path(), ""),
+            (dir.path(), "production"),
+            (dir.path(), "misspelt"),
+        ] {
+            let _guard = EnvVarGuard::set(&[("OIDC_EXCHANGE_ENV", overlay)]);
+            let config = load_config_from_dir(dir_str(config_dir)).expect("load config");
+            assert_eq!(config.repository.adapter, None, "overlay {overlay:?}");
+            assert_eq!(config.key_manager.adapter, None, "overlay {overlay:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_names_an_unset_repository_adapter_and_how_to_set_it() {
+        let config = resolve_config_toml("").expect("an empty config resolves");
+
+        let err = build_service(&config)
+            .await
+            .err()
+            .expect("a service without a store must not start");
+        let message = err.to_string();
+
+        assert_mentions(
+            &message,
+            &[
+                "repository.adapter is not set",
+                "under [repository]",
+                "OIDC_EXCHANGE__REPOSITORY__ADAPTER",
+                &RepositoryAdapter::accepted(),
+                "OIDC_EXCHANGE_ENV",
+            ],
+        );
+        assert!(
+            !message.contains("oidc\""),
+            "no placeholder value: {message}"
+        );
+
+        let err = build_session_repository(&config)
+            .await
+            .err()
+            .expect("sessions fall back to the unset repository");
+        assert_mentions(&err.to_string(), &["repository.adapter is not set"]);
+    }
+
+    #[test]
+    fn startup_names_an_unset_key_manager_adapter_and_how_to_set_it() {
+        let config = resolve_config_toml("[repository]\nadapter = \"sqlite\"\n")
+            .expect("a config without a key manager resolves");
+
+        let err = build_signing_key_manager(&config)
+            .err()
+            .expect("signing needs a key manager");
+
+        assert_mentions(
+            &err.to_string(),
+            &[
+                "key_manager.adapter is not set",
+                "under [key_manager]",
+                "OIDC_EXCHANGE__KEY_MANAGER__ADAPTER",
+                &KeyManagerAdapter::accepted(),
+            ],
+        );
+    }
+
+    /// A value outside a field's domain fails at load, naming the key, the value,
+    /// the accepted values and the source that set it: inline TOML (the bindings),
+    /// an `OIDC_EXCHANGE__…` variable, or a config file.
+    #[test]
+    fn a_wrong_adapter_names_the_key_the_value_the_choices_and_the_source() {
+        let _env_lock = lock_test_environment();
+        let _unset = EnvVarGuard::remove(&[
+            "OIDC_EXCHANGE_ENV",
+            "OIDC_EXCHANGE__REPOSITORY__ADAPTER",
+            "OIDC_EXCHANGE__KEY_MANAGER__ADAPTER",
+        ]);
+
+        let inline = parse_config("[repository]\nadapter = \"oidc\"\n")
+            .expect_err("oidc is not a store")
+            .to_string();
+        assert_mentions(
+            &inline,
+            &[
+                "repository.adapter",
+                "\"oidc\"",
+                &RepositoryAdapter::accepted(),
+                "value set by the supplied config TOML",
+            ],
+        );
+
+        {
+            let _guard = EnvVarGuard::set(&[("OIDC_EXCHANGE__REPOSITORY__ADAPTER", "oidc")]);
+            let from_env = parse_config("")
+                .expect_err("oidc is not a store")
+                .to_string();
+            assert_mentions(
+                &from_env,
+                &[
+                    "repository.adapter",
+                    "\"oidc\"",
+                    "value set by the OIDC_EXCHANGE__REPOSITORY__ADAPTER environment variable",
+                ],
+            );
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_toml(dir.path(), "default", "[key_manager]\nadapter = \"oidc\"\n");
+        let from_file = load_config_from_dir(dir_str(dir.path()))
+            .expect_err("oidc is not a key manager")
+            .to_string();
+        assert_mentions(
+            &from_file,
+            &[
+                "key_manager.adapter",
+                "\"oidc\"",
+                &KeyManagerAdapter::accepted(),
+                "value set by config file",
+                "default.toml",
+            ],
+        );
+    }
+
+    /// A placeholder expanded into an adapter key is named as the route the value
+    /// took, and a value that does not look like an adapter name is not repeated.
+    #[test]
+    fn a_placeholder_in_an_adapter_key_is_named_and_its_value_is_not_shown() {
+        let _env_lock = lock_test_environment();
+        let _guard = EnvVarGuard::set(&[(
+            "ADAPTER_TEST_DATABASE_URL",
+            "postgres://app:hunter2-secret@db.internal/app",
+        )]);
+
+        let message = parse_config("[repository]\nadapter = \"${ADAPTER_TEST_DATABASE_URL}\"\n")
+            .expect_err("a URL is not a store")
+            .to_string();
+
+        assert_mentions(
+            &message,
+            &[
+                "repository.adapter",
+                "(not shown)",
+                &RepositoryAdapter::accepted(),
+                "the supplied config TOML, through ${ADAPTER_TEST_DATABASE_URL}",
+            ],
+        );
+        assert!(!message.contains("hunter2"), "secret leaked: {message}");
+    }
+
+    /// The variable a hint names is the one the override loader reads.
+    #[test]
+    fn env_override_names_match_the_documented_scheme() {
+        assert_eq!(
+            env_override_name("repository.adapter"),
+            "OIDC_EXCHANGE__REPOSITORY__ADAPTER"
+        );
+        assert_eq!(
+            env_override_name("session_repository.adapter"),
+            "OIDC_EXCHANGE__SESSION_REPOSITORY__ADAPTER"
+        );
+        let _env_lock = lock_test_environment();
+        let _guard = EnvVarGuard::set(&[("OIDC_EXCHANGE__REPOSITORY__ADAPTER", "sqlite")]);
+        let config = parse_config("").expect("an env-selected store resolves");
+        assert_eq!(config.repository.adapter, Some(RepositoryAdapter::Sqlite));
     }
 }
 

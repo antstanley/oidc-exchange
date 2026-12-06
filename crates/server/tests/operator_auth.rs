@@ -167,7 +167,7 @@ fn admin_config_with_local_keys(dir: &std::path::Path) -> AppConfig {
     let key_path = dir.join("operator-signing-key.pem");
     std::fs::write(&key_path, TEST_SIGNING_KEY_PEM).expect("writing the test key succeeds");
     let mut raw = admin_raw(&["operator_token"]);
-    raw.key_manager.adapter = "local".to_string();
+    raw.key_manager.adapter = Some("local".to_string());
     raw.key_manager.local = Some(oidc_exchange_core::config::RawLocalKeyConfig {
         private_key_path: key_path.to_string_lossy().to_string(),
         algorithm: "EdDSA".to_string(),
