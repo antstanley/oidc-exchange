@@ -347,11 +347,7 @@ impl OidcExchange {
             ) {
                 (Ok(name), Ok(value)) => {
                     if name == http::header::CONTENT_LENGTH {
-                        let declared = value
-                            .to_str()
-                            .ok()
-                            .and_then(|value| value.parse::<u64>().ok())
-                            .ok_or(StatusCode::BAD_REQUEST)?;
+                        let declared = content_length(&value).ok_or(StatusCode::BAD_REQUEST)?;
                         if declared > self.limits.max_body_bytes {
                             return Err(StatusCode::PAYLOAD_TOO_LARGE);
                         }
@@ -360,6 +356,12 @@ impl OidcExchange {
                         }
                     }
                     built.headers_mut().append(name, value);
+                }
+                // A length that is not even a valid header value, such as one in non-ASCII
+                // digits, is refused like any other bad length rather than dropped, which would
+                // serve the request as if it had declared none.
+                (Ok(name), Err(_)) if name == http::header::CONTENT_LENGTH => {
+                    return Err(StatusCode::BAD_REQUEST);
                 }
                 _ => dropped_headers += 1,
             }
@@ -426,6 +428,19 @@ impl OidcExchange {
             peer_address: None,
         }))
     }
+}
+
+/// A `Content-Length` value as RFC 9110 §8.6 defines it, `1*DIGIT`: one or more ASCII digits that
+/// fit a `u64`, and nothing else. `u64::from_str` alone would also take a leading `+`, which a
+/// proxy in front may read differently, and that disagreement is how requests are smuggled. A
+/// sign, whitespace, a comma-joined list or any other character is refused. A repeated header is
+/// checked value by value, and each must match the body, so only identical repeats pass.
+fn content_length(value: &HeaderValue) -> Option<u64> {
+    let digits = value.as_bytes();
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 fn status_response(status: StatusCode) -> FfiResponse {
@@ -625,6 +640,86 @@ mod tests {
             .extensions()
             .get::<oidc_exchange::middleware::audit_context::SuppliedLocation>()
             .is_none());
+    }
+
+    /// Normalises a 16-byte body sent with the given `Content-Length` values.
+    fn with_lengths(lengths: &[&str]) -> Result<http::Request<axum::body::Body>, StatusCode> {
+        let mut wire = request("req-length");
+        wire.body = b"0123456789abcdef".to_vec();
+        wire.headers = lengths
+            .iter()
+            .map(|length| ("content-length".to_string(), (*length).to_string()))
+            .collect();
+        runtime(PanicPoint::ServiceFuture).normalise_request(wire)
+    }
+
+    #[test]
+    fn a_content_length_of_ascii_digits_is_accepted() {
+        for lengths in [&["16"][..], &["016"], &["0000000016"], &["16", "16"]] {
+            let built = with_lengths(lengths)
+                .unwrap_or_else(|status| panic!("{lengths:?} must normalise, got {status}"));
+            let forwarded: Vec<_> = built
+                .headers()
+                .get_all(http::header::CONTENT_LENGTH)
+                .iter()
+                .collect();
+            assert_eq!(forwarded.len(), lengths.len(), "{lengths:?}");
+        }
+    }
+
+    #[test]
+    fn a_content_length_that_is_not_only_ascii_digits_is_refused_with_400() {
+        for length in [
+            "+16",
+            "-16",
+            "-0",
+            " 16",
+            "16 ",
+            "\t16",
+            "0x10",
+            "1_6",
+            "16.0",
+            "1e1",
+            "16, 16",
+            "16,16",
+            "",
+            "\u{0661}\u{0666}",
+            "\u{FF11}\u{FF16}",
+            "16\n",
+            "1\u{0}6",
+            "18446744073709551616",
+            "99999999999999999999999999",
+        ] {
+            assert_eq!(
+                with_lengths(&[length]).err(),
+                Some(StatusCode::BAD_REQUEST),
+                "content-length {length:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_content_lengths_must_all_be_valid_and_match_the_body() {
+        for lengths in [
+            &["16", "17"][..],
+            &["16", "+16"],
+            &["+16", "16"],
+            &["16", "16, 16"],
+        ] {
+            assert_eq!(
+                with_lengths(lengths).err(),
+                Some(StatusCode::BAD_REQUEST),
+                "{lengths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_content_length_of_digits_above_the_limit_is_413() {
+        assert_eq!(
+            with_lengths(&["18446744073709551615"]).err(),
+            Some(StatusCode::PAYLOAD_TOO_LARGE)
+        );
     }
 
     fn assert_safe_500(response: &FfiResponse, expected_request_id: Option<&str>, logs: &str) {

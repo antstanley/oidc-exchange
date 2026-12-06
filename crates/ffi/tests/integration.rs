@@ -329,6 +329,47 @@ fn deprecated_shim_splits_only_first_query_delimiter() {
     assert_eq!(response.status, 200);
 }
 
+/// Posts a form to `/token` with the given `Content-Length` and returns the status and body.
+fn token_post_with_length(exchange: &OidcExchange, length: &str) -> (u16, Vec<u8>) {
+    let mut request = wire("POST", b"/token");
+    request.body = b"grant_type=bogus".to_vec();
+    request.headers = vec![
+        (
+            "content-type".into(),
+            "application/x-www-form-urlencoded".into(),
+        ),
+        ("content-length".into(), length.into()),
+    ];
+    let response = exchange.handle_blocking(request).expect("routes");
+    (response.status, response.body)
+}
+
+#[test]
+fn a_signed_content_length_is_refused_before_the_token_endpoint_sees_it() {
+    let (exchange, _tmp) = setup();
+    // The exact length reaches the endpoint, which reads the form and names the bad grant.
+    let (status, body) = token_post_with_length(&exchange, "16");
+    assert_eq!(status, 400);
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("token error is JSON");
+    assert_eq!(body["error"], "unsupported_grant_type");
+    // RFC 9110 §8.6 allows only digits, so these are refused at the boundary with an empty 400.
+    for length in [
+        "+16",
+        " 16",
+        "16 ",
+        "1_6",
+        "0x10",
+        "16, 16",
+        "\u{0661}\u{0666}",
+    ] {
+        assert_eq!(
+            token_post_with_length(&exchange, length),
+            (400, Vec::new()),
+            "content-length {length:?}"
+        );
+    }
+}
+
 /// Sends a request with the given peer address and `X-Forwarded-For` header, and returns its status.
 fn status_from(
     exchange: &OidcExchange,

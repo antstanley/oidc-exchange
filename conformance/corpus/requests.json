@@ -407,6 +407,46 @@
         "bodyLength": 0,
         "downstreamMarker": "observed-after-routing"
       }
+    },
+    {
+      "id": "plus-signed-content-length",
+      "request": {
+        "method": "POST",
+        "rawPath": "/auth/not-a-route",
+        "headers": [
+          {
+            "name": "content-length",
+            "value": "+16"
+          }
+        ],
+        "body": {
+          "repeatByte": 120,
+          "length": 16
+        }
+      },
+      "expected": {
+        "method": "POST",
+        "decodedPath": "/not-a-route",
+        "query": null,
+        "orderedHeaders": [
+          {
+            "name": "content-length",
+            "value": "+16"
+          }
+        ],
+        "status": 400,
+        "bodyLength": 16,
+        "downstreamMarker": "observed-after-routing"
+      },
+      "evidence": "RFC 9110 8.6 defines Content-Length as 1*DIGIT. Production Hyper refuses a signed value with 400 before routing; the FFI normaliser and the WSGI adapter refuse it the same way rather than reading it as 16, which would otherwise reach the router and answer 404.",
+      "notApplicable": [
+        "method",
+        "decodedPath",
+        "query",
+        "orderedHeaders",
+        "bodyLength",
+        "downstreamMarker"
+      ]
     }
   ],
   "qualifications": {
