@@ -92,25 +92,50 @@ empty path counts as `/`. Invalid config raises `RuntimeError` at construction.
   A server that buffers a chunked body and sets `CONTENT_LENGTH` itself, such as waitress, takes
   the ordinary path. A request whose headers carry both a length (`CONTENT_LENGTH`, or a
   `content-length` as above) and a `transfer-encoding` is framed two ways (RFC 9112 §6.3) and is
-  answered with `400`. gunicorn and Twisted Web refuse such a request themselves, waitress keeps
-  only the length of the body it de-chunked, and Apache only the `transfer-encoding`, so this
-  applies to the servers that pass both on. On a terminated input the app first reads the body to
-  its end, never more than one byte past the limit, and drops it, because cheroot keeps the
-  connection open after the answer and would read an unread body as the next request; a body that
-  does not end within the limit is answered with `413`, after which cheroot closes the connection. On any other input the body
-  is not read. Standard WSGI merges repeated headers; a server that keeps them can pass ordered
-  pairs in `environ["oidc_exchange.headers"]`.
+  refused without reading the body. gunicorn and Twisted Web refuse such a request themselves,
+  waitress keeps only the length of the body it de-chunked, and Apache only the
+  `transfer-encoding`, so this applies to the servers that pass both on. The answer is `413` on a
+  terminated input and `400` on any other. RFC 9112 §6.1 requires the connection to close after
+  such a request, and cheroot, which reads the body by its `transfer-encoding`, closes it only
+  after a `413`: after a `400` it kept the connection open and served a request placed behind the
+  end of the chunked body, inside the declared length, whether or not the app had read that body.
+  Standard WSGI merges repeated headers; a server that keeps them can pass ordered pairs in
+  `environ["oidc_exchange.headers"]`.
 
   The app's own error answers (`400`, `411` and `413` given before the native layer is called)
-  are returned as an iterator, which has no length, so the server cannot add a `Content-Length` of
-  its own. Django's `runserver` keeps the connection open after an answer that has one, and reads
-  the body the app left unread as the next request on it, so a chunked body holding a request
-  would be served as one. After an answer without one it closes the connection.
+  are returned as an iterator of one empty string, which has no length, so the server cannot add
+  a `Content-Length` of its own. (wsgiref gives an iterator of nothing `Content-Length: 0`.)
+  Django's `runserver` keeps the connection open after an answer that has one, and reads the body
+  the app left unread as the next request on it, so a chunked body holding a request would be
+  served as one. After an answer without one it closes the connection. HTTP/1.1 servers that keep
+  the connection open send these answers chunked instead (gunicorn, cheroot, Twisted Web,
+  Hypercorn, uvicorn).
+
+  What the app cannot close, measured:
+  - Django's `runserver` does not close the connection after a `HEAD` request's answer, with or
+    without a length, so a `HEAD` request with a body the app refuses still has that body read as
+    the next request. `runserver` does the same after any application's answer that carries a
+    `Content-Length` (a plain Django view behind `CommonMiddleware`, for one), because it cuts
+    `wsgi.input` to `CONTENT_LENGTH` and never reads a chunked body itself. A WSGI app may not
+    send `Connection: close` (PEP 3333; wsgiref asserts against it).
+  - cheroot 11.1 passes `Content-Length: -1` to the app, treats the request as having no body and
+    keeps the connection open after the app's `400`, so what follows is read as a request.
+  - Hypercorn 0.18 and uvicorn 0.55 (under a2wsgi) pass a request with both a length and a
+    `transfer-encoding` to the app, read it by the `transfer-encoding`, and keep the connection
+    open after the app's `400`. waitress 3.0 does the same without showing the app the client's
+    length. A request that follows the end of the chunked body is served.
+  - Twisted Web 26.10 takes `Transfer-Encoding: identity` with no length to mean no body, and
+    keeps the connection open after the app's `411`.
+
+  The status line always carries a reason phrase (from `http.HTTPStatus`, or `Unknown`), as
+  PEP 3333 requires. Twisted Web splits the status on whitespace and raises on one without a
+  phrase, so the client got no answer.
 
   A body whose chunked framing is malformed, or that the client stops sending, makes the
   server's `wsgi.input` raise. The app lets that through, so the server answers: gunicorn and
   mod_wsgi with `400`, Werkzeug's development server (`OSError`) and cheroot (`ValueError`) with
-  `500`. Nothing reaches the native layer. Catching these would also catch the same exceptions
+  `500`. Werkzeug's development server raises the same `OSError` for a chunk that carries a
+  chunk extension, which is valid framing. Nothing reaches the native layer. Catching these would also catch the same exceptions
   that report a client that went away or a read error on the server's side.
 
   Measured behaviour, with a form `POST` sent chunked:
@@ -127,7 +152,7 @@ empty path counts as `/`. Invalid config raises `RuntimeError` at construction.
   | a2wsgi 1.10 under uvicorn | de-chunked, no flag | `411` | served |
   | uWSGI 2.0.31 | empty, no flag (the body is read with `uwsgi.chunked_read()` only) | `411` | do not set: the body reads as empty |
   | wsgiref | the connection, no flag | `411` | do not set: hangs |
-  | Django 5.2 and 6.1 `runserver` | the connection, cut to `CONTENT_LENGTH` (0), no flag | `411`, connection closed | do not set: the body reads as empty |
+  | Django 5.2 and 6.1 `runserver` | the connection, cut to `CONTENT_LENGTH` (0), no flag | `411`, connection closed (not after a `HEAD`) | do not set: the body reads as empty |
 
 Neither adapter builds a URI, strips a prefix, or collapses a header; the WSGI app changes only the
 framing headers of a body it read to the end of the stream, as above. The binding passes no peer
@@ -149,8 +174,8 @@ health/keys/discovery endpoints, 404, async handling, invalid request dicts, and
 GIL during a request. `test_asgi.py` (with `httpx`) and `test_wsgi.py` (with `werkzeug`) cover the
 adapters, including bodies at and just above the limit, bad and empty `CONTENT_LENGTH` values,
 bodies with no length on terminated and unterminated input, `input_terminated=True`, a length
-beside a `transfer-encoding` (read and dropped on a terminated input), a declared length kept on
-a body read to its end, error answers that wsgiref cannot give a `Content-Length`, and a chunked
+beside a `transfer-encoding` (`413` on a terminated input), a declared length kept on
+a body read to its end, error answers that wsgiref cannot give a `Content-Length`, a reason phrase on every status, and a chunked
 request sent over a socket to the WSGI app served by Werkzeug's server and by
 `wsgiref.simple_server`. The server table above was measured over raw sockets against each
 server; those servers are not test dependencies.

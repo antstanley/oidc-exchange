@@ -647,31 +647,35 @@ def test_wsgi_refuses_a_body_framed_by_both_a_length_and_a_transfer_coding(envir
         {"oidc_exchange.headers": [("Transfer-Encoding", "chunked"), ("Content-Length", "99")]},
     ],
 )
-@pytest.mark.parametrize(("length", "expected"), [(0, 400), (6, 400), (64, 400), (65, 413)])
-def test_wsgi_reads_and_drops_a_doubly_framed_body_that_the_stream_ends(environ, length, expected):
-    """On a terminated input the body is read to its end and dropped before the answer.
+@pytest.mark.parametrize("length", [0, 6, 64, 65])
+@pytest.mark.parametrize("told", [False, True])
+def test_wsgi_answers_413_to_a_doubly_framed_body_that_the_stream_ends(environ, length, told):
+    """On a terminated input a doubly framed request gets 413, whatever its size; nothing is read.
 
-    cheroot keeps the connection open after the answer without reading what the app left, so an
-    unread body would be read as the next request. One longer than the cap is refused as too
-    large, which cheroot, like the other servers, answers by closing the connection.
+    The server reads such a body by its transfer-encoding, so the connection has to close after
+    the answer: a peer that went by the length expects the next request somewhere else. cheroot
+    closes the connection only after a 413. After a 400 it kept it open and served a request
+    placed behind the end of the chunked body, whether or not the app had read that body.
     """
     from oidc_exchange._wsgi import make_wsgi_app
 
     recorder = _Recorder()
-    app = make_wsgi_app(cast(OidcExchange, recorder), max_request_body_bytes=64)
+    app = make_wsgi_app(
+        cast(OidcExchange, recorder), max_request_body_bytes=64, input_terminated=told
+    )
     stream = _CountingStream(b"x" * length)
     status, body = _call(
         app,
         {
             "REQUEST_METHOD": "POST",
             "PATH_INFO": "/token",
-            "wsgi.input_terminated": True,
+            "wsgi.input_terminated": not told,
             "wsgi.input": stream,
             **environ,
         },
     )
-    assert (status, body) == (expected, b"")
-    assert stream.taken == min(length, 65)
+    assert (status, body) == (413, b"")
+    assert stream.taken == 0
     assert recorder.request == {}
 
 
@@ -879,3 +883,60 @@ def test_wsgi_answers_its_own_errors_without_a_length_wsgiref_can_compute(enviro
     head = out.getvalue().split(b"\r\n\r\n", 1)[0].lower()
     assert head.split(b" ", 2)[1] == expected
     assert b"content-length" not in head
+
+
+class _Answering:
+    """Stands in for OidcExchange and answers every request with one status."""
+
+    def __init__(self, status: int):
+        self.status = status
+
+    def limits(self):
+        return {"max_body_bytes": 1024}
+
+    def handle_request_sync(self, _request):
+        return {"status": self.status, "headers": [], "body": b""}
+
+
+@pytest.mark.parametrize(
+    ("code", "line"),
+    [
+        (200, "200 OK"),
+        (302, "302 Found"),
+        (401, "401 Unauthorized"),
+        (405, "405 Method Not Allowed"),
+        (413, "413 Payload Too Large"),
+        (429, "429 Too Many Requests"),
+        (599, "599 Unknown"),
+    ],
+)
+def test_wsgi_gives_every_status_a_reason_phrase(code, line):
+    """PEP 3333 wants a reason phrase after the code, and Twisted Web fails without one.
+
+    It splits the status on whitespace into a code and a phrase, so "401 " raised inside the
+    server and the client got no answer.
+    """
+    from oidc_exchange._wsgi import make_wsgi_app
+
+    lines: list[str] = []
+    app = make_wsgi_app(cast(OidcExchange, _Answering(code)))
+    environ = {"REQUEST_METHOD": "GET", "PATH_INFO": "/", "wsgi.input": io.BytesIO(b"")}
+    list(app(environ, lambda status, _headers: lines.append(status)))
+    assert lines == [line]
+    assert len(line.split(None, 1)) == 2
+
+
+def test_wsgi_gives_the_service_s_401_a_reason_phrase(test_config):
+    """End to end: an answer the old five-entry table had no phrase for."""
+    lines: list[str] = []
+    app = OidcExchange(config_string=test_config).wsgi_app()
+    form = b"grant_type=refresh_token&refresh_token=nope"
+    environ = {
+        "REQUEST_METHOD": "POST",
+        "PATH_INFO": "/token",
+        "CONTENT_TYPE": "application/x-www-form-urlencoded",
+        "CONTENT_LENGTH": str(len(form)),
+        "wsgi.input": io.BytesIO(form),
+    }
+    list(app(environ, lambda status, _headers: lines.append(status)))
+    assert lines == ["401 Unauthorized"]

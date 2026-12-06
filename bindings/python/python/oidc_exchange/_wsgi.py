@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
 if TYPE_CHECKING:
@@ -26,7 +27,24 @@ def _error(start_response: StartResponse, status: str) -> Iterable[bytes]:
     # own. Servers built on wsgiref that keep the connection open, such as Django's runserver,
     # close it after an answer without one. The app may have left the body unread, and on such
     # a server what is left would otherwise be read as the next request on the connection.
+    # The one empty item matters: wsgiref gives an iterator of nothing "Content-Length: 0".
     return iter([b""])
+
+
+def _status_line(code: int) -> str:
+    """The status with its reason phrase, which PEP 3333 requires after the code.
+
+    Twisted Web splits the status on whitespace and fails on one with no phrase, so a 401 or a
+    405 sent as "401 " got no answer at all there.
+    """
+    if code == 413:
+        # http.HTTPStatus has called this three different things; keep the one the app uses.
+        return "413 Payload Too Large"
+    try:
+        phrase = HTTPStatus(code).phrase
+    except ValueError:
+        phrase = "Unknown"
+    return f"{code} {phrase}"
 
 
 def _content_length(environ: WSGIEnvironment) -> int | None:
@@ -169,11 +187,13 @@ def make_wsgi_app(
             # show the app both: gunicorn refuses the request and waitress keeps only the length
             # of what it de-chunked. From the others the length is the client's own figure, which
             # would cut a de-chunked body short or take raw chunk framing for the body.
-            if terminated and len(_read_body(stream, limit + 1)) > limit:
-                # A server that ends the stream with the body can still leave the rest of an
-                # unread body on the connection for the next request (cheroot does), so the body
-                # is read and dropped. One that does not end within the cap is refused as too
-                # large, after which servers close the connection.
+            if terminated:
+                # The server reads the body by its transfer-encoding, so a peer that went by the
+                # length disagrees with it about where the next request starts, and the
+                # connection must not be used again (RFC 9112 6.1). cheroot keeps it open after
+                # every answer but 413, whether or not the app read the body: after a 400, a
+                # request placed behind the end of the chunked body, inside the declared length,
+                # was served. So the answer is 413, and the body is not read.
                 return _error(start_response, "413 Payload Too Large")
             return _error(start_response, "400 Bad Request")
         if content_length is not None:
@@ -206,15 +226,7 @@ def make_wsgi_app(
                 "path_is_raw": path_is_raw,
             }
         )
-        status_code = response["status"]
-        reasons = {
-            200: "OK",
-            400: "Bad Request",
-            404: "Not Found",
-            413: "Payload Too Large",
-            500: "Internal Server Error",
-        }
-        start_response(f"{status_code} {reasons.get(status_code, '')}", list(response["headers"]))
+        start_response(_status_line(response["status"]), list(response["headers"]))
         return [response["body"]]
 
     return app

@@ -61,9 +61,13 @@ A request body sent with `Transfer-Encoding: chunked` has no length, so the app 
 application = oidc.wsgi_app(input_terminated=True)  # Twisted Web, Hypercorn or a2wsgi only
 ```
 
-Clients of a server that answers `411` need to send a `Content-Length`. A request that reaches the app with both a length and a `Transfer-Encoding` is answered with `400`. The app returns its own `400`, `411` and `413` answers without a length, so Django's `runserver` closes the connection after them rather than read the body the app left unread as the next request.
+Setting `input_terminated=True` under a server that passes the open connection as `wsgi.input` makes every request, a `GET` included, wait until the client disconnects or the server times out, which ties up a worker per request. Set it only for a server you have checked ends the stream with the body.
 
-A chunked body with broken framing makes the server's `wsgi.input` raise, and the server answers: `400` under gunicorn and mod_wsgi, `500` under Werkzeug's development server and cheroot.
+Clients of a server that answers `411` need to send a `Content-Length`. A request that reaches the app with both a length and a `Transfer-Encoding` is refused without reading the body: with `413` when the input is terminated (cheroot and Werkzeug's development server pass such a request on), because cheroot closes the connection only after a `413`, and with `400` otherwise.
+
+The app returns its own `400`, `411` and `413` answers without a length, so Django's `runserver` closes the connection after them rather than read the body the app left unread as the next request. `runserver` does not do this for a `HEAD` request, and it reads a leftover body as a request after any application's answer that has a `Content-Length`; it is a development server, so do not put it where untrusted clients or a proxy can reach it.
+
+A chunked body with broken framing makes the server's `wsgi.input` raise, and the server answers: `400` under gunicorn and mod_wsgi, `500` under Werkzeug's development server and cheroot. Werkzeug's development server also answers `500` to a chunk that carries a chunk extension.
 
 ### Direct request handling
 
