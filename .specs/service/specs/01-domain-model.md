@@ -596,7 +596,7 @@ on reuse detection. A rotated generation also inherits the family's `session_kin
                                                                         ▼
                                                               ┌───────────────────┐
                                                               │ AuthorizationCode │  replay before retain_until:
-                                                              │ consumed_at=Some  │  revoke_family(family_id) +
+                                                              │ consumed_at=Some  │  revoke_family(user, family) +
                                                               │ (until retain)    │  oauth_code_replay_detected
                                                               └───────────────────┘
 ```
@@ -616,7 +616,7 @@ An operator who revokes the session named by an unredeemed code, or suspends or 
 | List users (paged) | `UserRepository::list_users(cursor, limit)` |
 | Classify a presented refresh token | `SessionRepository::resolve_refresh_token(hash)` |
 | Rotate the live generation | `SessionRepository::rotate_refresh_token(live_hash, replacement)` |
-| Revoke one family | `SessionRepository::revoke_family(family_id)` |
+| Revoke one family | `SessionRepository::revoke_family(user_id, family_id)` |
 | Revoke one / all sessions | `SessionRepository::revoke_session` / `revoke_all_user_sessions` |
 | Revoke all sessions of one kind for a user | `SessionRepository::revoke_user_sessions_by_kind(user_id, session_kind)` |
 | Narrow a live session family's scopes | `SessionRepository::update_session_scopes(token_hash, family_id, expected_scopes, new_scopes)` |

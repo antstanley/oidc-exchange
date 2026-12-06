@@ -66,7 +66,7 @@ async fn get_session_by_refresh_token(&self, token_hash: &Secret<String>) -> Res
 async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<bool>;
 async fn resolve_refresh_token(&self, token_hash: &str) -> Result<RefreshResolution>;
 async fn rotate_refresh_token(&self, live_hash: &str, replacement: &Session) -> Result<bool>;
-async fn revoke_family(&self, family_id: &str) -> Result<u64>;
+async fn revoke_family(&self, user_id: &str, family_id: &str) -> Result<u64>;
 async fn revoke_all_user_sessions(&self, user_id: &str) -> Result<u64>;
 async fn revoke_user_sessions_by_kind(
     &self,
@@ -115,7 +115,7 @@ either meets them or it does not ship.
 | **SR2** | **Atomicity.** `rotate_refresh_token` applies its three effects — delete the live session, write the retirement record, install the replacement — as one atomic unit conditioned on `live_hash` still being live **and** its stored `scopes` still matching `replacement.scopes`, or applies none of them. A partial application either strands the old generation as still-valid or locks the holder out of a session they legitimately hold; conditioning on `scopes` prevents a concurrent refresh from overwriting a scope narrowing applied by `update_session_scopes`. |
 | **SR3** | **Single live generation.** At most one generation of a family is live at any instant, under concurrent redemption. Two callers redeeming the same hash produce exactly one `true` return. |
 | **SR4** | **Retirement durability.** By the time a rotation is observable, the retirement record it wrote is readable. A rotation whose replacement is visible before its retirement record leaves a window in which reuse reads as `Unknown`. |
-| **SR5** | **Revocation completeness.** `revoke_family` removes the family's live generation and every retained retirement record, and returns the count removed, or it errors. `revoke_all_user_sessions` gives the same removal guarantee across all of a user's families and returns the number of live sessions (families with a live generation) removed. `revoke_user_sessions_by_kind` gives the same removal guarantee across every family of a user matching the given `SessionKind`, leaves families of the other kind and their retirement records untouched, and returns the number of matching live sessions removed. None reports success for work it did not do. |
+| **SR5** | **Revocation completeness.** `revoke_family` removes the family's live generation and every retained retirement record, and returns the count removed, or it errors; it removes nothing of a family that belongs to another user than the one it is given. `revoke_all_user_sessions` gives the same removal guarantee across all of a user's families and returns the number of live sessions (families with a live generation) removed. `revoke_user_sessions_by_kind` gives the same removal guarantee across every family of a user matching the given `SessionKind`, leaves families of the other kind and their retirement records untouched, and returns the number of matching live sessions removed. None reports success for work it did not do. |
 
 `list_live_sessions` returns the live generation of each of the user's families whose `expires_at`
 is after `now`, ordered by `created_at` descending, at most `limit` entries. A `limit` of
@@ -260,7 +260,7 @@ suite covers, at minimum:
 - a retirement record is readable the instant its rotation is (SR4);
 - a generation retired more than one rotation ago resolves as `Retired`, not `Unknown`;
 - `revoke_family` removes the live generation and every retirement record, and its count
-  matches (SR5); after a sign-in, a refresh and a sign-out it counts the one retirement record
+  matches, and named with another user as the owner it removes nothing (SR5); after a sign-in, a refresh and a sign-out it counts the one retirement record
   left, and nothing for the generation that was signed out;
 - `resolve_refresh_token` immediately after `revoke_session` returns `Unknown` (SR1);
 - `resolve_refresh_token`, repeated while the token is refreshed, returns `Live` or `Superseded` with

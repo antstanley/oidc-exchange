@@ -121,7 +121,7 @@ pub trait UserRepository: Send + Sync {
 /// | **SR2** | **Atomicity.** [`rotate_refresh_token`](Self::rotate_refresh_token) applies its three effects — delete the live session, write the retirement record, install the replacement — as one atomic unit conditioned on `live_hash` still being live **and** its stored `scopes` still matching `replacement.scopes`, or applies none of them. A partial application either strands the old generation as still-valid or locks the holder out of a session they legitimately hold; conditioning on `scopes` prevents a concurrent refresh from overwriting a scope narrowing applied by [`update_session_scopes`](Self::update_session_scopes). |
 /// | **SR3** | **Single live generation.** At most one generation of a family is live at any instant, under concurrent redemption. Two callers redeeming the same hash produce exactly one `true` return. |
 /// | **SR4** | **Retirement durability.** By the time a rotation is observable, the retirement record it wrote is readable. A rotation whose replacement is visible before its retirement record leaves a window in which reuse reads as unknown. |
-/// | **SR5** | **Revocation completeness.** [`revoke_family`](Self::revoke_family) removes the family's live generation and every retained retirement record, and returns the count removed, or it errors. [`revoke_all_user_sessions`](Self::revoke_all_user_sessions) gives the same removal guarantee across all of a user's families and returns the number of live sessions (families with a live generation) removed. [`revoke_user_sessions_by_kind`](Self::revoke_user_sessions_by_kind) gives the same removal guarantee across every family of a user matching the given `SessionKind`, leaves families of the other kind and their retirement records untouched, and returns the number of matching live sessions removed. None reports success for work it did not do. |
+/// | **SR5** | **Revocation completeness.** [`revoke_family`](Self::revoke_family) removes the family's live generation and every retained retirement record, and returns the count removed, or it errors; it removes nothing of a family that belongs to another user than the one it is given. [`revoke_all_user_sessions`](Self::revoke_all_user_sessions) gives the same removal guarantee across all of a user's families and returns the number of live sessions (families with a live generation) removed. [`revoke_user_sessions_by_kind`](Self::revoke_user_sessions_by_kind) gives the same removal guarantee across every family of a user matching the given `SessionKind`, leaves families of the other kind and their retirement records untouched, and returns the number of matching live sessions removed. None reports success for work it did not do. |
 ///
 /// # OAuth 2.1 transactions and authorization codes
 ///
@@ -212,11 +212,17 @@ pub trait SessionRepository: Send + Sync {
     /// hash, at most one returns `true`. Does not touch retirement records.
     async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<bool>;
 
-    /// Remove the family's live generation and every retained retirement
-    /// record for `family_id`, returning the total number removed (SR5).
-    /// Idempotent: revoking an unknown (but well-formed) family id returns
-    /// `Ok(0)`.
-    async fn revoke_family(&self, family_id: &str) -> Result<u64>;
+    /// Remove the live generation and every retained retirement record of the
+    /// family `family_id` of user `user_id`, returning the total number
+    /// removed (SR5). Idempotent: revoking an unknown (but well-formed) family
+    /// id returns `Ok(0)`.
+    ///
+    /// `user_id` is the family's owner as the caller learned it together with
+    /// the family: from the session or retirement record, the authorization
+    /// code, or the `sub` of a verified access token. A store may need it to
+    /// find the family without searching the whole store (DynamoDB reads that
+    /// user's roster). A family of another user is not touched and counts `0`.
+    async fn revoke_family(&self, user_id: &str, family_id: &str) -> Result<u64>;
 
     /// Remove every live generation and retained retirement record across all
     /// of a user's families (the SR5 guarantee, family-set-wide), returning the

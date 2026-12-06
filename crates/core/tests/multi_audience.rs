@@ -1072,8 +1072,8 @@ impl SessionRepository for AlwaysLosingScopeCas {
     async fn revoke_session(&self, token_hash: &Secret<String>) -> Result<bool> {
         self.0.revoke_session(token_hash).await
     }
-    async fn revoke_family(&self, family_id: &str) -> Result<u64> {
-        self.0.revoke_family(family_id).await
+    async fn revoke_family(&self, user_id: &str, family_id: &str) -> Result<u64> {
+        self.0.revoke_family(user_id, family_id).await
     }
     async fn revoke_all_user_sessions(&self, user_id: &str) -> Result<u64> {
         self.0.revoke_all_user_sessions(user_id).await

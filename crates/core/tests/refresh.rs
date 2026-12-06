@@ -1135,8 +1135,8 @@ async fn concurrent_loser_refuses_without_revocation_or_alarm() {
         ) -> Result<bool> {
             self.inner.revoke_session(hash).await
         }
-        async fn revoke_family(&self, family_id: &str) -> Result<u64> {
-            self.inner.revoke_family(family_id).await
+        async fn revoke_family(&self, user_id: &str, family_id: &str) -> Result<u64> {
+            self.inner.revoke_family(user_id, family_id).await
         }
         async fn revoke_all_user_sessions(&self, user_id: &str) -> Result<u64> {
             self.inner.revoke_all_user_sessions(user_id).await
@@ -1793,8 +1793,8 @@ async fn missing_user_is_refused_before_any_write() {
         ) -> Result<bool> {
             self.inner.revoke_session(hash).await
         }
-        async fn revoke_family(&self, family_id: &str) -> Result<u64> {
-            self.inner.revoke_family(family_id).await
+        async fn revoke_family(&self, user_id: &str, family_id: &str) -> Result<u64> {
+            self.inner.revoke_family(user_id, family_id).await
         }
         async fn revoke_all_user_sessions(&self, user_id: &str) -> Result<u64> {
             self.inner.revoke_all_user_sessions(user_id).await

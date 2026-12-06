@@ -31,17 +31,30 @@ const SCAN_BATCH_COUNT: u32 = 256;
 /// interleaving can leave a generation of the family alive.
 ///
 /// KEYS[1] `{prefix}family:{family_id}`. ARGV[1] `{prefix}session:` ·
-/// ARGV[2] `{prefix}retired:` · ARGV[3] `{prefix}user_sessions:`.
+/// ARGV[2] `{prefix}retired:` · ARGV[3] `{prefix}user_sessions:` · ARGV[4] the
+/// owner the caller names.
 ///
-/// Each member is classified by which of its two keys still exists: a live
-/// session (deleted and unhooked from its owner's user set) or a retirement
-/// record (deleted); a member with neither is stale. The family set is then
+/// If a member's session or record names another owner, the family is left
+/// whole and the script returns `{0, 0}`. Otherwise each member is classified
+/// by which of its two keys still exists: a live session (deleted and
+/// unhooked from its owner's user set) or a retirement record (deleted); a
+/// member with neither is stale. The family set is then
 /// dropped. Returns `{records removed, live sessions deleted}`; the caller
 /// applies the clamped counter decrement for the latter.
 const REVOKE_FAMILY_SCRIPT: &str = r#"
+local members = redis.call('SMEMBERS', KEYS[1])
+for _, hash in ipairs(members) do
+  local owner = redis.call('HGET', ARGV[1] .. hash, 'user_id')
+  if not owner then
+    owner = redis.call('HGET', ARGV[2] .. hash, 'user_id')
+  end
+  if owner and owner ~= ARGV[4] then
+    return {0, 0}
+  end
+end
 local removed = 0
 local live = 0
-for _, hash in ipairs(redis.call('SMEMBERS', KEYS[1])) do
+for _, hash in ipairs(members) do
   local session_key = ARGV[1] .. hash
   local user_id = redis.call('HGET', session_key, 'user_id')
   if redis.call('DEL', session_key) == 1 then
@@ -1461,9 +1474,10 @@ impl SessionRepository for ValkeySessionRepository {
     /// of its two keys still exists — a live session (deleted with full
     /// `revoke_session` bookkeeping) or a retirement record (deleted without
     /// touching the counter, which never counted it). Idempotent: an unknown
-    /// (but well-formed) family id removes nothing and returns `Ok(0)`.
-    #[instrument(skip(self), fields(family_id))]
-    async fn revoke_family(&self, family_id: &str) -> Result<u64> {
+    /// (but well-formed) family id removes nothing and returns `Ok(0)`, and so
+    /// does a family of another user than `user_id`.
+    #[instrument(skip(self), fields(user_id, family_id))]
+    async fn revoke_family(&self, user_id: &str, family_id: &str) -> Result<u64> {
         assert!(
             is_valid_family_id(family_id),
             "revoke_family: malformed family id {family_id:?}"
@@ -1478,6 +1492,7 @@ impl SessionRepository for ValkeySessionRepository {
                     format!("{}session:", self.key_prefix),
                     format!("{}retired:", self.key_prefix),
                     format!("{}user_sessions:", self.key_prefix),
+                    user_id.to_string(),
                 ],
             )
             .await
@@ -2896,7 +2911,9 @@ mod tests {
 
         fresh(2).await;
         break_key(&repo, &counter).await;
-        let revoked = repo.revoke_family("fam_0000000000000000000000000a").await;
+        let revoked = repo
+            .revoke_family(user, "fam_0000000000000000000000000a")
+            .await;
         assert!(matches!(revoked, Ok(1)), "{revoked:?}");
         let _: () = repo.client.del(&counter).await.expect("repair");
 
@@ -2997,7 +3014,7 @@ mod tests {
             cleaned.expect("cleanup");
             stored.expect("store");
 
-            let revoked = repo.revoke_family(family).await.expect("revoke");
+            let revoked = repo.revoke_family(&user, family).await.expect("revoke");
             let found = repo
                 .get_session_by_refresh_token(&Secret::new(hash))
                 .await
@@ -3560,7 +3577,7 @@ mod tests {
         // ...proven again through the honest count: the new family holds
         // exactly one removable thing (the replacement itself).
         let revoked = repo
-            .revoke_family(&new_family)
+            .revoke_family("usr_legacy", &new_family)
             .await
             .expect("revoke new family");
         assert_eq!(
@@ -3790,7 +3807,7 @@ mod tests {
             .expect("seed drifted counter");
 
         let removed = repo
-            .revoke_family(&chain.family_id)
+            .revoke_family(&chain.user_id, &chain.family_id)
             .await
             .expect("family revocation with a drifted counter must succeed, not panic");
         assert_eq!(removed, 1, "exactly the live generation is removed");
@@ -3830,7 +3847,7 @@ mod tests {
         );
 
         let removed = repo
-            .revoke_family(&target.family_id)
+            .revoke_family(&target.user_id, &target.family_id)
             .await
             .expect("revoke family");
         assert_eq!(
@@ -3852,7 +3869,7 @@ mod tests {
             "the revoked retirement record must be gone"
         );
         assert_eq!(
-            repo.revoke_family(&target.family_id)
+            repo.revoke_family(&target.user_id, &target.family_id)
                 .await
                 .expect("second revoke"),
             0,

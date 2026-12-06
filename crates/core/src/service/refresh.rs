@@ -248,7 +248,7 @@ impl AppService {
             "reuse revocation requires the family's user id"
         );
 
-        let sessions_revoked = self.session_repo.revoke_family(family_id).await?;
+        let sessions_revoked = self.session_repo.revoke_family(user_id, family_id).await?;
 
         // Detail carries correlation data only — never a token hash or digest.
         let detail: HashMap<String, Value> = HashMap::from([

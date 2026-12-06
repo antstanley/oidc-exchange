@@ -1260,9 +1260,10 @@ impl SessionRepository for PostgresRepository {
     /// Remove the family's live generation and every retained retirement
     /// record, returning the combined count (SR5), inside one transaction so
     /// the two sweeps cannot be observed half-applied. Idempotent: an unknown
-    /// (but well-formed) family id removes nothing and returns `Ok(0)`.
-    #[instrument(skip(self), fields(family_id))]
-    async fn revoke_family(&self, family_id: &str) -> Result<u64> {
+    /// (but well-formed) family id removes nothing and returns `Ok(0)`, and so
+    /// does a family of another user than `user_id`.
+    #[instrument(skip(self), fields(user_id, family_id))]
+    async fn revoke_family(&self, user_id: &str, family_id: &str) -> Result<u64> {
         assert!(
             is_valid_family_id(family_id),
             "revoke_family: malformed family id {family_id:?}"
@@ -1271,10 +1272,10 @@ impl SessionRepository for PostgresRepository {
         let [live, retired] = self
             .delete_sessions(
                 [
-                    "DELETE FROM sessions WHERE family_id = $1",
-                    "DELETE FROM retired_refresh_tokens WHERE family_id = $1",
+                    "DELETE FROM sessions WHERE family_id = $1 AND user_id = $2",
+                    "DELETE FROM retired_refresh_tokens WHERE family_id = $1 AND user_id = $2",
                 ],
-                &[family_id],
+                &[family_id, user_id],
             )
             .await?;
         Ok(live + retired)
@@ -3290,7 +3291,7 @@ mod tests {
                 .expect("lock the session once the revocation gave it up");
             other.rollback().await.expect("rollback");
         };
-        let (revoked, ()) = tokio::join!(repo.revoke_family(family), crossing);
+        let (revoked, ()) = tokio::join!(repo.revoke_family("usr_deadlock", family), crossing);
         assert_eq!(revoked.expect("revoke"), 2);
         assert!(repo
             .get_session_by_refresh_token(&chain.gen1.refresh_token_hash)

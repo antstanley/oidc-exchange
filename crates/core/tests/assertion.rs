@@ -869,8 +869,8 @@ impl SessionRepository for SingleUseFailRepo {
             .await
     }
 
-    async fn revoke_family(&self, family_id: &str) -> Result<u64> {
-        self.inner.revoke_family(family_id).await
+    async fn revoke_family(&self, user_id: &str, family_id: &str) -> Result<u64> {
+        self.inner.revoke_family(user_id, family_id).await
     }
 
     async fn revoke_session(

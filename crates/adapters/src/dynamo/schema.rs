@@ -24,7 +24,7 @@ pub fn user_to_item(user: &User) -> HashMap<String, AttributeValue> {
     item.insert("sk".to_string(), AttributeValue::S("PROFILE".to_string()));
 
     // No GSI1 entry: lookup by provider + external_id goes through the uniqueness-guard
-    // item (see `guard_to_item`) instead. Only session and retirement items carry GSI1
+    // item (see `guard_to_item`) instead. No item this version writes carries GSI1
     // keys, and no code path queries the index.
 
     // Data attributes
@@ -146,24 +146,12 @@ pub fn session_to_item(session: &Session) -> HashMap<String, AttributeValue> {
     );
     item.insert("sk".to_string(), AttributeValue::S("SESSION".to_string()));
 
-    // GSI1 keys: the owning user's partition, and a `FAM#…` sort key that
-    // groups every generation of one sign-in under its stable family id. They
-    // are still written, but no code path queries the index: listings and
-    // revocations read the authoritative user-item roster instead, because
-    // the index is eventually consistent and can omit a session written
-    // moments earlier.
-    item.insert(
-        "GSI1pk".to_string(),
-        AttributeValue::S(format!("USER#{}", session.user_id)),
-    );
-    item.insert(
-        "GSI1sk".to_string(),
-        AttributeValue::S(format!(
-            "FAM#{}#SESSION#{}",
-            session.family_id,
-            session.created_at.to_rfc3339()
-        )),
-    );
+    // No GSI1 keys. Versions up to 0.7.0 wrote `GSI1pk`/`GSI1sk`, but no
+    // version since 0.3.0 queries the index: listings and revocations read the
+    // authoritative user-item roster, because the index is eventually
+    // consistent and can omit a session written moments earlier. 0.2.0 and
+    // earlier query it only for sort keys starting `SESSION#`, which no item
+    // written since 0.3.0 has.
 
     // Data attributes
     item.insert(
@@ -335,9 +323,9 @@ pub fn item_to_session(item: &HashMap<String, AttributeValue>) -> Result<Session
 pub const RETIRED_SK: &str = "RETIRED";
 
 /// Builds the retirement-record item: `pk = RETIRED#<hash>`, `sk = RETIRED`,
-/// GSI1 filed under the owning user with a family-grouped sort key, and the
-/// same numeric `ttl` attribute sessions carry so DynamoDB reaps records
-/// natively when their retention deadline passes.
+/// no GSI1 keys (see `session_to_item`), and the same numeric `ttl` attribute
+/// sessions carry so DynamoDB reaps records natively when their retention
+/// deadline passes.
 pub fn retired_to_item(record: &RetiredRefreshToken) -> HashMap<String, AttributeValue> {
     let mut item = HashMap::new();
 
@@ -346,19 +334,6 @@ pub fn retired_to_item(record: &RetiredRefreshToken) -> HashMap<String, Attribut
         AttributeValue::S(format!("RETIRED#{}", record.refresh_token_hash)),
     );
     item.insert("sk".to_string(), AttributeValue::S(RETIRED_SK.to_string()));
-
-    item.insert(
-        "GSI1pk".to_string(),
-        AttributeValue::S(format!("USER#{}", record.user_id)),
-    );
-    item.insert(
-        "GSI1sk".to_string(),
-        AttributeValue::S(format!(
-            "FAM#{}#RETIRED#{}",
-            record.family_id,
-            record.retired_at.to_rfc3339()
-        )),
-    );
 
     item.insert(
         "refresh_token_hash".to_string(),
@@ -1101,7 +1076,7 @@ fn string_to_status(s: &str) -> Result<UserStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oidc_exchange_core::time::{Rfc3339, SignedDuration, Timestamp};
+    use oidc_exchange_core::time::{SignedDuration, Timestamp};
     use std::collections::HashMap;
 
     fn sample_user() -> User {
@@ -1471,9 +1446,8 @@ mod tests {
         );
     }
 
-    /// Retirement items are keyed `RETIRED#<hash>` / `RETIRED`, filed under
-    /// the owner's GSI1 partition with a family-grouped sort key, and carry
-    /// the numeric `ttl` attribute DynamoDB reaps on.
+    /// Retirement items are keyed `RETIRED#<hash>` / `RETIRED`, carry no GSI1
+    /// keys, and carry the numeric `ttl` attribute DynamoDB reaps on.
     #[test]
     fn retired_item_has_correct_keys_and_ttl() {
         let record = sample_retired();
@@ -1484,18 +1458,8 @@ mod tests {
             &format!("RETIRED#{}", record.refresh_token_hash)
         );
         assert_eq!(item.get("sk").unwrap().as_s().unwrap(), "RETIRED");
-        assert_eq!(
-            item.get("GSI1pk").unwrap().as_s().unwrap(),
-            &format!("USER#{}", record.user_id)
-        );
-        assert_eq!(
-            item.get("GSI1sk").unwrap().as_s().unwrap(),
-            &format!(
-                "FAM#{}#RETIRED#{}",
-                record.family_id,
-                record.retired_at.to_rfc3339()
-            )
-        );
+        assert!(!item.contains_key("GSI1pk"), "nothing queries GSI1");
+        assert!(!item.contains_key("GSI1sk"), "nothing queries GSI1");
 
         let ttl_val: i64 = item
             .get("ttl")
@@ -1684,17 +1648,8 @@ mod tests {
             &format!("SESSION#{}", session.refresh_token_hash.expose())
         );
         assert_eq!(item.get("sk").unwrap().as_s().unwrap(), "SESSION");
-        assert_eq!(
-            item.get("GSI1pk").unwrap().as_s().unwrap(),
-            &format!("USER#{}", session.user_id)
-        );
-        // The family-grouped sort key keeps every generation of one sign-in
-        // under `FAM#<family_id>#…`, so the admin listing survives rotation.
-        let gsi1sk = item.get("GSI1sk").unwrap().as_s().unwrap();
-        assert!(
-            gsi1sk.starts_with(&format!("FAM#{}#SESSION#", session.family_id)),
-            "GSI1sk must be family-grouped, got {gsi1sk}"
-        );
+        assert!(!item.contains_key("GSI1pk"), "nothing queries GSI1");
+        assert!(!item.contains_key("GSI1sk"), "nothing queries GSI1");
     }
 
     #[test]

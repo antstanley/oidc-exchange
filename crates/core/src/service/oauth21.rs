@@ -1325,7 +1325,10 @@ impl AppService {
                     .await?;
                 // Revoke before auditing so an enforce-mode audit failure
                 // cannot leave the replayed family alive.
-                let sessions_revoked = self.session_repo.revoke_family(&family_id).await?;
+                let sessions_revoked = self
+                    .session_repo
+                    .revoke_family(&user_id, &family_id)
+                    .await?;
                 let mut detail = oauth_detail(&client_id, &resource, &scopes);
                 detail.insert(
                     DETAIL_SESSION_ID.to_string(),
@@ -1449,13 +1452,17 @@ impl AppService {
             // Nobody holds the session's token yet, so the session is of no
             // use to anyone. Remove it rather than leave it stored and counted.
             Err(error) => {
-                self.session_repo.revoke_family(&session.family_id).await?;
+                self.session_repo
+                    .revoke_family(&session.user_id, &session.family_id)
+                    .await?;
                 return Err(error);
             }
         };
         let in_time = Timestamp::now() <= saturating_add(now, CODE_REDEMPTION_LIMIT);
         if !(undisturbed && in_time) {
-            self.session_repo.revoke_family(&session.family_id).await?;
+            self.session_repo
+                .revoke_family(&session.user_id, &session.family_id)
+                .await?;
             return self
                 .refuse_code(
                     Some(auth_code.user_id.clone()),
@@ -1479,7 +1486,9 @@ impl AppService {
             {
                 Ok(minted) => minted,
                 Err(error) => {
-                    self.session_repo.revoke_family(&session.family_id).await?;
+                    self.session_repo
+                        .revoke_family(&session.user_id, &session.family_id)
+                        .await?;
                     return Err(error);
                 }
             };
@@ -1527,7 +1536,9 @@ impl AppService {
             )
             .await;
         if let Err(error) = emitted {
-            self.session_repo.revoke_family(&session.family_id).await?;
+            self.session_repo
+                .revoke_family(&session.user_id, &session.family_id)
+                .await?;
             return Err(error);
         }
 
@@ -1628,7 +1639,9 @@ impl AppService {
                 // The redemption will find the marker and remove the session
                 // itself. Removing it here as well keeps it from being counted
                 // again with the stored sessions.
-                self.session_repo.revoke_family(&code.family_id).await?;
+                self.session_repo
+                    .revoke_family(&code.user_id, &code.family_id)
+                    .await?;
                 cancelled += 1;
             }
         }
