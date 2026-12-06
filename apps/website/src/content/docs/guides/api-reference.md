@@ -416,7 +416,7 @@ right: a table that holds users created before 0.3.0 undercounts them until it i
 ### POST /internal/stats/recount
 
 Recounts the users in each status, one step at a time. Each call does one step of about ten
-seconds at most and returns:
+seconds and returns:
 
 ```json
 { "state": "running", "examined": 4210, "counted": 4198 }
@@ -430,10 +430,15 @@ after that starts a new recount.
 
 ```sh
 while true; do
-  step=$(curl -fsS -X POST -H "Authorization: Bearer $TOKEN" \
-    https://admin.example.com/internal/stats/recount) || break
+  step=$(curl -sS -w '\n%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" \
+    https://admin.example.com/internal/stats/recount) || exit 1
   echo "$step"
-  case "$step" in *'"complete"'*) break ;; esac
+  case "$step" in
+    *'"complete"'*) break ;;   # done
+    *200) ;;                   # running: next step
+    *409) sleep 1 ;;           # collided with other writes: call again
+    *) exit 1 ;;               # anything else: stop and look
+  esac
 done
 ```
 

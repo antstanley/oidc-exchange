@@ -300,7 +300,7 @@
     "/internal/stats/recount": {
       "post": {
         "operationId": "recountUsers",
-        "description": "One bounded step (about ten seconds at most) of a recount of the per-status user counts, safe while the service runs. Repeat until state is complete. Only DynamoDB keeps counts that can need it; the other stores answer complete at once. 409 if another recount started while the step ran, or the step collided with other writes too often: call again.",
+        "description": "One bounded step (about ten seconds, plus the page it is on) of a recount of the per-status user counts, safe while the service runs. Repeat until state is complete. Only DynamoDB keeps counts that can need it; the other stores answer complete at once. 409 if another recount started while the step ran, or the step collided with other writes too often: call again.",
         "responses": {
           "200": { "$ref": "#/$defs/UserRecount" },
           "401": { "$ref": "#/$defs/ErrorResponse" },
