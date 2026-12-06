@@ -1652,11 +1652,63 @@ impl DynamoRepository {
         }
     }
 
+    /// Delete the item under `pk` and `sk`, whatever it holds, and say whether
+    /// there was one.
+    ///
+    /// DynamoDB refuses a `DeleteItem` while a transaction writes the same
+    /// item (`TransactionConflictException`), for example the refresh of the
+    /// session that a revocation is deleting. The SDK does not retry that, and
+    /// nothing was written, so the delete is sent again after a backoff: the
+    /// transaction has then committed or been cancelled, and the answer says
+    /// which. A delete that DynamoDB throttled is sent again in the same way,
+    /// after the SDK's own retries, as `BatchWriteItem`'s unprocessed items
+    /// are. After [`BATCH_WRITE_MAX_ATTEMPTS`] refusals it is an error.
+    ///
+    /// If the SDK repeats a delete whose answer was lost, the second answer
+    /// names no item, and this returns `false` for an item that it deleted.
+    async fn delete_item_if_there(&self, pk: AttributeValue, sk: AttributeValue) -> Result<bool> {
+        use aws_sdk_dynamodb::operation::delete_item::DeleteItemError;
+
+        for attempt in 1..=BATCH_WRITE_MAX_ATTEMPTS {
+            if attempt > 1 {
+                let backoff_ms = BATCH_WRITE_BACKOFF_BASE_MS * (1u64 << (attempt - 2));
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
+            let outcome = self
+                .client
+                .delete_item()
+                .table_name(&self.table_name)
+                .key("pk", pk.clone())
+                .key("sk", sk.clone())
+                .return_values(aws_sdk_dynamodb::types::ReturnValue::AllOld)
+                .send()
+                .await;
+            match outcome {
+                Ok(output) => return Ok(output.attributes.is_some_and(|item| !item.is_empty())),
+                Err(err) => match err.as_service_error() {
+                    Some(
+                        DeleteItemError::TransactionConflictException(_)
+                        | DeleteItemError::ProvisionedThroughputExceededException(_)
+                        | DeleteItemError::RequestLimitExceeded(_)
+                        | DeleteItemError::ThrottlingException(_),
+                    ) => {}
+                    _ => return Err(Self::store_err(err)),
+                },
+            }
+        }
+        Err(Error::StoreError {
+            detail: format!(
+                "DeleteItem still refused after {BATCH_WRITE_MAX_ATTEMPTS} attempts \
+                 (a transaction on the item, or throttling)"
+            ),
+        })
+    }
+
     /// One user's share of [`SessionRepository::revoke_family`]: the
     /// converging read-delete-clear protocol described there, plus
     /// the count of the items it deleted.
     async fn revoke_family_for_user(&self, family_id: &str, user_id: &str) -> Result<u64> {
-        use futures::{StreamExt as _, TryStreamExt as _};
+        use futures::StreamExt as _;
 
         // Items deleted across attempts. An item is deleted only once, so a
         // retry that names it again does not count it again.
@@ -1696,23 +1748,17 @@ impl DynamoRepository {
             // if DynamoDB returns the item it deleted. That uses the same write
             // capacity as a batch and no reads; at most a batch's worth run at
             // once.
-            let deleted: Vec<bool> = futures::stream::iter(entries)
-                .map(|(pk, sk)| async move {
-                    let output = self
-                        .client
-                        .delete_item()
-                        .table_name(&self.table_name)
-                        .key("pk", pk)
-                        .key("sk", sk)
-                        .return_values(aws_sdk_dynamodb::types::ReturnValue::AllOld)
-                        .send()
-                        .await
-                        .map_err(Self::store_err)?;
-                    Ok::<bool, Error>(output.attributes.is_some_and(|item| !item.is_empty()))
-                })
+            //
+            // Every delete is sent even if one of them fails, so that a failure
+            // leaves as little of the family as it can. The roster is then not
+            // cleared, and it still names everything: revoking the family again
+            // finishes the work.
+            let deleted: Vec<Result<bool>> = futures::stream::iter(entries)
+                .map(|(pk, sk)| self.delete_item_if_there(pk, sk))
                 .buffer_unordered(BATCH_WRITE_MAX_ITEMS)
-                .try_collect()
-                .await?;
+                .collect()
+                .await;
+            let deleted: Vec<bool> = deleted.into_iter().collect::<Result<_>>()?;
             removed += deleted.into_iter().filter(|&was_there| was_there).count() as u64;
 
             // Remove the family's entry and its live hash, unless a refresh
@@ -9547,6 +9593,120 @@ mod tests {
     fn calls(operation: &str) -> wiremock::MockBuilder {
         let target = format!("DynamoDB_20120810.{operation}");
         wiremock::Mock::given(wiremock::matchers::header("x-amz-target", target))
+    }
+
+    /// Mount on `server` the answers that lead `revoke_family` to the deletes
+    /// of a family of `user` that has no live session and remembers `members`.
+    async fn mount_family_without_a_live_session(
+        server: &wiremock::MockServer,
+        family_id: &str,
+        user: &str,
+        members: &[String],
+    ) {
+        let answer = |body| wiremock::ResponseTemplate::new(200).set_body_json(body);
+        calls("Scan")
+            .respond_with(answer(serde_json::json!({
+                "Items": [{ "user_id": { "S": user } }],
+            })))
+            .expect(1)
+            .mount(server)
+            .await;
+        calls("GetItem")
+            .respond_with(answer(serde_json::json!({ "Item": { "families": { "M": {
+                family_id: { "M": { "live": { "S": "" }, "members": { "SS": members } } },
+            }}}})))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    /// DynamoDB refuses a `DeleteItem` while a transaction writes the same
+    /// item, for example the refresh of the session that the revocation is
+    /// deleting. The SDK does not retry that. The revocation must, instead of
+    /// failing and leaving the family in place.
+    #[tokio::test]
+    async fn revoke_family_delete_that_collides_with_a_transaction_is_retried() {
+        use wiremock::{MockServer, ResponseTemplate};
+
+        let chain = session_contract::family_chain("dynamo:delete-collision", 0, "usr_collision");
+        let server = MockServer::start().await;
+        let members = [chain.gen0.refresh_token_hash.expose().clone()];
+        mount_family_without_a_live_session(&server, &chain.family_id, "usr_collision", &members)
+            .await;
+        let conflict = serde_json::json!({
+            "__type": "com.amazonaws.dynamodb.v20120810#TransactionConflictException",
+            "message": "Transaction is ongoing for the item",
+        });
+        calls("DeleteItem")
+            .respond_with(ResponseTemplate::new(400).set_body_json(conflict))
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        calls("DeleteItem")
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "Attributes": { "pk": { "S": "RETIRED#hash" }, "sk": { "S": "RETIRED" } },
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        calls("UpdateItem")
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let removed = repo_at(&server).revoke_family(&chain.family_id).await;
+        assert_eq!(
+            removed.expect("the delete is sent again"),
+            1,
+            "the item is counted once, however often its delete was refused"
+        );
+    }
+
+    /// One delete of a family's revocation fails. The others must still be
+    /// sent, more than one batch's worth of them too, so that as little as
+    /// possible is left of the family. The revocation fails and does not clear
+    /// the roster, which still names everything for the next revocation.
+    #[tokio::test]
+    async fn revoke_family_sends_every_delete_when_one_fails() {
+        use wiremock::matchers::body_string_contains;
+        use wiremock::{MockServer, ResponseTemplate};
+
+        const MEMBERS: usize = BATCH_WRITE_MAX_ITEMS + 2;
+        let family_id = session_contract::fixture_family_id("dynamo:delete-failure");
+        let members: Vec<String> = (0..MEMBERS)
+            .map(|n| session_contract::fixture_hash(&format!("dynamo:delete-failure:{n}")))
+            .collect();
+        let server = MockServer::start().await;
+        mount_family_without_a_live_session(&server, &family_id, "usr_failure", &members).await;
+        let failure = serde_json::json!({
+            "__type": "com.amazonaws.dynamodb.v20120810#ValidationException",
+            "message": "refused",
+        });
+        calls("DeleteItem")
+            .and(body_string_contains(&members[0]))
+            .respond_with(ResponseTemplate::new(400).set_body_json(failure))
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        calls("DeleteItem")
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(MEMBERS as u64 - 1)
+            .mount(&server)
+            .await;
+        calls("UpdateItem")
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let removed = repo_at(&server).revoke_family(&family_id).await;
+        assert!(
+            matches!(removed, Err(Error::StoreError { .. })),
+            "{removed:?}"
+        );
     }
 
     /// A sign-out that collides in DynamoDB itself with another write of the
