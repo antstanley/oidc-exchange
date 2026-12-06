@@ -12,7 +12,7 @@
     "lint": "tsc --noEmit --module esnext --moduleResolution bundler --target es2022 --lib es2022,dom --types node src/hooks.server.ts src/body-limit.ts --skipLibCheck --ignoreConfig"
   },
   "dependencies": {
-    "@oidc-exchange/node": "^0.7.0",
+    "@oidc-exchange/node": "^0.8.0",
     "@sveltejs/adapter-node": "^6.0.6",
     "@sveltejs/kit": "^3.4.1",
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
