@@ -380,6 +380,18 @@ the user's unexpired rows, newest `created_at` first, bounded by `limit`.
 rows means the live generation moved, the transaction rolls back and the method returns
 `false`. `cleanup_expired_sessions` sweeps both tables and its count covers both.
 
+Every comparison with the current time, in every table, uses the service's clock, never the
+database's. On PostgreSQL, `cleanup_expired_sessions` and `count_active_sessions` bind the
+service's `now` (`expires_at < $1`, `expires_at > $1`) instead of reading `NOW()`, as the reads
+do: a database clock that runs ahead would otherwise remove a session, a retirement record, a
+transaction or a code that the service still treats as live, and one that runs behind would
+count sessions that have ended. The clock is that of the instance that runs the sweep: when
+several instances share a database and their clocks differ, an instance whose clock is ahead
+removes a row up to that difference before an instance that is behind stops treating it as
+live. An older instance that still sweeps by `NOW()` during a rolling upgrade keeps doing so
+until it is replaced. Column defaults such as `created_at DEFAULT now()` are never relied on:
+every write binds its timestamps.
+
 On PostgreSQL, `revoke_family`, `revoke_all_user_sessions` and `revoke_user_sessions_by_kind` run their
 two `DELETE`s in a `REPEATABLE READ` transaction. Under the default `READ COMMITTED`, a `DELETE` that had
 to wait for a refresh finds the old row gone and does not see the row that replaced it, so the session
@@ -438,7 +450,7 @@ CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_retain_until ON oauth_auth_codes
 CREATE INDEX IF NOT EXISTS idx_oauth_auth_codes_user_id ON oauth_auth_codes (user_id);
 ```
 
-`approve_auth_transaction`, `deny_auth_transaction`, and `consume_authorization_code` execute inside `BEGIN … COMMIT` transactions (`SELECT … FOR UPDATE` for constant-time `nonce_hash` verification so a mismatch leaves the row intact, and atomic consume/insert). `cleanup_expired_sessions` additionally deletes from `oauth_auth_transactions WHERE expires_at < $1` and `oauth_auth_codes WHERE retain_until < $1`, folding both row counts into its return value. The `42501` privilege-degradation probe in `create_pool` also verifies that `oauth_auth_transactions` and `oauth_auth_codes` exist when DDL is denied.
+`approve_auth_transaction`, `deny_auth_transaction`, and `consume_authorization_code` execute inside `BEGIN … COMMIT` transactions (`SELECT … FOR UPDATE` for constant-time `nonce_hash` verification so a mismatch leaves the row intact, and atomic consume/insert). `cleanup_expired_sessions` additionally deletes from `oauth_auth_transactions WHERE expires_at < $1` and `oauth_auth_codes WHERE retain_until < $1` (`$1` is the service's `now`), folding both row counts into its return value. The `42501` privilege-degradation probe in `create_pool` also verifies that `oauth_auth_transactions` and `oauth_auth_codes` exist when DDL is denied.
 
 `list_authorization_codes` selects `WHERE user_id = $1 AND COALESCE(consumed_at, expires_at) > $2`. `cancel_authorization_code` is one `DELETE … WHERE code_hash = $1 AND consumed_at IS NULL`, and `update_authorization_code_scopes` one `UPDATE … WHERE code_hash = $2 AND consumed_at IS NULL AND scopes = $3`; against a concurrent consumption, the statement that gets the row lock second matches nothing. `idx_oauth_auth_codes_user_id` only makes the listing faster: without it (`run_migrations = false`, or DDL denied) the listing reads the whole table, and the probe does not look for it.
 
@@ -586,10 +598,10 @@ during an upgrade or after a rollback parses it as an integer, and fails on anyt
 DynamoDB and Valkey expire records natively; Postgres, SQLite and LMDB rely on the
 `cleanup_expired_sessions` sweep for space reclamation only — both operations already
 evaluate `expires_at`, so an unswept record is never mistaken for a live one. The sweep removes
-single-use records by the service's clock too (Postgres binds `$now` for this table, not `NOW()`),
-so a database clock that runs ahead cannot remove a record that is still live. Storage keeps
-only the namespaced digest key and the expiry: no raw nonce or raw assertion material is
-ever written.
+single-use records by the service's clock too (Postgres binds `$now`, not `NOW()`, as it does
+for every table it sweeps), so a database clock that runs ahead cannot remove a record that is
+still live. Storage keeps only the namespaced digest key and the expiry: no raw nonce or raw
+assertion material is ever written.
 
 Every session adapter instruments its three session methods identically:
 `#[instrument(skip(self, session), fields(user_id = %session.user_id))]` on the write path and

@@ -1282,7 +1282,9 @@ impl SessionRepository for PostgresRepository {
 
     #[instrument(skip(self))]
     async fn count_active_sessions(&self) -> Result<u64> {
-        let row = sqlx::query("SELECT COUNT(*) as count FROM sessions WHERE expires_at > NOW()")
+        // The service's clock, as for every expiry comparison (see the sweep).
+        let row = sqlx::query("SELECT COUNT(*) as count FROM sessions WHERE expires_at > $1")
+            .bind(Timestamp::now().to_sqlx())
             .fetch_one(&self.pool)
             .await
             .map_err(Self::store_err)?;
@@ -1403,20 +1405,30 @@ impl SessionRepository for PostgresRepository {
         // The sweep covers sessions, retirement records, expired single-use
         // records, and expired OAuth 2.1 transactions and codes alike, and
         // its count is the combined number deleted (the port contract).
+        //
+        // Every table is swept by the service's clock, never `NOW()`: each
+        // read compares with the service's clock, so a database clock that
+        // runs ahead would otherwise remove rows the service still treats as
+        // live (a session, a replaced token's record, a transaction, a code
+        // or its replay evidence), and one that runs behind would keep ended
+        // rows. Each delete keeps the boundary its table's reads use: a row
+        // that this instance's reads treat as live is never removed. (Another
+        // instance whose clock is behind this one's can still see such a row
+        // as live; only the hosts' own clock agreement bounds that.)
+        let now = Timestamp::now().to_sqlx();
         let mut tx = self.pool.begin().await.map_err(Self::store_err)?;
-        let sessions = sqlx::query("DELETE FROM sessions WHERE expires_at < NOW()")
+        let sessions = sqlx::query("DELETE FROM sessions WHERE expires_at < $1")
+            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(Self::store_err)?;
-        let retired = sqlx::query("DELETE FROM retired_refresh_tokens WHERE expires_at < NOW()")
+        let retired = sqlx::query("DELETE FROM retired_refresh_tokens WHERE expires_at < $1")
+            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(Self::store_err)?;
-        // Single-use records are swept by the service's clock, like every other
-        // single-use comparison: a database clock that runs ahead must not remove
-        // a record that put, take and exists still treat as live.
         let single_use = sqlx::query("DELETE FROM single_use WHERE expires_at <= $1")
-            .bind(Timestamp::now().to_sqlx())
+            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(Self::store_err)?;
@@ -1424,11 +1436,13 @@ impl SessionRepository for PostgresRepository {
         // is kept until `retain_until`, not `expires_at`: a consumed code
         // inside its retention window is replay evidence.
         let auth_transactions =
-            sqlx::query("DELETE FROM oauth_auth_transactions WHERE expires_at < NOW()")
+            sqlx::query("DELETE FROM oauth_auth_transactions WHERE expires_at < $1")
+                .bind(now)
                 .execute(&mut *tx)
                 .await
                 .map_err(Self::store_err)?;
-        let auth_codes = sqlx::query("DELETE FROM oauth_auth_codes WHERE retain_until < NOW()")
+        let auth_codes = sqlx::query("DELETE FROM oauth_auth_codes WHERE retain_until < $1")
+            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(Self::store_err)?;
@@ -1501,8 +1515,8 @@ impl SessionRepository for PostgresRepository {
     // OAuth 2.1 transactions and authorization codes (contract: the
     // `SessionRepository` OA1–OA8 docs; conformance:
     // `oidc_exchange_test_utils::oauth21_contract`). Every expiry check is
-    // evaluated against the caller's `now` (OA2), never the database clock;
-    // only the sweep in `cleanup_expired_sessions` reads `NOW()`.
+    // evaluated against the caller's `now` (OA2), never the database clock,
+    // and the sweep in `cleanup_expired_sessions` uses the service's clock too.
     // ------------------------------------------------------------------
 
     /// Plain `INSERT` (OA6): the `tx_id` primary key turns a duplicate into a
@@ -3946,6 +3960,319 @@ mod tests {
             .put_single_use("behind:a", expired)
             .await
             .expect("claim again"));
+        assert_eq!(repo.cleanup_expired_sessions().await.expect("sweep"), 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // The sweep and the count against a database clock that differs from the
+    // service's. Every read compares with the service's clock, so the sweep
+    // and the count must too: an hour of skew either way changes nothing.
+    // -----------------------------------------------------------------------
+
+    const CLOCK_USER: &str = "usr_pg_clock";
+
+    /// A session of `CLOCK_USER` that the service treats as live until
+    /// `expires_at`, stored in `repo`.
+    async fn store_session_expiring_at(
+        repo: &PostgresRepository,
+        tag: &str,
+        expires_at: Timestamp,
+    ) -> String {
+        seed_fixture_users(repo, &[CLOCK_USER]).await;
+        let mut session = session_contract::family_chain(tag, 0, CLOCK_USER).gen0;
+        session.expires_at = expires_at;
+        repo.store_refresh_token(&session).await.expect("store");
+        session.refresh_token_hash.expose().clone()
+    }
+
+    /// A replaced token whose retirement record is kept until `expires_at`;
+    /// its successor stays live for a day. Returns the replaced token's hash.
+    async fn retire_token_until(
+        repo: &PostgresRepository,
+        tag: &str,
+        expires_at: Timestamp,
+    ) -> String {
+        seed_fixture_users(repo, &[CLOCK_USER]).await;
+        let chain = session_contract::family_chain(tag, 0, CLOCK_USER);
+        repo.store_refresh_token(&chain.gen0).await.expect("store");
+        assert!(repo
+            .rotate_refresh_token(chain.gen0.refresh_token_hash.expose(), &chain.gen1)
+            .await
+            .expect("rotate"));
+        let replaced = chain.gen0.refresh_token_hash.expose().clone();
+        let updated = sqlx::query(
+            "UPDATE retired_refresh_tokens SET expires_at = $1 WHERE refresh_token_hash = $2",
+        )
+        .bind(expires_at.to_sqlx())
+        .bind(&replaced)
+        .execute(&repo.pool)
+        .await
+        .expect("date the retirement record");
+        assert_eq!(updated.rows_affected(), 1);
+        replaced
+    }
+
+    /// A transaction moved to `AwaitingConsent` at `base` (live until
+    /// `base + FIXTURE_CONSENT_TTL_SECS`), and a pending one created at `base`
+    /// (live until `base + FIXTURE_TX_TTL_SECS`).
+    async fn put_transactions_at(
+        repo: &PostgresRepository,
+        tag: &str,
+        base: Timestamp,
+    ) -> (AuthTransaction, AuthTransaction) {
+        use oidc_exchange_test_utils::oauth21_contract::{
+            pending_transaction, seed_awaiting_consent,
+        };
+        let awaiting = seed_awaiting_consent(repo, tag, "awaiting", base).await;
+        let pending = pending_transaction(tag, "pending", base);
+        repo.put_auth_transaction(&pending).await.expect("put");
+        (awaiting, pending)
+    }
+
+    /// Two codes approved at `base`: one left unredeemed (redeemable until
+    /// `base + FIXTURE_CODE_TTL_SECS`) and one redeemed at `base` and kept as
+    /// replay evidence until `base + 10 minutes`.
+    async fn approve_codes_at(
+        repo: &PostgresRepository,
+        tag: &str,
+        base: Timestamp,
+    ) -> (AuthorizationCode, AuthorizationCode) {
+        use oidc_exchange_test_utils::oauth21_contract::{
+            fixture_code, fixture_nonce_hash, seed_awaiting_consent,
+        };
+        let mut codes = Vec::new();
+        for label in ["unredeemed", "redeemed"] {
+            let tx = seed_awaiting_consent(repo, tag, label, base).await;
+            let code = fixture_code(&format!("{tag}:{label}"), &tx, base);
+            let approved = repo
+                .approve_auth_transaction(&tx.tx_id, &fixture_nonce_hash(&tx), &code, base)
+                .await
+                .expect("approve");
+            assert!(matches!(approved, AuthTxDecisionResult::Applied(_)));
+            codes.push(code);
+        }
+        let redeemed = codes.pop().expect("two codes");
+        let consumed = repo
+            .consume_authorization_code(
+                &redeemed.code_hash,
+                base,
+                base + SignedDuration::from_mins(10),
+            )
+            .await
+            .expect("redeem");
+        assert!(matches!(consumed, AuthCodeConsumeResult::Consumed(_)));
+        (codes.pop().expect("two codes"), redeemed)
+    }
+
+    fn is_live(resolution: &RefreshResolution) -> bool {
+        matches!(resolution, RefreshResolution::Live(_))
+    }
+
+    /// A database clock an hour ahead does not end a session that has ten
+    /// minutes left.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn a_session_survives_a_database_clock_that_runs_ahead() {
+        let repo = create_skewed_clock_repo("oidc_pg_clock_sessions_ahead", "1 hour").await;
+        let soon = Timestamp::now() + SignedDuration::from_mins(10);
+        let hash = store_session_expiring_at(&repo, "pg-clock:sessions-ahead", soon).await;
+
+        let swept = repo.cleanup_expired_sessions().await.expect("sweep");
+        assert!(
+            is_live(&repo.resolve_refresh_token(&hash).await.expect("resolve")),
+            "the sweep ended a live session"
+        );
+        assert_eq!(swept, 0);
+    }
+
+    /// A database clock an hour ahead does not leave a session that has ten
+    /// minutes left out of the count.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn the_session_count_ignores_a_database_clock_that_runs_ahead() {
+        let repo = create_skewed_clock_repo("oidc_pg_clock_count_ahead", "1 hour").await;
+        let soon = Timestamp::now() + SignedDuration::from_mins(10);
+        store_session_expiring_at(&repo, "pg-clock:count-ahead", soon).await;
+        assert_eq!(
+            repo.count_active_sessions().await.expect("count"),
+            1,
+            "a live session was left out of the count"
+        );
+    }
+
+    /// A database clock an hour behind does not count a session that ended ten
+    /// minutes ago.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn the_session_count_ignores_a_database_clock_that_runs_behind() {
+        let repo = create_skewed_clock_repo("oidc_pg_clock_count_behind", "-1 hour").await;
+        let ended = Timestamp::now() - SignedDuration::from_mins(10);
+        store_session_expiring_at(&repo, "pg-clock:count-behind", ended).await;
+        assert_eq!(
+            repo.count_active_sessions().await.expect("count"),
+            0,
+            "an ended session was counted"
+        );
+    }
+
+    /// A database clock an hour behind does not keep a session that ended ten
+    /// minutes ago from the sweep.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn an_ended_session_is_swept_with_a_database_clock_that_runs_behind() {
+        let repo = create_skewed_clock_repo("oidc_pg_clock_sessions_behind", "-1 hour").await;
+        let ended = Timestamp::now() - SignedDuration::from_mins(10);
+        let hash = store_session_expiring_at(&repo, "pg-clock:sessions-behind", ended).await;
+
+        assert_eq!(repo.cleanup_expired_sessions().await.expect("sweep"), 1);
+        assert_eq!(
+            repo.resolve_refresh_token(&hash).await.expect("resolve"),
+            RefreshResolution::Unknown
+        );
+    }
+
+    /// A database clock an hour ahead does not remove a retirement record with
+    /// ten minutes left, so a replaced token is still recognised.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn a_retirement_record_survives_a_database_clock_that_runs_ahead() {
+        let repo = create_skewed_clock_repo("oidc_pg_clock_retired_ahead", "1 hour").await;
+        let soon = Timestamp::now() + SignedDuration::from_mins(10);
+        let replaced = retire_token_until(&repo, "pg-clock:retired-ahead", soon).await;
+
+        let swept = repo.cleanup_expired_sessions().await.expect("sweep");
+        assert!(
+            matches!(
+                repo.resolve_refresh_token(&replaced)
+                    .await
+                    .expect("resolve"),
+                RefreshResolution::Superseded { .. }
+            ),
+            "the sweep removed a retirement record that is still kept"
+        );
+        assert_eq!(swept, 0);
+    }
+
+    /// A database clock an hour behind does not keep a retirement record that
+    /// ran out ten minutes ago from the sweep.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn an_ended_retirement_record_is_swept_with_a_database_clock_that_runs_behind() {
+        let repo = create_skewed_clock_repo("oidc_pg_clock_retired_behind", "-1 hour").await;
+        let ended = Timestamp::now() - SignedDuration::from_mins(10);
+        let replaced = retire_token_until(&repo, "pg-clock:retired-behind", ended).await;
+        assert_eq!(
+            repo.resolve_refresh_token(&replaced)
+                .await
+                .expect("resolve"),
+            RefreshResolution::Unknown
+        );
+
+        assert_eq!(repo.cleanup_expired_sessions().await.expect("sweep"), 1);
+        assert_eq!(retired_count(&repo).await, 0);
+    }
+
+    /// A database clock an hour ahead does not remove transactions with ten
+    /// and fifteen minutes left: the callback and the consent page still find
+    /// them.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn auth_transactions_survive_a_database_clock_that_runs_ahead() {
+        let repo = create_skewed_clock_repo("oidc_pg_clock_tx_ahead", "1 hour").await;
+        let base = oidc_exchange_test_utils::oauth21_contract::oauth21_base_instant();
+        let (awaiting, pending) = put_transactions_at(&repo, "pg-clock:tx-ahead", base).await;
+
+        let swept = repo.cleanup_expired_sessions().await.expect("sweep");
+        let now = Timestamp::now();
+        let awaiting_found = repo
+            .get_auth_transaction(&awaiting.tx_id, now)
+            .await
+            .expect("get")
+            .is_some();
+        let pending_claimed = repo
+            .claim_auth_transaction_for_callback(&pending.tx_id, &pending.upstream_state_hash, now)
+            .await
+            .expect("claim")
+            .is_some();
+        assert_eq!(
+            (awaiting_found, pending_claimed),
+            (true, true),
+            "the sweep removed a live transaction (awaiting consent, pending)"
+        );
+        assert_eq!(swept, 0);
+    }
+
+    /// A database clock an hour behind does not keep transactions that ran out
+    /// 45 and 50 minutes ago from the sweep.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn ended_auth_transactions_are_swept_with_a_database_clock_that_runs_behind() {
+        let repo = create_skewed_clock_repo("oidc_pg_clock_tx_behind", "-1 hour").await;
+        let base = oidc_exchange_test_utils::oauth21_contract::oauth21_base_instant()
+            - SignedDuration::from_hours(1);
+        let (awaiting, _) = put_transactions_at(&repo, "pg-clock:tx-behind", base).await;
+        assert!(repo
+            .get_auth_transaction(&awaiting.tx_id, Timestamp::now())
+            .await
+            .expect("get")
+            .is_none());
+
+        assert_eq!(repo.cleanup_expired_sessions().await.expect("sweep"), 2);
+    }
+
+    /// A database clock an hour ahead removes neither a code with a minute
+    /// left to redeem it nor a redeemed one kept as replay evidence for ten
+    /// more minutes.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn auth_codes_survive_a_database_clock_that_runs_ahead() {
+        let repo = create_skewed_clock_repo("oidc_pg_clock_codes_ahead", "1 hour").await;
+        let base = oidc_exchange_test_utils::oauth21_contract::oauth21_base_instant();
+        let (unredeemed, redeemed) = approve_codes_at(&repo, "pg-clock:codes-ahead", base).await;
+
+        let swept = repo.cleanup_expired_sessions().await.expect("sweep");
+        let now = Timestamp::now();
+        let retain_until = now + SignedDuration::from_mins(10);
+        let replay_detected = matches!(
+            repo.consume_authorization_code(&redeemed.code_hash, now, retain_until)
+                .await
+                .expect("replay"),
+            AuthCodeConsumeResult::AlreadyConsumed { .. }
+        );
+        let redeemed_now = matches!(
+            repo.consume_authorization_code(&unredeemed.code_hash, now, retain_until)
+                .await
+                .expect("redeem"),
+            AuthCodeConsumeResult::Consumed(_)
+        );
+        assert_eq!(
+            (replay_detected, redeemed_now),
+            (true, true),
+            "the sweep removed a live code (replay evidence, redeemable code)"
+        );
+        assert_eq!(swept, 0);
+    }
+
+    /// A database clock an hour behind does not keep codes that ran out the
+    /// best part of an hour ago from the sweep.
+    #[tokio::test]
+    #[ignore] // Requires a live Postgres: see `test_database_url`.
+    async fn ended_auth_codes_are_swept_with_a_database_clock_that_runs_behind() {
+        let repo = create_skewed_clock_repo("oidc_pg_clock_codes_behind", "-1 hour").await;
+        let base = oidc_exchange_test_utils::oauth21_contract::oauth21_base_instant()
+            - SignedDuration::from_hours(1);
+        let (unredeemed, redeemed) = approve_codes_at(&repo, "pg-clock:codes-behind", base).await;
+        let now = Timestamp::now();
+        let retain_until = now + SignedDuration::from_mins(10);
+        for code in [&unredeemed, &redeemed] {
+            assert_eq!(
+                repo.consume_authorization_code(&code.code_hash, now, retain_until)
+                    .await
+                    .expect("redeem"),
+                AuthCodeConsumeResult::NotFoundOrExpired
+            );
+        }
+
         assert_eq!(repo.cleanup_expired_sessions().await.expect("sweep"), 2);
     }
 
