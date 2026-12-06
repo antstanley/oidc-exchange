@@ -2,8 +2,8 @@
 
 **Status:** Implemented · **Date:** 2026-12-05 · **Owner:** Ant Stanley · **Scope:** apps/admin-ui
 
-A SvelteKit web console for operators to view stats and manage users, claims, and sessions. It
-is a separate service that talks to the OIDC exchange service's internal API; it is not part of
+A SvelteKit web console for operators to view stats and manage users and their claims. It has no
+session pages yet (see the open questions). It is a separate service that talks to the OIDC exchange service's internal API; it is not part of
 the Rust binary.
 
 > **Read first:** [.specs/architecture-principles.md](../../architecture-principles.md). The
@@ -15,7 +15,7 @@ the Rust binary.
 
 - Authenticate a human operator and confirm they hold the admin claim.
 - Render a dashboard (`AdminStats`) and paginated user management backed by `/internal/*`.
-- Keep the internal-API shared secret server-side; never expose it to the browser.
+- Keep the internal-API operator credential server-side; never expose it to the browser.
 
 ## Stack
 
@@ -72,27 +72,54 @@ decode helper.
 | Route | Purpose |
 |---|---|
 | `/login` | accept and validate an access token, set the auth cookie |
-| `/logout` | clear the cookie |
+| `/logout` | clear the cookie and redirect to `/login` |
 | `/denied` | shown when the admin claim is absent |
-| `(app)/` | dashboard: `getStats()` + first page of users |
-| `(app)/users` | paginated user table (`listUsers(offset, limit)`) |
+| `(app)/` | dashboard: `getStats()` + the first ten users (`listUsersPage({ limit: 10 })`) |
+| `(app)/users` | cursor-paged user table, 25 a page (`listUsersPage({ cursor, limit })`); the cursors visited so far travel in the `stack` query parameter so that "back" can replay them |
 | `(app)/users/[id]` | user detail + claims editor |
-| `(app)/settings` | placeholder for future settings |
 
 ## Internal API client (`src/lib/api.ts`)
 
-Server-side fetch wrapper over the service internal routes, base `INTERNAL_API_URL` (default
-`http://localhost:8081`), authenticated with `Authorization: Bearer ${INTERNAL_API_SECRET}`.
-It calls `GET /internal/stats`, `GET/POST /internal/users`, `GET/PATCH/DELETE
-/internal/users/:id`, and the four `/internal/users/:id/claims` verbs. `src/lib/types.ts`
-mirrors the service `User` and `AdminStats`
+Server-side wrapper over the service internal routes, base `INTERNAL_API_URL` (default
+`http://localhost:8081`). `api.ts` and `src/lib/types.ts` are generated from
+`schemas/internal-api.schema.json` by `scripts/generate-client.mjs` (`pnpm generate`;
+`pnpm generate:check` fails if either file differs from what the schema produces). `types.ts`
+mirrors the service `User` (as `User`) and `AdminStats` (as `Stats`)
 ([service/specs/01-domain-model.md](../../service/specs/01-domain-model.md)).
+
+Every request resolves one operator credential from the server environment
+(`resolveOperatorCredential`). An unset variable and an empty one are the same. It first checks
+that `INTERNAL_API_CLIENT_CERT` and `INTERNAL_API_CLIENT_KEY` are both set or both unset: with
+only one of the two set, every call fails with `InternalApiConfigurationError`, even when
+`INTERNAL_API_TOKEN` or `INTERNAL_API_SECRET` is set, so a half-configured certificate never
+falls back to another credential. Then it takes the first of these that is set:
+
+1. `INTERNAL_API_TOKEN`: an operator token, sent as `Authorization: Bearer …`.
+2. `INTERNAL_API_CLIENT_CERT` and `INTERNAL_API_CLIENT_KEY`: a PEM client certificate and key,
+   presented over mutual TLS through `node:https` (`src/lib/tls-transport.ts`) with no
+   `Authorization` header. This transport always speaks TLS, whatever the scheme of
+   `INTERNAL_API_URL`, and connects to port 443 when the URL names no port.
+3. `INTERNAL_API_SECRET`: the compatibility shared secret, sent as `Authorization: Bearer …`.
+
+With none of them set, every call fails with `InternalApiConfigurationError`.
+
+The client calls `GET /internal/stats`; `GET /internal/users` with `cursor` and `limit`
+(`listUsersPage` fetches one page; `listUsers` follows `next_cursor` until it is `null`, at
+most 1000 pages); `POST /internal/users`; `GET/PATCH/DELETE /internal/users/:id`; the four
+`/internal/users/:id/claims` verbs; the per-user session routes (list, revoke one, revoke all,
+narrow scopes); and the OAuth transaction routes (read, approve, deny). A non-2xx response
+becomes an `InternalApiError` carrying the status and the body's `error` code (`unknown_error`
+when the body is not JSON or has none); `getUser` alone answers a `404` with `null` instead. A
+listing that `listUsers` has not finished after 1000 pages fails with an `InternalApiError`
+`pager_exhausted`.
 
 ## Environment
 
-`INTERNAL_API_URL`, `INTERNAL_API_SECRET`, `OIDC_EXCHANGE_URL` (HTTPS base for discovery and
-JWKS), `OIDC_EXCHANGE_ISSUER` (exact accepted `iss`), `ADMIN_UI_AUDIENCE` (exact accepted `aud`),
-`REQUIRED_CLAIM` (default `role`), and `REQUIRED_VALUE` (default `admin`).
+`INTERNAL_API_URL`, the operator credential (`INTERNAL_API_TOKEN`, or
+`INTERNAL_API_CLIENT_CERT` with `INTERNAL_API_CLIENT_KEY`, or `INTERNAL_API_SECRET`; see above),
+`OIDC_EXCHANGE_URL` (HTTPS base for discovery and JWKS), `OIDC_EXCHANGE_ISSUER` (exact accepted
+`iss`), `ADMIN_UI_AUDIENCE` (exact accepted `aud`), `REQUIRED_CLAIM` (default `role`), and
+`REQUIRED_VALUE` (default `admin`).
 
 The three OIDC values have no defaults and are required at module initialization. An unset value
 or a service `[token] audience` that differs from `ADMIN_UI_AUDIENCE` admits no session.
@@ -114,8 +141,9 @@ or a service `[token] audience` that differs from `ADMIN_UI_AUDIENCE` admits no 
 
 ### Decisions
 
-- *Secret stays server-side.* **The shared secret lives only in the SvelteKit server; the
-  browser holds only the JWT cookie.** The browser never sees the internal-API credential.
+- *Credential stays server-side.* **The operator credential (token, client certificate or
+  shared secret) lives only in the SvelteKit server; the browser holds only the JWT cookie.**
+  The browser never sees the internal-API credential.
 - *Claim-gated, not RBAC.* **A single configurable claim check authorises operators.** Matches
   the service's non-goal of full RBAC; sufficient for an admin console.
 - *Paste-token login.* **Login accepts a pasted access token rather than driving the OAuth
@@ -133,8 +161,9 @@ or a service `[token] audience` that differs from `ADMIN_UI_AUDIENCE` admits no 
 ### Open questions
 
 - A `/sessions` list view and an in-UI audit-log viewer are not implemented (the service has no
-  list-all-sessions endpoint); session management is per-user via revoke. The provider-redirect
-  flow is not built, so no `login/callback` route is public. If built later, its cross-site return
-  needs `SameSite=Lax` or a same-site landing hop.
+  list-all-sessions endpoint). The client has the per-user session calls, but no page uses them
+  yet; from the console, a user's sessions end only when the user is suspended or deleted. The
+  provider-redirect flow is not built, so no `login/callback` route is public. If built later,
+  its cross-site return needs `SameSite=Lax` or a same-site landing hop.
 - Whether this private package is deployed is unresolved. CI lints, format-checks, type-checks,
   and tests it, but does not build a release artifact.

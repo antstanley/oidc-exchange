@@ -368,7 +368,7 @@ async fn dynamodb_session_spans_never_render_sentinels() {
     let client = aws_sdk_dynamodb::Client::new(&config);
 
     // Same shape as the adapter's own DynamoDB fixtures: pk/sk primary key plus
-    // the GSI1 user-index projection the repository queries.
+    // a GSI1 index. The repository writes its keys but never queries it.
     let _ = client.delete_table().table_name("leak-corpus").send().await;
     client
         .create_table()
