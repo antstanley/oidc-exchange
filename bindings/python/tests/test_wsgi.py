@@ -8,6 +8,7 @@ import tempfile
 import threading
 import urllib.request
 from pathlib import Path
+from typing import cast
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
 import pytest
@@ -196,3 +197,87 @@ def test_wsgi_under_wsgiref_answers_requests_without_a_body(test_config):
         server.shutdown()
         server.server_close()
         thread.join(timeout=10)
+
+
+class _Recorder:
+    """Stands in for OidcExchange and keeps the request the WSGI app hands to the native layer."""
+
+    def __init__(self):
+        self.request = {}
+
+    def limits(self):
+        return {"max_body_bytes": 1024}
+
+    def handle_request_sync(self, request):
+        self.request = request
+        return {"status": 200, "headers": [], "body": b""}
+
+
+@pytest.mark.parametrize(
+    ("content", "sent", "headers", "body"),
+    [
+        # An empty value is not forwarded, whichever of the two it is. An empty content-type
+        # changes no response today, so only the forwarded headers show that it is left out.
+        ({"CONTENT_TYPE": ""}, b"", [], b""),
+        ({"CONTENT_LENGTH": ""}, b"", [], b""),
+        (
+            {"CONTENT_LENGTH": "", "CONTENT_TYPE": "text/plain"},
+            b"",
+            [("content-type", "text/plain")],
+            b"",
+        ),
+        # With no length the app reads nothing, so it never claims a body it did not read.
+        ({"CONTENT_LENGTH": ""}, b"abc", [], b""),
+        ({}, b"abc", [], b""),
+        # Anything else is forwarded as given, "0" included, for the native layer to check.
+        ({"CONTENT_LENGTH": "0"}, b"", [("content-length", "0")], b""),
+        ({"CONTENT_LENGTH": "0"}, b"abc", [("content-length", "0")], b""),
+        (
+            {"CONTENT_TYPE": "application/json", "CONTENT_LENGTH": "3"},
+            b"abcdef",
+            [("content-type", "application/json"), ("content-length", "3")],
+            b"abc",
+        ),
+        (
+            {"CONTENT_TYPE": " ", "CONTENT_LENGTH": "3"},
+            b"abc",
+            [("content-type", " "), ("content-length", "3")],
+            b"abc",
+        ),
+    ],
+)
+def test_wsgi_forwards_content_headers_only_when_they_have_a_value(content, sent, headers, body):
+    """The headers and body given to the native layer for each CONTENT_TYPE and CONTENT_LENGTH."""
+    from oidc_exchange._wsgi import make_wsgi_app
+
+    recorder = _Recorder()
+    app = make_wsgi_app(cast(OidcExchange, recorder))
+    status, _ = _call(
+        app,
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/token",
+            "wsgi.input": io.BytesIO(sent),
+            **content,
+        },
+    )
+    assert status == 200
+    assert recorder.request["headers"] == headers
+    assert recorder.request["body"] == body
+
+
+@pytest.mark.parametrize("length", [" ", " 3 ", "-1", "3.0", "abc"])
+def test_wsgi_refuses_a_content_length_that_is_blank_or_not_a_whole_number(test_config, length):
+    """Only the empty string means "no length"; a blank or padded value is still refused."""
+    app = OidcExchange(config_string=test_config).wsgi_app()
+    status, body = _call(
+        app,
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/token",
+            "CONTENT_TYPE": "application/x-www-form-urlencoded",
+            "CONTENT_LENGTH": length,
+            "wsgi.input": io.BytesIO(b"abc"),
+        },
+    )
+    assert (status, body) == (400, b"")
