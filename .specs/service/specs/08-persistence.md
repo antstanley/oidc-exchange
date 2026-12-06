@@ -385,9 +385,12 @@ database's. On PostgreSQL, `cleanup_expired_sessions` and `count_active_sessions
 service's `now` (`expires_at < $1`, `expires_at > $1`) instead of reading `NOW()`, as the reads
 do: a database clock that runs ahead would otherwise remove a session, a retirement record, a
 transaction or a code that the service still treats as live, and one that runs behind would
-count sessions that have ended. An older instance that still sweeps by `NOW()` during a rolling
-upgrade keeps doing so until it is replaced. Column defaults such as `created_at DEFAULT now()`
-are never relied on: every write binds its timestamps.
+count sessions that have ended. The clock is that of the instance that runs the sweep: when
+several instances share a database and their clocks differ, an instance whose clock is ahead
+removes a row up to that difference before an instance that is behind stops treating it as
+live. An older instance that still sweeps by `NOW()` during a rolling upgrade keeps doing so
+until it is replaced. Column defaults such as `created_at DEFAULT now()` are never relied on:
+every write binds its timestamps.
 
 On PostgreSQL, `revoke_family`, `revoke_all_user_sessions` and `revoke_user_sessions_by_kind` run their
 two `DELETE`s in a `REPEATABLE READ` transaction. Under the default `READ COMMITTED`, a `DELETE` that had

@@ -1412,7 +1412,9 @@ impl SessionRepository for PostgresRepository {
         // live (a session, a replaced token's record, a transaction, a code
         // or its replay evidence), and one that runs behind would keep ended
         // rows. Each delete keeps the boundary its table's reads use: a row
-        // the reads treat as live is never removed.
+        // that this instance's reads treat as live is never removed. (Another
+        // instance whose clock is behind this one's can still see such a row
+        // as live; only the hosts' own clock agreement bounds that.)
         let now = Timestamp::now().to_sqlx();
         let mut tx = self.pool.begin().await.map_err(Self::store_err)?;
         let sessions = sqlx::query("DELETE FROM sessions WHERE expires_at < $1")
