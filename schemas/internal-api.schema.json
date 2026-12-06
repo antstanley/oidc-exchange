@@ -255,7 +255,7 @@
     },
     "ErrorResponse": {
       "type": "object",
-      "description": "The stable OAuth-style error envelope every non-2xx response renders.",
+      "description": "The stable OAuth-style error envelope of every error response the operations list. A request body an operation cannot use (no Content-Type: application/json, not JSON, or not the operation's body schema) is 400 (invalid_request), refused before anything is looked up or changed. Two answers do not carry the envelope: 413 for a body over server.max_request_body_bytes, and 408 when a request times out.",
       "required": ["error"],
       "properties": {
         "error": { "type": "string" },
@@ -292,12 +292,12 @@
       },
       "post": {
         "operationId": "createUser",
-        "description": "Create a user from an external identity.",
+        "description": "Create a user from an external identity. 400 (invalid_request) for a body that is not a NewUser.",
         "body": { "$ref": "#/$defs/NewUser" },
         "responses": {
           "201": { "$ref": "#/$defs/User" },
           "401": { "$ref": "#/$defs/ErrorResponse" },
-          "422": { "$ref": "#/$defs/ErrorResponse" },
+          "400": { "$ref": "#/$defs/ErrorResponse" },
           "429": { "$ref": "#/$defs/ErrorResponse", "x-throttled": true }
         }
       }
@@ -431,7 +431,7 @@
     "/internal/oauth/transactions/{txId}/approve": {
       "post": {
         "operationId": "approveOAuthTransaction",
-        "description": "Approve an OAuth 2.1 transaction: consumes it, stores a single-use authorization code, and returns the pre-allocated session id and the client redirect. Responses carry Cache-Control: no-store. Mounted only when oauth21.enabled = true. 400 (invalid_target) when the transaction's resource profile is no longer configured, which leaves the transaction to expire; 400 (invalid_request) for a scope outside the resource profile or more than 64 scopes; 403 (access_denied) when nonce does not match the consent cookie bound to the transaction, which is left intact, or when the user is suspended, which consumes the transaction; 404 for an unknown, expired, or already-decided transaction, or a deleted user.",
+        "description": "Approve an OAuth 2.1 transaction: consumes it, stores a single-use authorization code, and returns the pre-allocated session id and the client redirect. Responses carry Cache-Control: no-store. Mounted only when oauth21.enabled = true. 400 (invalid_target) when the transaction's resource profile is no longer configured, which leaves the transaction to expire; 400 (invalid_request) for a body that is not an OAuthApproveRequest, a scope outside the resource profile, or more than 64 scopes; 403 (access_denied) when nonce does not match the consent cookie bound to the transaction, which is left intact, or when the user is suspended, which consumes the transaction; 404 for an unknown, expired, or already-decided transaction, or a deleted user.",
         "parameters": [
           { "name": "txId", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -449,7 +449,7 @@
     "/internal/oauth/transactions/{txId}/deny": {
       "post": {
         "operationId": "denyOAuthTransaction",
-        "description": "Deny an OAuth 2.1 transaction: consumes it and returns the client redirect carrying the error. Responses carry Cache-Control: no-store. Mounted only when oauth21.enabled = true. 400 (invalid_request) for an unsupported error or an invalid error_description; 403 (access_denied) when nonce does not match the consent cookie bound to the transaction, which is left intact; 404 for an unknown, expired, or already-decided transaction.",
+        "description": "Deny an OAuth 2.1 transaction: consumes it and returns the client redirect carrying the error. Responses carry Cache-Control: no-store. Mounted only when oauth21.enabled = true. 400 (invalid_request) for a body that is not an OAuthDenyRequest, including an unsupported error, or for an invalid error_description; 403 (access_denied) when nonce does not match the consent cookie bound to the transaction, which is left intact; 404 for an unknown, expired, or already-decided transaction.",
         "parameters": [
           { "name": "txId", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -479,7 +479,7 @@
       },
       "put": {
         "operationId": "setClaims",
-        "description": "Replace the whole claims map.",
+        "description": "Replace the whole claims map. 400 (invalid_request) for a body that is not a JSON object, or a reserved claim name.",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -488,13 +488,13 @@
           "200": { "type": "null" },
           "404": { "$ref": "#/$defs/ErrorResponse" },
           "401": { "$ref": "#/$defs/ErrorResponse" },
-          "422": { "$ref": "#/$defs/ErrorResponse" },
+          "400": { "$ref": "#/$defs/ErrorResponse" },
           "429": { "$ref": "#/$defs/ErrorResponse", "x-throttled": true }
         }
       },
       "patch": {
         "operationId": "mergeClaims",
-        "description": "Merge new claims over existing (new keys win).",
+        "description": "Merge new claims over existing (new keys win). 400 (invalid_request) for a body that is not a JSON object, or a reserved claim name.",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -503,7 +503,7 @@
           "200": { "type": "null" },
           "404": { "$ref": "#/$defs/ErrorResponse" },
           "401": { "$ref": "#/$defs/ErrorResponse" },
-          "422": { "$ref": "#/$defs/ErrorResponse" },
+          "400": { "$ref": "#/$defs/ErrorResponse" },
           "429": { "$ref": "#/$defs/ErrorResponse", "x-throttled": true }
         }
       },
