@@ -9,8 +9,9 @@ use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::timeout::TimeoutLayer;
 
 use oidc_exchange_core::config::{
-    AuditAdapter, Config as AppConfig, IdentityProviderAdapter, KeyManagerAdapter, ProviderConfig,
-    RawConfig, RepositoryAdapter, ServerRole, SessionRepositoryAdapter, UserSyncAdapter,
+    AuditAdapter, Config as AppConfig, ConfigWarning, IdentityProviderAdapter, KeyManagerAdapter,
+    ProviderConfig, RawConfig, RepositoryAdapter, ServerRole, SessionRepositoryAdapter,
+    UserSyncAdapter,
 };
 use oidc_exchange_core::error::Error;
 use oidc_exchange_core::ports::{
@@ -119,7 +120,7 @@ pub fn load_config_from_file(path: &str) -> Result<AppConfig, Box<dyn std::error
                 .separator(ENV_OVERRIDE_SEPARATOR)
                 .try_parsing(true),
         );
-    resolve_builder(builder)
+    resolve_builder(builder, Vec::new())
 }
 
 /// Core of [`load_config`], parameterized over the config directory so tests
@@ -130,7 +131,8 @@ pub fn load_config_from_file(path: &str) -> Result<AppConfig, Box<dyn std::error
 ///    an error).
 /// 2. `{config_dir}/{OIDC_EXCHANGE_ENV}.toml` — deep-merged on top when
 ///    `OIDC_EXCHANGE_ENV` is set and non-empty (tables merge recursively,
-///    scalars/arrays are replaced; missing/empty file is not an error).
+///    scalars/arrays are replaced; missing/empty file is not an error, but a
+///    missing one is recorded as a [`ConfigWarning::MissingOverlay`]).
 /// 3. `OIDC_EXCHANGE__{section}__{key}` environment variables, applied on top
 ///    of the merged TOML and reaching every path including map-valued
 ///    sections.
@@ -153,10 +155,18 @@ pub fn load_config_from_dir(config_dir: &str) -> Result<AppConfig, Box<dyn std::
             .required(false),
     );
 
+    let mut warnings = Vec::new();
     if let Ok(env) = std::env::var(ENV_SELECTOR_VAR) {
         if !env.is_empty() {
+            let overlay = format!("{config_dir}/{env}");
+            if let Some(path) = missing_overlay(&overlay) {
+                warnings.push(ConfigWarning::MissingOverlay {
+                    env: env.clone(),
+                    path,
+                });
+            }
             builder = builder.add_source(
-                File::with_name(&format!("{config_dir}/{env}"))
+                File::with_name(&overlay)
                     .format(FileFormat::Toml)
                     .required(false),
             );
@@ -169,15 +179,36 @@ pub fn load_config_from_dir(config_dir: &str) -> Result<AppConfig, Box<dyn std::
             .try_parsing(true),
     );
 
-    resolve_builder(builder)
+    resolve_builder(builder, warnings)
+}
+
+/// The file an overlay named `name` (a path without its `.toml` extension)
+/// would have been read from, when it does not exist; `None` when it does.
+/// `File::with_name` takes `name` itself if it is a file, and otherwise
+/// `name.toml`, both relative to the working directory, so the same two are
+/// checked here. The path is made absolute so the warning says where the
+/// service looked.
+fn missing_overlay(name: &str) -> Option<String> {
+    let exact = std::path::Path::new(name);
+    let with_extension = std::path::PathBuf::from(format!("{name}.toml"));
+    if exact.is_file() || with_extension.is_file() {
+        return None;
+    }
+    let looked_for = std::env::current_dir()
+        .map(|cwd| cwd.join(&with_extension))
+        .unwrap_or(with_extension);
+    Some(looked_for.display().to_string())
 }
 
 /// Apply the one common configuration tail after an entry point has assembled
 /// its sources: merge, resolve `${VAR}` placeholders fail-closed, deserialize
 /// the raw shape, merge onto the committed defaults, and resolve the closed
-/// domains ([`AppConfig::resolve`]).
+/// domains ([`AppConfig::resolve`]). `warnings` holds what the entry point
+/// noticed while assembling its sources; every key no setting reads is added
+/// to it, and the resolved config carries the lot in `load_warnings`.
 fn resolve_builder(
     builder: config::ConfigBuilder<config::builder::DefaultState>,
+    mut warnings: Vec<ConfigWarning>,
 ) -> Result<AppConfig, Box<dyn std::error::Error>> {
     let mut merged = builder.build()?;
     // Kept before placeholder resolution so an error can say which source set a
@@ -186,10 +217,119 @@ fn resolve_builder(
     resolve_placeholders(&mut merged.cache, "<root>")?;
     let raw: toml::Value = merged.try_deserialize()?;
     let defaults: toml::Value = toml::from_str(include_str!("../../../config/default.toml"))?;
-    let config: RawConfig = merge_raw_defaults(defaults, raw).try_into()?;
-    AppConfig::resolve(config)
-        .map_err(|err| with_value_source(err, &sources))
-        .map_err(Into::into)
+    let (config, unknown) = deserialize_raw(merge_raw_defaults(defaults, raw))?;
+    warnings.extend(unknown.iter().map(|segments| ConfigWarning::UnknownKey {
+        path: render_key_path(segments),
+        source: unknown_key_source(&sources, segments),
+    }));
+    let mut config = AppConfig::resolve(config).map_err(|err| with_value_source(err, &sources))?;
+    config.load_warnings = warnings;
+    Ok(config)
+}
+
+/// One step of a config key path: a table key or an array index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeySegment {
+    Key(String),
+    Index(usize),
+}
+
+/// Deserialize the merged tree into the raw shape, collecting the path of
+/// every key that no field reads. Keys a map-typed section collects (provider
+/// names, `token.custom_claims`, a provider's own settings, which are
+/// flattened into `extra`) are read, so they are never reported.
+fn deserialize_raw(
+    merged: toml::Value,
+) -> Result<(RawConfig, Vec<Vec<KeySegment>>), toml::de::Error> {
+    let mut unknown = Vec::new();
+    let config = serde_ignored::deserialize(merged, |path| {
+        let mut segments = Vec::new();
+        key_segments(&path, &mut segments);
+        unknown.push(segments);
+    })?;
+    Ok((config, unknown))
+}
+
+/// Flatten a `serde_ignored` path into its table keys and array indices,
+/// dropping the steps that only mark an `Option` or a newtype.
+fn key_segments(path: &serde_ignored::Path<'_>, segments: &mut Vec<KeySegment>) {
+    use serde_ignored::Path;
+    match path {
+        Path::Root => {}
+        Path::Seq { parent, index } => {
+            key_segments(parent, segments);
+            segments.push(KeySegment::Index(*index));
+        }
+        Path::Map { parent, key } => {
+            key_segments(parent, segments);
+            segments.push(KeySegment::Key(key.clone()));
+        }
+        Path::Some { parent }
+        | Path::NewtypeStruct { parent }
+        | Path::NewtypeVariant { parent } => key_segments(parent, segments),
+    }
+}
+
+/// `repository.adaptor`, or `providers[0].x` for an array element: the same
+/// form the placeholder errors use.
+fn render_key_path(segments: &[KeySegment]) -> String {
+    let mut rendered = String::new();
+    for segment in segments {
+        match segment {
+            KeySegment::Key(key) => {
+                if !rendered.is_empty() {
+                    rendered.push('.');
+                }
+                rendered.push_str(key);
+            }
+            KeySegment::Index(index) => rendered.push_str(&format!("[{index}]")),
+        }
+    }
+    rendered
+}
+
+/// Every source that set a value at or under the unknown key at `segments`
+/// in the merged, unresolved tree. A table set partly by a file and partly by
+/// the environment names both.
+fn unknown_key_source(sources: &Value, segments: &[KeySegment]) -> String {
+    let path = render_key_path(segments);
+    let mut node = sources;
+    for segment in segments {
+        let next = match (segment, &node.kind) {
+            (KeySegment::Key(key), ValueKind::Table(table)) => table.get(key),
+            (KeySegment::Index(index), ValueKind::Array(items)) => items.get(*index),
+            _ => None,
+        };
+        let Some(next) = next else {
+            return "a config source".to_string();
+        };
+        node = next;
+    }
+    let mut found = std::collections::BTreeSet::new();
+    collect_sources(node, &path, &mut found);
+    if found.is_empty() {
+        found.insert(origin_description(node.origin(), &path));
+    }
+    found.into_iter().collect::<Vec<_>>().join(" and ")
+}
+
+/// Add the description of the source of every scalar at or under `value`.
+fn collect_sources(value: &Value, path: &str, found: &mut std::collections::BTreeSet<String>) {
+    match &value.kind {
+        ValueKind::Table(table) => {
+            for (key, nested) in table {
+                collect_sources(nested, &format!("{path}.{key}"), found);
+            }
+        }
+        ValueKind::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collect_sources(item, &format!("{path}[{index}]"), found);
+            }
+        }
+        _ => {
+            found.insert(origin_description(value.origin(), path));
+        }
+    }
 }
 
 /// The `OIDC_EXCHANGE__{section}__{key}` variable that overrides a config path.
@@ -211,33 +351,117 @@ fn adapter_not_set(field: &str, accepted: &str) -> Error {
             "{field} is not set: no config file or environment variable gave it a value. Set \
              `{key}` under [{section}], or the {env} environment variable, to one of \
              {accepted}. Unknown section and key names are ignored rather than rejected, and \
-             a config/<OIDC_EXCHANGE_ENV>.toml overlay that does not exist is skipped, so check \
-             spelling and file locations",
+             a config/<OIDC_EXCHANGE_ENV>.toml overlay that does not exist is skipped; each is \
+             reported as a warning, so check the warnings, spelling and file locations",
             env = env_override_name(field),
         ),
     }
 }
 
-/// Refuse a config that leaves unset an adapter its role cannot start without:
-/// `repository.adapter` for every role, and `key_manager.adapter` for every
-/// role that signs or verifies tokens. Neither key has a default, so this is
-/// where a deployment whose settings never arrived is told which key is
-/// missing. `build_service` and `config check` both run it, so the pre-flight
-/// check fails on the config the server would refuse to start with.
+/// The error for an adapter selected without the table that configures it.
+fn adapter_section_missing(field: &str, adapter: &str, section: &str) -> Error {
+    Error::ConfigError {
+        detail: format!("{field} is '{adapter}' but [{section}] section is missing"),
+    }
+}
+
+/// Refuse a config that leaves unset an adapter its role cannot start without
+/// (`repository.adapter` for every role, and `key_manager.adapter` for every
+/// role that signs or verifies tokens), or that selects an adapter the role
+/// builds without the table that configures it (`repository.adapter =
+/// "dynamodb"` with no `[repository.dynamodb]`). Neither adapter key has a
+/// default, so this is where a deployment whose settings never arrived is
+/// told which key is missing. `build_service` runs it before it builds
+/// anything and `config check` runs it in every form, so the pre-flight check
+/// fails on the config the server would refuse to start with, with the same
+/// message, and neither opens a store or makes a network call to find out.
+/// The checks run in the order `build_service` builds the adapters.
 pub fn check_required_adapters(config: &AppConfig) -> Result<(), Error> {
-    if config.repository.adapter.is_none() {
+    let Some(repository) = config.repository.adapter else {
         return Err(adapter_not_set(
             "repository.adapter",
             &RepositoryAdapter::accepted(),
         ));
+    };
+    check_store_section("repository.adapter", repository.into(), config)?;
+    if let Some(session) = config.session_repository.adapter {
+        check_store_section("session_repository.adapter", session, config)?;
     }
-    if needs_key_manager(config) && config.key_manager.adapter.is_none() {
-        return Err(adapter_not_set(
-            "key_manager.adapter",
-            &KeyManagerAdapter::accepted(),
+
+    if needs_key_manager(config) {
+        let Some(keys) = config.key_manager.adapter else {
+            return Err(adapter_not_set(
+                "key_manager.adapter",
+                &KeyManagerAdapter::accepted(),
+            ));
+        };
+        let present = match keys {
+            KeyManagerAdapter::Local => config.key_manager.local.is_some(),
+            KeyManagerAdapter::Kms => config.key_manager.kms.is_some(),
+        };
+        if !present {
+            return Err(adapter_section_missing(
+                "key_manager.adapter",
+                keys.as_str(),
+                &format!("key_manager.{}", keys.as_str()),
+            ));
+        }
+    }
+
+    if config.audit.adapter == AuditAdapter::Sqs && config.audit.sqs.is_none() {
+        return Err(adapter_section_missing("audit.adapter", "sqs", "audit.sqs"));
+    }
+
+    // User sync is built only where users are administered, and only when
+    // enabled; `build_user_sync` follows the same two conditions.
+    if config.server.role != ServerRole::Exchange
+        && config.user_sync.enabled
+        && config.user_sync.adapter == Some(UserSyncAdapter::Webhook)
+        && config.user_sync.webhook.is_none()
+    {
+        return Err(adapter_section_missing(
+            "user_sync.adapter",
+            "webhook",
+            "user_sync.webhook",
         ));
     }
     Ok(())
+}
+
+/// The table a user or session store adapter is configured by. DynamoDB,
+/// PostgreSQL and SQLite sessions share the user store's table.
+fn store_section(adapter: SessionRepositoryAdapter) -> &'static str {
+    match adapter {
+        SessionRepositoryAdapter::Dynamodb => "repository.dynamodb",
+        SessionRepositoryAdapter::Postgres => "repository.postgres",
+        SessionRepositoryAdapter::Sqlite => "repository.sqlite",
+        SessionRepositoryAdapter::Valkey => "session_repository.valkey",
+        SessionRepositoryAdapter::Lmdb => "session_repository.lmdb",
+    }
+}
+
+/// Refuse a store adapter selected through `field` whose table is absent.
+fn check_store_section(
+    field: &str,
+    adapter: SessionRepositoryAdapter,
+    config: &AppConfig,
+) -> Result<(), Error> {
+    let present = match adapter {
+        SessionRepositoryAdapter::Dynamodb => config.repository.dynamodb.is_some(),
+        SessionRepositoryAdapter::Postgres => config.repository.postgres.is_some(),
+        SessionRepositoryAdapter::Sqlite => config.repository.sqlite.is_some(),
+        SessionRepositoryAdapter::Valkey => config.session_repository.valkey.is_some(),
+        SessionRepositoryAdapter::Lmdb => config.session_repository.lmdb.is_some(),
+    };
+    if present {
+        Ok(())
+    } else {
+        Err(adapter_section_missing(
+            field,
+            adapter.as_str(),
+            store_section(adapter),
+        ))
+    }
 }
 
 /// Whether the role builds a real key manager. Only `admin` without the
@@ -318,15 +542,7 @@ fn without_placeholder_value(detail: &str, value: &Value, path: &str) -> String 
 
 /// Describe the source that set the scalar `value` found at `path`.
 fn value_source(value: &Value, path: &str) -> String {
-    let source = match value.origin() {
-        // The origin `config::Environment` stamps on every value it supplies.
-        Some("the environment") => match matching_env_var(path) {
-            Some(name) => format!("the {name} environment variable"),
-            None => "an OIDC_EXCHANGE__ environment variable".to_string(),
-        },
-        Some(file) => format!("config file {file}"),
-        None => "the supplied config TOML".to_string(),
-    };
+    let source = origin_description(value.origin(), path);
     let placeholders = match &value.kind {
         ValueKind::String(text) => placeholder_names(text),
         _ => Vec::new(),
@@ -340,6 +556,47 @@ fn value_source(value: &Value, path: &str) -> String {
             .collect();
         format!("{source}, through {}", names.join(", "))
     }
+}
+
+/// Describe the source a `config::Value` origin names, for the value at `path`.
+fn origin_description(origin: Option<&str>, path: &str) -> String {
+    match origin {
+        // The origin `config::Environment` stamps on every value it supplies.
+        Some("the environment") => match matching_env_var(path) {
+            Some(name) => format!("the {name} environment variable"),
+            None => "an OIDC_EXCHANGE__ environment variable".to_string(),
+        },
+        Some(file) => format!("config file {}", readable_file_path(file)),
+        None => "the supplied config TOML".to_string(),
+    }
+}
+
+/// The path `config` recorded for a file, as an operator can read it. It
+/// records paths relative to the working directory, so a file outside it
+/// reads as `../../../etc/oidc/production.toml`; such a path is shown as the
+/// absolute path it leads to instead, with the `..` steps resolved. Paths
+/// inside the working directory are shown as recorded.
+fn readable_file_path(file: &str) -> String {
+    use std::path::{Component, Path, PathBuf};
+    let path = Path::new(file);
+    let leaves_working_dir = matches!(path.components().next(), Some(Component::ParentDir));
+    let Ok(cwd) = std::env::current_dir() else {
+        return file.to_string();
+    };
+    if !leaves_working_dir {
+        return file.to_string();
+    }
+    let mut resolved = PathBuf::new();
+    for component in cwd.join(path).components() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            other => resolved.push(other),
+        }
+    }
+    resolved.display().to_string()
 }
 
 /// The environment variable, as spelt in the environment, that the
@@ -373,6 +630,11 @@ fn placeholder_names(text: &str) -> Vec<&str> {
 /// callers that only need validation never build adapters, telemetry, routers,
 /// or listeners, and no environment source is consulted.
 pub fn resolve_config_toml(toml_str: &str) -> Result<AppConfig, Error> {
+    resolve_config_toml_from(toml_str, "the supplied config TOML")
+}
+
+/// [`resolve_config_toml`], naming `source` as where any unknown key was set.
+fn resolve_config_toml_from(toml_str: &str, source: &str) -> Result<AppConfig, Error> {
     let raw: toml::Value = toml::from_str(toml_str).map_err(|err| Error::ConfigError {
         detail: format!("config TOML is invalid: {err}"),
     })?;
@@ -380,12 +642,19 @@ pub fn resolve_config_toml(toml_str: &str) -> Result<AppConfig, Error> {
         .map_err(|err| Error::ConfigError {
             detail: format!("committed default config is invalid: {err}"),
         })?;
-    let config: RawConfig = merge_raw_defaults(defaults, raw)
-        .try_into()
-        .map_err(|err| Error::ConfigError {
+    let (config, unknown) =
+        deserialize_raw(merge_raw_defaults(defaults, raw)).map_err(|err| Error::ConfigError {
             detail: format!("config is invalid: {err}"),
         })?;
-    AppConfig::resolve(config)
+    let mut config = AppConfig::resolve(config)?;
+    config.load_warnings = unknown
+        .iter()
+        .map(|segments| ConfigWarning::UnknownKey {
+            path: render_key_path(segments),
+            source: source.to_string(),
+        })
+        .collect();
+    Ok(config)
 }
 
 /// Parse a TOML string with structural `OIDC_EXCHANGE__{section}__{key}`
@@ -401,7 +670,7 @@ pub fn parse_config(toml_str: &str) -> Result<AppConfig, Box<dyn std::error::Err
                 .separator(ENV_OVERRIDE_SEPARATOR)
                 .try_parsing(true),
         );
-    resolve_builder(builder)
+    resolve_builder(builder, Vec::new())
 }
 
 /// Read an explicit TOML file and resolve it through the same side-effect-free
@@ -422,7 +691,7 @@ pub fn check_config_file(path: impl AsRef<std::path::Path>) -> Result<AppConfig,
     let config_toml = std::fs::read_to_string(path).map_err(|err| Error::ConfigError {
         detail: format!("config check cannot read '{}': {err}", path.display()),
     })?;
-    resolve_config_toml(&config_toml)
+    resolve_config_toml_from(&config_toml, &format!("config file {}", path.display()))
 }
 
 /// Render a resolved config for `config check` without exposing secrets.
@@ -565,8 +834,16 @@ fn scan_placeholder_name(rest: &str) -> Option<(&str, usize)> {
 pub async fn build_service(config: &AppConfig) -> Result<AppService, Box<dyn std::error::Error>> {
     let role = config.server.role.as_str();
 
-    // Name every missing adapter the role needs before anything is built, so
-    // no store is opened or migrated by a process that cannot start.
+    // Report, once and through the normal logger, what the loader noticed:
+    // an overlay file that does not exist, keys no setting reads. Logged first
+    // so they sit next to an error they may explain.
+    for warning in &config.load_warnings {
+        tracing::warn!("{warning}");
+    }
+
+    // Name every missing adapter, or adapter table, the role needs before
+    // anything is built, so no store is opened or migrated, and no network
+    // call made, by a process that cannot start.
     check_required_adapters(config)?;
 
     // Build adapters (skip unused ones based on role)
@@ -1518,14 +1795,9 @@ fn stats_cache_ttl(config: &AppConfig) -> std::time::Duration {
 async fn build_dynamo_client(
     config: &AppConfig,
 ) -> Result<(aws_sdk_dynamodb::Client, String), Box<dyn std::error::Error>> {
-    let dynamo_cfg = config
-        .repository
-        .dynamodb
-        .as_ref()
-        .ok_or_else(|| Error::ConfigError {
-            detail: "repository.adapter is 'dynamodb' but [repository.dynamodb] section is missing"
-                .into(),
-        })?;
+    let dynamo_cfg = config.repository.dynamodb.as_ref().ok_or_else(|| {
+        adapter_section_missing("repository.adapter", "dynamodb", "repository.dynamodb")
+    })?;
 
     let mut aws_loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
 
@@ -1561,11 +1833,7 @@ async fn build_user_repository(
         }
         RepositoryAdapter::Postgres => {
             let pg_cfg = config.repository.postgres.as_ref().ok_or_else(|| {
-                Error::ConfigError {
-                    detail:
-                        "repository.adapter is 'postgres' but [repository.postgres] section is missing"
-                            .into(),
-                }
+                adapter_section_missing("repository.adapter", "postgres", "repository.postgres")
             })?;
             let pool = oidc_exchange_adapters::postgres::create_pool(
                 pg_cfg.url.as_ref(),
@@ -1581,15 +1849,9 @@ async fn build_user_repository(
             ))
         }
         RepositoryAdapter::Sqlite => {
-            let sq_cfg = config
-                .repository
-                .sqlite
-                .as_ref()
-                .ok_or_else(|| Error::ConfigError {
-                    detail:
-                        "repository.adapter is 'sqlite' but [repository.sqlite] section is missing"
-                            .into(),
-                })?;
+            let sq_cfg = config.repository.sqlite.as_ref().ok_or_else(|| {
+                adapter_section_missing("repository.adapter", "sqlite", "repository.sqlite")
+            })?;
             let pool = oidc_exchange_adapters::sqlite::create_pool(sq_cfg.path.as_ref()).await?;
             Ok(Box::new(
                 oidc_exchange_adapters::sqlite::SqliteRepository::new(
@@ -1631,11 +1893,11 @@ async fn build_session_repository(
         }
         SessionRepositoryAdapter::Postgres => {
             let pg_cfg = config.repository.postgres.as_ref().ok_or_else(|| {
-                Error::ConfigError {
-                    detail:
-                        "session_repository adapter is 'postgres' but [repository.postgres] section is missing"
-                            .into(),
-                }
+                adapter_section_missing(
+                    "session_repository.adapter",
+                    "postgres",
+                    "repository.postgres",
+                )
             })?;
             let pool = oidc_exchange_adapters::postgres::create_pool(
                 pg_cfg.url.as_ref(),
@@ -1652,11 +1914,7 @@ async fn build_session_repository(
         }
         SessionRepositoryAdapter::Sqlite => {
             let sq_cfg = config.repository.sqlite.as_ref().ok_or_else(|| {
-                Error::ConfigError {
-                    detail:
-                        "session_repository adapter is 'sqlite' but [repository.sqlite] section is missing"
-                            .into(),
-                }
+                adapter_section_missing("session_repository.adapter", "sqlite", "repository.sqlite")
             })?;
             let pool = oidc_exchange_adapters::sqlite::create_pool(sq_cfg.path.as_ref()).await?;
             Ok(Box::new(
@@ -1668,11 +1926,11 @@ async fn build_session_repository(
         }
         SessionRepositoryAdapter::Valkey => {
             let vk_cfg = config.session_repository.valkey.as_ref().ok_or_else(|| {
-                Error::ConfigError {
-                    detail:
-                        "session_repository adapter is 'valkey' but [session_repository.valkey] section is missing"
-                            .into(),
-                }
+                adapter_section_missing(
+                    "session_repository.adapter",
+                    "valkey",
+                    "session_repository.valkey",
+                )
             })?;
             let client = oidc_exchange_adapters::valkey::ValkeySessionRepository::new(
                 vk_cfg.url.as_ref(),
@@ -1687,11 +1945,11 @@ async fn build_session_repository(
         }
         SessionRepositoryAdapter::Lmdb => {
             let lm_cfg = config.session_repository.lmdb.as_ref().ok_or_else(|| {
-                Error::ConfigError {
-                    detail:
-                        "session_repository adapter is 'lmdb' but [session_repository.lmdb] section is missing"
-                            .into(),
-                }
+                adapter_section_missing(
+                    "session_repository.adapter",
+                    "lmdb",
+                    "session_repository.lmdb",
+                )
             })?;
             let repo = oidc_exchange_adapters::lmdb::LmdbSessionRepository::new(
                 lm_cfg.path.as_ref(),
@@ -1769,18 +2027,9 @@ fn build_signing_key_manager(
     };
     match adapter {
         KeyManagerAdapter::Local => {
-            let local_cfg =
-                config
-                    .key_manager
-                    .local
-                    .as_ref()
-                    .ok_or_else(|| {
-                        Error::ConfigError {
-                    detail:
-                        "key_manager.adapter is 'local' but [key_manager.local] section is missing"
-                            .into(),
-                }
-                    })?;
+            let local_cfg = config.key_manager.local.as_ref().ok_or_else(|| {
+                adapter_section_missing("key_manager.adapter", "local", "key_manager.local")
+            })?;
 
             let mgr = oidc_exchange_adapters::local_keys::LocalKeyManager::from_file(
                 local_cfg.private_key_path.as_ref(),
@@ -1790,14 +2039,9 @@ fn build_signing_key_manager(
             Ok(Box::new(mgr))
         }
         KeyManagerAdapter::Kms => {
-            let kms_cfg = config
-                .key_manager
-                .kms
-                .as_ref()
-                .ok_or_else(|| Error::ConfigError {
-                    detail: "key_manager.adapter is 'kms' but [key_manager.kms] section is missing"
-                        .into(),
-                })?;
+            let kms_cfg = config.key_manager.kms.as_ref().ok_or_else(|| {
+                adapter_section_missing("key_manager.adapter", "kms", "key_manager.kms")
+            })?;
 
             // Build KMS client synchronously using a blocking load.
             let sdk_config = futures::executor::block_on(
@@ -1853,9 +2097,7 @@ async fn build_audit_log(
                 .audit
                 .sqs
                 .as_ref()
-                .ok_or_else(|| Error::ConfigError {
-                    detail: "audit.adapter is 'sqs' but [audit.sqs] section is missing".into(),
-                })?;
+                .ok_or_else(|| adapter_section_missing("audit.adapter", "sqs", "audit.sqs"))?;
 
             let mut aws_loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
             if let Some(ref region) = sqs_cfg.region {
@@ -1881,15 +2123,9 @@ fn build_user_sync(config: &AppConfig) -> Result<Box<dyn UserSync>, Box<dyn std:
 
     match config.user_sync.adapter {
         Some(UserSyncAdapter::Webhook) => {
-            let wh_cfg = config
-                .user_sync
-                .webhook
-                .as_ref()
-                .ok_or_else(|| Error::ConfigError {
-                    detail:
-                        "user_sync.adapter is 'webhook' but [user_sync.webhook] section is missing"
-                            .into(),
-                })?;
+            let wh_cfg = config.user_sync.webhook.as_ref().ok_or_else(|| {
+                adapter_section_missing("user_sync.adapter", "webhook", "user_sync.webhook")
+            })?;
 
             let timeout = wh_cfg
                 .timeout
@@ -3047,12 +3283,176 @@ mod load_config_tests {
             let _guard = EnvVarGuard::set(&[("OIDC_EXCHANGE_ENV", "empty-env")]);
             let config = load_config_from_dir(dir_str(dir.path())).expect("load config");
             assert_eq!(config.server.host, "10.0.0.1");
+            assert!(
+                config.load_warnings.is_empty(),
+                "an overlay that exists, even empty, draws no warning: {:?}",
+                config.load_warnings
+            );
         }
 
-        // Overlay file that does not exist on disk at all.
+        // Overlay file that does not exist on disk at all: still not an error,
+        // but one warning names the variable's value and the file looked for.
         let _guard = EnvVarGuard::set(&[("OIDC_EXCHANGE_ENV", "does-not-exist")]);
         let config = load_config_from_dir(dir_str(dir.path())).expect("load config");
         assert_eq!(config.server.host, "10.0.0.1");
+        assert_eq!(
+            config.load_warnings,
+            vec![ConfigWarning::MissingOverlay {
+                env: "does-not-exist".to_string(),
+                path: dir.path().join("does-not-exist.toml").display().to_string(),
+            }]
+        );
+    }
+
+    /// Unknown keys are reported with their full path and the source that set
+    /// them, through every layering, and never with their value. Keys that a
+    /// map-typed section collects (provider names and settings, custom claims,
+    /// resource and client names), the `auth_method` alias, and environment
+    /// overrides of real keys are read, so they draw no warning.
+    #[test]
+    fn unknown_keys_are_warned_about_with_path_and_source() {
+        let _env_lock = lock_test_environment();
+        let _guard = EnvVarGuard::set(&[
+            ("OIDC_EXCHANGE__SERVER__PORT", "9090"),
+            ("OIDC_EXCHANGE__PROVIDERS__MY_IDP__CLIENT_SECRET", "s"),
+            ("OIDC_EXCHANGE__TOKEN__REFRESH_ROTATON", "true"),
+        ]);
+        let config = parse_config(
+            r#"
+                [server]
+                issuer = "https://auth.example.com"
+                hostname = "canary"
+
+                [token.custom_claims]
+                tenant = "acme"
+
+                [internal_api]
+                auth_method = "shared_secret"
+                shared_secret = "0123456789abcdef0123456789abcdef"
+
+                [providers.my_idp]
+                adapter = "oidc"
+                issuer = "https://idp.example.com"
+                client_id = "abc"
+                scopes = ["openid"]
+                anything_the_provider_reads = true
+
+                [[telemetry.exporters]]
+                name = "canary"
+            "#,
+        )
+        .expect("a config with unknown keys still loads");
+
+        let mut warnings: Vec<String> = config
+            .load_warnings
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        warnings.sort();
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("server.hostname ")
+                && warnings[0].ends_with("(set by the supplied config TOML)"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].starts_with("telemetry.exporters ")
+                && warnings[1].ends_with("(set by the supplied config TOML)"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[2].starts_with("token.refresh_rotaton ")
+                && warnings[2].ends_with(
+                    "(set by the OIDC_EXCHANGE__TOKEN__REFRESH_ROTATON environment variable)"
+                ),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().all(|w| !w.contains("canary")),
+            "{warnings:?}"
+        );
+    }
+
+    /// A table set partly by a file and partly by the environment names both.
+    #[test]
+    fn an_unknown_table_names_every_source_under_it() {
+        let _env_lock = lock_test_environment();
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_toml(
+            dir.path(),
+            "default",
+            "[repositories]\nadapter = \"sqlite\"\n",
+        );
+        let _guard = EnvVarGuard::set(&[("OIDC_EXCHANGE__REPOSITORIES__PATH", "x")]);
+
+        let config = load_config_from_dir(dir_str(dir.path())).expect("load config");
+
+        let default_path = dir.path().join("default.toml");
+        assert_eq!(
+            config.load_warnings,
+            vec![ConfigWarning::UnknownKey {
+                path: "repositories".to_string(),
+                source: format!(
+                    "config file {} and the OIDC_EXCHANGE__REPOSITORIES__PATH environment \
+                     variable",
+                    default_path.display()
+                ),
+            }]
+        );
+    }
+
+    /// Every committed config, `config/default.toml` and the examples, uses
+    /// only keys the service reads. A warning here is either a typo in the
+    /// file or a false positive in the unknown-key check.
+    #[test]
+    fn committed_configs_have_no_unknown_keys() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        for dir in ["config", "examples"] {
+            collect_config_files(&root.join(dir), &mut files);
+        }
+        assert!(
+            files.len() > 5,
+            "the walk must find the committed configs: {files:?}"
+        );
+        for file in files {
+            let text = fs::read_to_string(&file).expect("read committed config");
+            let raw: toml::Value = toml::from_str(&text).expect("committed config parses");
+            let defaults: toml::Value =
+                toml::from_str(include_str!("../../../config/default.toml")).expect("defaults");
+            let (_, unknown) = deserialize_raw(merge_raw_defaults(defaults, raw))
+                .unwrap_or_else(|err| panic!("{} deserializes: {err}", file.display()));
+            let unknown: Vec<String> = unknown.iter().map(|s| render_key_path(s)).collect();
+            assert!(
+                unknown.is_empty(),
+                "{} has keys no setting reads: {unknown:?}",
+                file.display()
+            );
+        }
+    }
+
+    /// The service configs under `dir`: every `*.toml` except package
+    /// manifests, skipping dependency and build folders.
+    fn collect_config_files(dir: &Path, files: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if !matches!(
+                    name.as_str(),
+                    "node_modules" | "target" | ".venv" | "cdk.out" | ".git"
+                ) {
+                    collect_config_files(&path, files);
+                }
+            } else if name.ends_with(".toml")
+                && !matches!(name.as_str(), "Cargo.toml" | "pyproject.toml")
+            {
+                files.push(path);
+            }
+        }
     }
 
     /// End-to-end reviewability case: all three layers (default TOML, env
@@ -3923,8 +4323,10 @@ mod load_config_tests {
     /// `operator_token` needs a key manager.
     #[test]
     fn required_adapters_follow_the_role() {
-        const STORE: &str = "[repository]\nadapter = \"sqlite\"\n";
-        const KEYS: &str = "[key_manager]\nadapter = \"local\"\n";
+        const STORE: &str =
+            "[repository]\nadapter = \"sqlite\"\n[repository.sqlite]\npath = \":memory:\"\n";
+        const KEYS: &str = "[key_manager]\nadapter = \"local\"\n[key_manager.local]\n\
+                            private_key_path = \"key.pem\"\nalgorithm = \"EdDSA\"\nkid = \"k1\"\n";
         let role = |role: &str| format!("[server]\nrole = \"{role}\"\n");
         let missing = |toml: String| {
             let config = resolve_config_toml(&toml).expect("the fixture resolves");

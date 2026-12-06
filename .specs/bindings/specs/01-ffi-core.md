@@ -27,7 +27,8 @@ a small interface and owns the tokio runtime, so a host without one can call it.
   the server binary runs at startup
   ([07-telemetry-and-audit.md](../../service/specs/07-telemetry-and-audit.md)) — after
   config resolution and before any adapter is built, so internal diagnostics (the 500 error
-  mapping's log line, the panic-boundary record, adapter warnings) reach the embedder's
+  mapping's log line, the panic-boundary record, adapter warnings, the configuration load
+  warnings `build_service` logs) reach the embedder's
   stdout under `RUST_LOG` control. The install is idempotent and host-respecting: an
   already-set global dispatcher is retained untouched.
 
@@ -90,7 +91,8 @@ the first `?`, marks `path_is_raw: false`, and runs `handle` on the owned runtim
 removed after one major release cycle.
 
 `FfiError.code` is `CONFIG_ERROR`, `IO_ERROR`, `RUNTIME_ERROR`, or `SERVICE_ERROR` at construction,
-and `BODY_ERROR` when a response body cannot be read.
+and `BODY_ERROR` when a response body cannot be read. `FfiError.message` is the underlying
+error's `Display` text, the message the server binary prints after `Error: `.
 
 ## Request flow
 

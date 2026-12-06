@@ -476,3 +476,23 @@ fn a_peer_address_does_not_turn_on_the_admin_lockout() {
         assert_eq!(status, 401);
     }
 }
+
+/// The bindings report a start-up error as its message, the same text the
+/// server binary prints after `Error: `, not the error value's `Debug` form.
+/// The adapter-table check runs before any store is opened, so this needs no
+/// DynamoDB.
+#[test]
+fn a_start_up_error_reaches_the_host_as_the_servers_message() {
+    let config = "[server]\nrole = \"admin\"\n[repository]\nadapter = \"dynamodb\"\n";
+    match OidcExchange::new(config) {
+        Err(err) => {
+            assert_eq!(err.code, "SERVICE_ERROR");
+            assert_eq!(
+                err.message,
+                "config error: repository.adapter is 'dynamodb' but [repository.dynamodb] \
+                 section is missing"
+            );
+        }
+        Ok(_) => panic!("a dynamodb store without its table must not construct"),
+    }
+}

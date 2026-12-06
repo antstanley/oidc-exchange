@@ -398,9 +398,14 @@ be network-isolated independently from one binary.
 ## Bootstrap (`main.rs` + `bootstrap.rs`)
 
 1. Handle the CLI surface and exit: `--version` prints the crate version; `config check`
-   layers configuration sources and runs the same resolve as step 2, prints a redacted summary,
-   and exits non-zero on any `ConfigError` without building adapters or binding a socket
-   ([06-configuration.md](06-configuration.md)).
+   layers configuration sources and runs the same resolve as step 2, prints the load warnings,
+   runs the required-adapter check `build_service` starts with
+   (`bootstrap::check_required_adapters`: every adapter the role needs is set and has its
+   table), prints a redacted summary, and exits non-zero on any `ConfigError` without building
+   adapters, opening a store, making a network call or binding a socket
+   ([06-configuration.md](06-configuration.md)). Any start-up error, here or in the steps below,
+   is printed on stderr as `Error: <message>`, the error's `Display` form, and the process exits
+   with status 1.
 2. `bootstrap::load_config` — layer `config/default.toml`, the
    `config/{OIDC_EXCHANGE_ENV}.toml` overlay if set, and `OIDC_EXCHANGE__{section}__{key}` env
    overrides, then run the shared resolve: fail-closed `${VAR}` placeholder resolution followed
@@ -408,7 +413,9 @@ be network-isolated independently from one binary.
    [06-configuration.md](06-configuration.md)).
 3. `telemetry::init_telemetry` — install the tracing subscriber first so all later spans are
    captured ([07-telemetry-and-audit.md](07-telemetry-and-audit.md)).
-4. `bootstrap::build_service` — construct adapters by role and assemble `AppService`.
+4. `bootstrap::build_service` — log each configuration load warning once through the
+   subscriber installed in step 3, run `check_required_adapters`, then construct adapters by role
+   and assemble `AppService`.
    When `server.role` is `exchange` or `all` and both `oauth21.enabled = true` and `oauth21.cimd.enabled = true`, `build_service` constructs `CimdClientResolver` from the validated `config.oauth21.cimd` and composes it after the static `[oauth21.clients.*]` resolver in `CompositeClientResolver`, suppressing the empty-static-clients startup warning because dynamic CIMD resolution is active. When `oauth21.cimd.enabled = false` or under `role = "admin"`, no CIMD HTTP client or cache is constructed. The same bootstrap path backs hyper, Lambda, and FFI runtimes.
 5. `bootstrap::build_router` — build the axum router for the role with middleware and state.
 6. Detect runtime: `AWS_LAMBDA_RUNTIME_API` present → the router is served through
