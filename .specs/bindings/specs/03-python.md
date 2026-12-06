@@ -57,18 +57,38 @@ empty path counts as `/`. Invalid config raises `RuntimeError` at construction.
 - **ASGI (`_asgi.py`, `make_asgi_app`)** — forwards `scope["raw_path"]` when the server supplies it,
   and otherwise `scope["path"]` with `path_is_raw=False`. It keeps `scope["query_string"]` separate
   and passes `scope["headers"]` as ordered pairs. It collects the body up to
-  `limits()["max_body_bytes"]` and answers `413` as soon as a chunk would pass the limit.
+  `limits()["max_body_bytes"]` and answers `413` as soon as a chunk would pass the limit. A chunked
+  request reaches it as several `http.request` messages, which it adds up the same way.
 - **WSGI (`_wsgi.py`, `make_wsgi_app`)** — takes the raw path from `RAW_URI` or `REQUEST_URI`, and
   otherwise passes the decoded `PATH_INFO` with `path_is_raw=False`. A `CONTENT_LENGTH` that is
   negative or not a number is answered with `400`, and one above the limit with `413`, before the
   body is read. The body is read in 64 KiB chunks. PEP 3333 lets `CONTENT_LENGTH` and
   `CONTENT_TYPE` be empty, and servers built on `wsgiref` (Django's `runserver` among them) set
   `CONTENT_LENGTH` to `""` for a request with no body. An empty value is treated as absent: the
-  body is empty and no `content-length` or `content-type` header is forwarded. Standard WSGI merges
-  repeated headers; a server that keeps them can pass ordered pairs in
-  `environ["oidc_exchange.headers"]`.
+  body is empty and no `content-length` or `content-type` header is forwarded. With no length, what
+  the app does depends on the server:
+  - A server that sets `wsgi.input_terminated` (gunicorn, and Werkzeug's development server for a
+    chunked request) has removed the chunked framing and ends the stream where the body ends. The
+    app reads to the end of the stream, but never more than one byte past the limit, and answers
+    `413` if it gets that byte. It forwards the body with a `content-length` giving its length
+    (none when the body is empty), and removes `chunked` from any `transfer-encoding`, as RFC 9112
+    §7.1.3 does for a decoded message.
+  - A server that does not (wsgiref, and Django's `runserver`, which is built on it) passes the
+    connection's stream through, and reading it to the end could wait forever on a connection the
+    client keeps open. A request that declares a `transfer-encoding` gets `411 Length Required`,
+    and the stream is not read. A request without one has no body (RFC 9112 §6.3) and is handled
+    with an empty one.
 
-Neither adapter builds a URI, strips a prefix, or collapses a header. The binding passes no peer
+  A server that buffers a chunked body and sets `CONTENT_LENGTH` itself, such as waitress, takes
+  the ordinary path. A request that reaches the app with both a `CONTENT_LENGTH` and a
+  `transfer-encoding` is framed two ways (RFC 9112 §6.3) and is answered with `400` before the body
+  is read. gunicorn refuses such a request itself and waitress passes only the length of the body
+  it de-chunked, so this applies to servers that pass both on: Werkzeug's development server,
+  wsgiref and Django's `runserver`. Standard WSGI merges repeated headers; a server that keeps them can pass
+  ordered pairs in `environ["oidc_exchange.headers"]`.
+
+Neither adapter builds a URI, strips a prefix, or collapses a header; the WSGI app changes only the
+framing headers of a body it read to the end of the stream, as above. The binding passes no peer
 address to the FFI core, so the per-address rate limits do not apply, and the service never trusts
 `X-Forwarded-For`.
 
@@ -85,8 +105,10 @@ built in a `manylinux_2_28` container; platforms: `manylinux_2_28_{x86_64,aarch6
 `tests/` (pytest + pytest-asyncio): construct with a local key + SQLite config; exercise the
 health/keys/discovery endpoints, 404, async handling, invalid request dicts, and the release of the
 GIL during a request. `test_asgi.py` (with `httpx`) and `test_wsgi.py` (with `werkzeug`) cover the
-adapters, including bodies at and just above the limit, bad and empty `CONTENT_LENGTH` values, and
-the WSGI app served by `wsgiref.simple_server`.
+adapters, including bodies at and just above the limit, bad and empty `CONTENT_LENGTH` values,
+bodies with no length on terminated and unterminated input, a length beside a
+`transfer-encoding`, and a chunked request sent over a
+socket to the WSGI app served by Werkzeug's server and by `wsgiref.simple_server`.
 
 ## Assumptions and open questions
 
