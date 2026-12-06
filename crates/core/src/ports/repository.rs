@@ -66,8 +66,10 @@ pub trait UserRepository: Send + Sync {
     /// Do one bounded step of a recount of the per-status user counts, and
     /// say whether the recount is complete. The caller repeats the call
     /// until it is. Once it is, the counts match the users' statuses, also
-    /// when users were created and changed status while it ran, and the
-    /// next call starts a new recount.
+    /// when users were created and changed status while it ran. A later
+    /// call starts a new recount; a store may answer `complete` without
+    /// starting one for a short time after one completed, so that a last
+    /// call sent twice does not start the work again.
     ///
     /// A step that fails leaves the counts consistent with the work done so
     /// far, so the call can simply be repeated.

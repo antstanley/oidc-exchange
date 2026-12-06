@@ -423,8 +423,10 @@ seconds at most and returns:
 ```
 
 Call it again until `state` is `"complete"`. The counts are then right; until then
-`GET /internal/stats` shows partial counts with `"recount": "running"`. A call after a complete
-recount starts a new one.
+`GET /internal/stats` shows partial counts with `"recount": "running"`: a recount starts from
+zero, so don't start one that you won't finish. A call in the first minute after a recount
+completed answers `"complete"` and does nothing, so that a last call sent twice is harmless. A call
+after that starts a new recount.
 
 ```sh
 while true; do
@@ -441,6 +443,16 @@ Run it once after upgrading a DynamoDB table that holds users from before 0.3.0,
 status changes during a recount are counted correctly. You don't need to stop and restart a
 recount either: if a call fails or is interrupted, call again and it carries on. Calls from more
 than one client at once share the same recount.
+
+Upgrade every instance before the first recount, and don't roll back to an older version after
+it. An instance from before this route existed doesn't know about the recount: the users it
+creates while one runs can be counted twice, and each user it updates afterwards is counted
+wrongly at their next status change. Nothing else is affected, and another recount, run once
+every instance is current, corrects the counts.
+
+A step can take a little longer than ten seconds, because it finishes the page it is on. Keep
+`server.request_timeout` (default `30s`) and the timeout of any gateway in front of the admin
+listener above that.
 
 A `409` means that another recount started while the step ran, or that the step collided with
 other writes too often. Call again.

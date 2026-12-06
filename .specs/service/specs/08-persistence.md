@@ -360,14 +360,21 @@ exactly the number of users with that status whose `counted_in` is `E`. Every wr
   statuses, conditioned on `epoch = E`.
 
 **Recount (`recount_users`, `POST /internal/stats/recount`).** Each call is one step. It resumes the
-running recount (the counter's `recount = running`) or starts one, then reads strongly consistent
+running recount (the counter's `recount = running`) or starts one. The caller cannot say which it
+means, so a step that finds a recount completed less than a minute ago (`recount_completed_at`,
+`RecountTuning::restart_after`) does neither and answers `complete`: otherwise a last call sent
+twice, or the next call of a second client stepping the same recount, would set the counts to zero
+for a recount that no one may finish. The step then reads strongly consistent
 `Scan` pages from `recount_cursor` (the encoded `LastEvaluatedKey` of the last page done), counts
 the users on the page whose `counted_in` is not `E`, and moves `recount_cursor` past the page with
 an `UpdateItem` conditioned on `epoch = E`, `recount = running` and the cursor it started from. A
 user whose condition fails in a recount transaction is read again (`GetItem`) and dropped if a
 writer counted them meanwhile, or kept with the status read; a `TransactionConflict` or throttling
 is retried after a backoff, at most `RECOUNT_MAX_ATTEMPTS` (8) times, then the step fails with
-`Error::Conflict`. After each transaction the step pauses 100 ms, so that sign-ups and status
+`Error::Conflict`. The step's plain `UpdateItem`s of the counter item (the start, and each move of
+the cursor) are refused with `TransactionConflictException` while a sign-up or status change is
+writing that item in its transaction; the SDK does not retry that, so the step does, within the
+same limit. After each transaction the step pauses 100 ms, so that sign-ups and status
 changes, which write the same counter item, are not refused while it runs. After about ten
 seconds a step returns `running` at the end of its page; the step that reads the last page sets
 `recount = complete` and `recount_completed_at` and removes `recount_cursor`. A step whose move of
@@ -389,6 +396,14 @@ the read), plus about 2 WCU for each 1 KB of each user's `PROFILE` item and 2 WC
 for each transaction of up to 99 users. A step that fails, or a recount that is started again, does
 not count anyone twice. It needs only `Scan`, `GetItem`, `UpdateItem` and the item actions of
 `TransactWriteItems`.
+
+Instances from before counting epochs must not write to a table once it has been recounted. Their
+writes carry no condition on `epoch` or `counted_in`: a sign-up adds to the counter without
+`counted_in`, so a running recount counts that user again, and an update replaces the whole
+`PROFILE` item and so drops `counted_in`, after which the user's next status change is counted as
+that of a user not yet counted. Neither breaks anything but the counts, and another recount, run
+once only current instances write, corrects them. Until the first recount there is no difference:
+no item has `epoch` or `counted_in`, and both versions write the same items.
 
 ## PostgreSQL (`adapters/postgres`)
 

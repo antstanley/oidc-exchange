@@ -69,7 +69,7 @@ pub enum UserCountsRecount {
 pub enum UserRecountState {
     /// More steps are needed. The counts are partial until the last one.
     Running,
-    /// The counts match the users. The next call starts a new recount.
+    /// The counts match the users. A later call starts a new recount.
     Complete,
 }
 

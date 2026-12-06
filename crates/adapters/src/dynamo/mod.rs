@@ -204,6 +204,9 @@ const RECOUNT_STATE_ATTR: &str = "recount";
 /// Absent while the recount has not finished its first page.
 const RECOUNT_CURSOR_ATTR: &str = "recount_cursor";
 
+/// Attribute of the counter item that holds when its last recount completed.
+const RECOUNT_COMPLETED_AT_ATTR: &str = "recount_completed_at";
+
 const RECOUNT_RUNNING: &str = "running";
 const RECOUNT_COMPLETE: &str = "complete";
 
@@ -236,12 +239,20 @@ struct RecountTuning {
     /// changes, which write the same counter item, are not refused one
     /// `TransactionConflict` after another while a recount runs.
     batch_pause: Duration,
+    /// For this long after a recount completes, a step answers `complete`
+    /// instead of starting a new one. A caller cannot say whether it means to
+    /// carry on or to start, so without this a last call sent twice (its
+    /// answer was lost), or the next call of a second client that was
+    /// stepping the same recount, would set the counts to zero and start
+    /// again, and a caller that then stops leaves them partial.
+    restart_after: Duration,
 }
 
 const DEFAULT_RECOUNT_TUNING: RecountTuning = RecountTuning {
     scan_limit: 500,
     step_budget: Duration::from_secs(10),
     batch_pause: Duration::from_millis(100),
+    restart_after: Duration::from_secs(60),
 };
 
 /// A counting epoch of the user counters.
@@ -2125,6 +2136,39 @@ impl DynamoRepository {
         }))
     }
 
+    /// Send a conditional `UpdateItem` of the counter item for a recount.
+    /// `true` if it was written, `false` if its condition failed.
+    ///
+    /// DynamoDB refuses a plain write of an item that a transaction is
+    /// writing at that moment (`TransactionConflictException`), and every
+    /// sign-up and status change writes the counter item in a transaction.
+    /// The SDK does not send such a write again, so this does, after a
+    /// backoff, at most [`RECOUNT_MAX_ATTEMPTS`] times. Nothing was written
+    /// by a refused attempt.
+    async fn update_counter(
+        &self,
+        update: aws_sdk_dynamodb::operation::update_item::builders::UpdateItemFluentBuilder,
+    ) -> Result<bool> {
+        for attempt in 1..=RECOUNT_MAX_ATTEMPTS {
+            let Err(err) = update.clone().send().await else {
+                return Ok(true);
+            };
+            match err.as_service_error() {
+                Some(UpdateItemError::ConditionalCheckFailedException(_)) => return Ok(false),
+                Some(UpdateItemError::TransactionConflictException(_)) => {
+                    Self::oauth21_backoff(attempt + 1).await;
+                }
+                _ => return Err(Self::store_err(err)),
+            }
+        }
+        Err(Error::Conflict {
+            detail: format!(
+                "a recount's write of the user counter collided with other writes \
+                 {RECOUNT_MAX_ATTEMPTS} times; the counts hold the work done so far, so call again"
+            ),
+        })
+    }
+
     /// The epoch and position of the recount that the next step works on:
     /// the running one, or else a new one, started here.
     ///
@@ -2133,23 +2177,39 @@ impl DynamoRepository {
     /// invariant of [`CountEpoch`]: no user is counted in a fresh epoch. It is
     /// conditioned on the counter being as read, so that two steps that start
     /// at once start one recount, and both then work on it.
-    async fn begin_or_resume_recount(&self) -> Result<(CountEpoch, Option<String>)> {
+    ///
+    /// `None` when a recount completed less than
+    /// [`RecountTuning::restart_after`] ago: there is nothing to do, and the
+    /// step answers `complete` (see there for why).
+    async fn begin_or_resume_recount(&self) -> Result<Option<(CountEpoch, Option<String>)>> {
         for _ in 0..RECOUNT_START_ATTEMPTS {
             let item = self.read_counter_item().await?;
             let current = CountEpoch::of(item.as_ref(), COUNTER_EPOCH_ATTR);
-            let running = item
-                .as_ref()
-                .and_then(|item| item.get(RECOUNT_STATE_ATTR))
-                .and_then(|state| state.as_s().ok())
-                .is_some_and(|state| state == RECOUNT_RUNNING);
-            if running && current.0.is_some() {
+            let text = |attr: &str| {
+                item.as_ref()
+                    .and_then(|item| item.get(attr))
+                    .and_then(|value| value.as_s().ok())
+            };
+            let state = text(RECOUNT_STATE_ATTR).map(String::as_str);
+            if state == Some(RECOUNT_RUNNING) && current.0.is_some() {
                 self.remember_counter_epoch(&current);
-                let cursor = item
-                    .as_ref()
-                    .and_then(|item| item.get(RECOUNT_CURSOR_ATTR))
-                    .and_then(|cursor| cursor.as_s().ok())
-                    .cloned();
-                return Ok((current, cursor));
+                return Ok(Some((current, text(RECOUNT_CURSOR_ATTR).cloned())));
+            }
+            if state == Some(RECOUNT_COMPLETE) && current.0.is_some() {
+                let completed_just_now = text(RECOUNT_COMPLETED_AT_ATTR)
+                    .and_then(|completed_at| {
+                        oidc_exchange_core::time::parse_rfc3339(completed_at).ok()
+                    })
+                    .is_some_and(|completed_at| {
+                        // Either way round: another instance's clock may be
+                        // a little ahead of this one's.
+                        Timestamp::now().duration_since(completed_at).unsigned_abs()
+                            < self.recount_tuning.restart_after
+                    });
+                if completed_just_now {
+                    self.remember_counter_epoch(&current);
+                    return Ok(None);
+                }
             }
 
             let fresh = CountEpoch::fresh();
@@ -2163,7 +2223,7 @@ impl DynamoRepository {
                 .update_expression(
                     "SET #epoch = :fresh, #active = :zero, #suspended = :zero, \
                      #deleted = :zero, #recount = :running, recount_started_at = :now \
-                     REMOVE #cursor, recount_completed_at",
+                     REMOVE #cursor, #completed_at",
                 )
                 .condition_expression(format!(
                     "{as_read} AND (attribute_not_exists(#recount) OR #recount <> :running)"
@@ -2174,6 +2234,7 @@ impl DynamoRepository {
                 .expression_attribute_names("#deleted", "deleted")
                 .expression_attribute_names("#recount", RECOUNT_STATE_ATTR)
                 .expression_attribute_names("#cursor", RECOUNT_CURSOR_ATTR)
+                .expression_attribute_names("#completed_at", RECOUNT_COMPLETED_AT_ATTR)
                 .expression_attribute_values(
                     ":fresh",
                     fresh.0.clone().expect("a fresh epoch has a value"),
@@ -2190,24 +2251,12 @@ impl DynamoRepository {
             if let Some(as_read_value) = as_read_value {
                 start = start.expression_attribute_values(":as_read", as_read_value);
             }
-            match start.send().await {
-                Ok(_) => {
-                    self.remember_counter_epoch(&fresh);
-                    tracing::info!("user recount started a new counting epoch");
-                    return Ok((fresh, None));
-                }
-                Err(err) => {
-                    let lost = matches!(
-                        err.as_service_error(),
-                        Some(UpdateItemError::ConditionalCheckFailedException(_))
-                    );
-                    if !lost {
-                        return Err(Self::store_err(err));
-                    }
-                    // Another step started a recount, or a writer created
-                    // the counter item: read it again.
-                }
+            if self.update_counter(start).await? {
+                self.remember_counter_epoch(&fresh);
+                tracing::info!("user recount started a new counting epoch");
+                return Ok(Some((fresh, None)));
             }
+            // Another step started a recount: read the counter again.
         }
         Err(Error::Conflict {
             detail: "the user counter kept changing while a recount tried to start".to_string(),
@@ -2400,9 +2449,8 @@ impl DynamoRepository {
                 .update_expression("SET #cursor = :to")
                 .expression_attribute_values(":to", AttributeValue::S(to.to_string())),
             None => advance
-                .update_expression(
-                    "SET #recount = :complete, recount_completed_at = :now REMOVE #cursor",
-                )
+                .update_expression("SET #recount = :complete, #completed_at = :now REMOVE #cursor")
+                .expression_attribute_names("#completed_at", RECOUNT_COMPLETED_AT_ATTR)
                 .expression_attribute_values(
                     ":complete",
                     AttributeValue::S(RECOUNT_COMPLETE.to_string()),
@@ -2412,18 +2460,12 @@ impl DynamoRepository {
                     AttributeValue::S(Timestamp::now().to_rfc3339()),
                 ),
         };
-        match advance.send().await {
-            Ok(_) => Ok(match to {
+        match self.update_counter(advance).await? {
+            true => Ok(match to {
                 Some(to) => RecountPosition::At(Some(to.to_string())),
                 None => RecountPosition::Complete,
             }),
-            Err(err) => {
-                if !matches!(
-                    err.as_service_error(),
-                    Some(UpdateItemError::ConditionalCheckFailedException(_))
-                ) {
-                    return Err(Self::store_err(err));
-                }
+            false => {
                 let item = self.read_counter_item().await?;
                 if CountEpoch::of(item.as_ref(), COUNTER_EPOCH_ATTR) != *epoch {
                     return Err(Error::Conflict {
@@ -2954,11 +2996,18 @@ impl UserRepository for DynamoRepository {
     /// position and the epoch, and each user is counted by one conditional
     /// write. A step that fails leaves everything consistent, so it can be
     /// called again. Calling it after the recount is complete starts a new
-    /// one.
+    /// one, except in the first minute after it completed, when the call
+    /// answers `complete` and does nothing ([`RecountTuning::restart_after`]).
     #[instrument(skip(self))]
     async fn recount_users(&self) -> Result<UserRecount> {
         let deadline = Instant::now() + self.recount_tuning.step_budget;
-        let (epoch, mut cursor) = self.begin_or_resume_recount().await?;
+        let Some((epoch, mut cursor)) = self.begin_or_resume_recount().await? else {
+            return Ok(UserRecount {
+                state: UserRecountState::Complete,
+                examined: 0,
+                counted: 0,
+            });
+        };
         let mut examined: u64 = 0;
         let mut counted: u64 = 0;
         loop {
@@ -7427,6 +7476,7 @@ mod tests {
         scan_limit: 7,
         step_budget: Duration::ZERO,
         batch_pause: Duration::ZERO,
+        restart_after: Duration::ZERO,
     };
 
     fn status_patch(status: UserStatus) -> UserPatch {
@@ -11816,6 +11866,134 @@ mod tests {
             })
             .await;
         assert!(created.is_ok(), "{created:?}");
+    }
+
+    /// The answer to a `GetItem` of a counter item in epoch `epoch-1` whose
+    /// recount is in `state`.
+    fn recount_counter(state: &str, completed_at: Option<Timestamp>) -> wiremock::ResponseTemplate {
+        let mut item = serde_json::json!({
+            "pk": { "S": STATS_COUNTER_PK },
+            "sk": { "S": STATS_COUNTER_SK },
+            "epoch": { "S": "epoch-1" },
+            "recount": { "S": state },
+        });
+        if let Some(completed_at) = completed_at {
+            item[RECOUNT_COMPLETED_AT_ATTR] = serde_json::json!({ "S": completed_at.to_rfc3339() });
+        }
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({ "Item": item }))
+    }
+
+    /// A recount moves its position with a plain `UpdateItem` of the counter
+    /// item, which DynamoDB refuses while a sign-up's transaction is writing
+    /// that item. The SDK does not send it again, so the step does, instead
+    /// of failing on a table that is busy.
+    #[tokio::test]
+    async fn a_recount_whose_counter_write_collides_with_a_sign_up_sends_it_again() {
+        use wiremock::{MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        calls("GetItem")
+            .respond_with(recount_counter(RECOUNT_RUNNING, None))
+            .mount(&server)
+            .await;
+        // The last page of the table, with no users on it.
+        calls("Scan")
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "Items": [],
+                "Count": 0,
+                "ScannedCount": 0,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        calls("UpdateItem")
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "__type": "com.amazonaws.dynamodb.v20120810#TransactionConflictException",
+                "message": "Transaction is ongoing for the item",
+            })))
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        calls("UpdateItem")
+            .and(wiremock::matchers::body_string_contains(RECOUNT_COMPLETE))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let step = repo_at(&server).recount_users().await;
+        assert!(
+            matches!(&step, Ok(step) if step.state == UserRecountState::Complete),
+            "{step:?}"
+        );
+    }
+
+    /// A caller cannot say whether it means to carry on a recount or to start
+    /// one. So a step that arrives just after a recount completed (the last
+    /// call sent twice, or a second client stepping the same recount) answers
+    /// `complete` and leaves the counts alone, instead of setting them to
+    /// zero for a new recount that no one may finish. Later, it starts one.
+    #[tokio::test]
+    async fn a_step_just_after_a_recount_completed_starts_no_new_one() {
+        use wiremock::{MockServer, ResponseTemplate};
+
+        for (completed_ago, starts_one) in [
+            (SignedDuration::from_secs(5), false),
+            // The clock of the instance that completed it is a little ahead.
+            (SignedDuration::from_secs(-5), false),
+            (SignedDuration::from_secs(120), true),
+        ] {
+            let server = MockServer::start().await;
+            calls("GetItem")
+                .respond_with(recount_counter(
+                    RECOUNT_COMPLETE,
+                    Some(Timestamp::now() - completed_ago),
+                ))
+                .mount(&server)
+                .await;
+            let writes = u64::from(starts_one);
+            // The start of a new epoch, with every bucket at zero.
+            calls("UpdateItem")
+                .and(wiremock::matchers::body_string_contains(":zero"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+                .expect(writes)
+                .mount(&server)
+                .await;
+            calls("Scan")
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "Items": [],
+                    "Count": 0,
+                    "ScannedCount": 0,
+                    "LastEvaluatedKey": {
+                        "pk": { "S": "SESSION#a" },
+                        "sk": { "S": "SESSION" },
+                    },
+                })))
+                .expect(writes)
+                .mount(&server)
+                .await;
+            // The move of the position past that page.
+            calls("UpdateItem")
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+                .expect(writes)
+                .mount(&server)
+                .await;
+
+            let mut repo = repo_at(&server);
+            repo.recount_tuning.step_budget = Duration::ZERO;
+            let step = repo.recount_users().await.expect("a step");
+            let expected = if starts_one {
+                UserRecountState::Running
+            } else {
+                UserRecountState::Complete
+            };
+            assert_eq!(
+                (step.state, step.examined, step.counted),
+                (expected, 0, 0),
+                "completed {completed_ago:?} ago"
+            );
+        }
     }
 
     /// A status change that collides with another write to the user or the

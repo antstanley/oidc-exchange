@@ -265,7 +265,7 @@
     },
     "UserRecount": {
       "type": "object",
-      "description": "One step of a recount of the user counts. Call again until state is complete; the counts are partial until then. The next call after that starts a new recount.",
+      "description": "One step of a recount of the user counts. Call again until state is complete; the counts are partial until then. A call in the first minute after a recount completed does nothing and answers complete; a later one starts a new recount.",
       "additionalProperties": false,
       "required": ["state", "examined", "counted"],
       "properties": {
