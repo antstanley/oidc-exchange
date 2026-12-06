@@ -2018,3 +2018,48 @@ async fn an_oversized_json_body_keeps_the_body_limit_413() {
     .await;
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+/// Authentication is decided before the body is read: a request without a
+/// valid operator credential gets the `401`, whatever its body, so the body
+/// refusal tells an unauthenticated caller nothing about a route's schema.
+#[tokio::test]
+async fn an_unusable_body_without_a_credential_is_still_the_401() {
+    let app = build_admin_plane();
+    for (method, uri) in [
+        ("POST", "/internal/users"),
+        ("PATCH", "/internal/users/usr_x"),
+        ("PUT", "/internal/users/usr_x/claims"),
+        ("PATCH", "/internal/users/usr_x/claims"),
+        ("PATCH", "/internal/users/usr_x/sessions/ses_x/scopes"),
+    ] {
+        for authorization in [None, Some("Bearer wrong-secret")] {
+            for (content_type, body) in [
+                (Some("application/json"), "{bogus"),
+                (Some("application/json"), r#"{"bogus":1}"#),
+                (None, "{}"),
+                (Some("text/plain"), "{}"),
+            ] {
+                let what = format!("{method} {uri} {authorization:?} {content_type:?} {body}");
+                let mut builder = Request::builder().method(method).uri(uri);
+                if let Some(authorization) = authorization {
+                    builder = builder.header("authorization", authorization);
+                }
+                if let Some(content_type) = content_type {
+                    builder = builder.header("content-type", content_type);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(builder.body(Body::from(body)).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{what}");
+                let body = body_to_json(response.into_body()).await;
+                assert_ne!(body["error"], "invalid_request", "{what}");
+                assert!(
+                    !body.to_string().contains("malformed request body"),
+                    "{what}: {body}"
+                );
+            }
+        }
+    }
+}

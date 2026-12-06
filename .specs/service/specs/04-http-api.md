@@ -90,6 +90,14 @@ Middleware stack). `/token` reads its form through its own extractor, which answ
 `400 invalid_request` for a form it cannot read; `/revoke` still uses axum's `Form`, so a missing `token` is a plain-text
 `422` and a wrong `Content-Type` a plain-text `415`.
 
+The operator-auth layer runs before any handler's extractors, so a request without a valid
+credential is `401` whatever its body. `JsonBody<T>` covers the body only. The other extractors
+on these routes still answer in axum's plain text: a path parameter whose percent-encoding is
+not valid UTF-8 (`/internal/users/%ff`) is `400` `Invalid URL: …` on every `{id}`, `{sessionId}`
+and `{txId}` route, decided before the body is read, and a `limit` on `GET /internal/users` that
+does not parse as an unsigned 32-bit integer is `400` `Failed to deserialize query string: …`.
+`DELETE /internal/users/{id}/sessions` maps its own query refusal to `400 invalid_request`.
+
 ### POST /nonce
 
 Takes no body and returns `{"nonce": "<base64url>", "expires_in": <seconds>}`. The nonce

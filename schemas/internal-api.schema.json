@@ -255,7 +255,7 @@
     },
     "ErrorResponse": {
       "type": "object",
-      "description": "The stable OAuth-style error envelope of every error response the operations list. A request body an operation cannot use (no Content-Type: application/json, not JSON, or not the operation's body schema) is 400 (invalid_request), refused before anything is looked up or changed. Two answers do not carry the envelope: 413 for a body over server.max_request_body_bytes, and 408 when a request times out.",
+      "description": "The stable OAuth-style error envelope of every error response the operations list. A request body an operation cannot use (no Content-Type: application/json, not JSON, or not the operation's body schema) is 400 (invalid_request), refused before anything is looked up or changed. Three answers do not carry the envelope and are plain text: 413 for a body over server.max_request_body_bytes, 408 when a request times out, and 400 for a path parameter whose percent-encoding is not valid UTF-8 or a listUsersPage limit that does not parse as an unsigned 32-bit integer.",
       "required": ["error"],
       "properties": {
         "error": { "type": "string" },
