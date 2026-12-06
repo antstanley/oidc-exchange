@@ -9,6 +9,8 @@ if TYPE_CHECKING:
     from oidc_exchange import OidcExchange
 
 READ_CHUNK_BYTES = 64 * 1024
+# The largest length the native layer can read (a u64); it answers 400 to anything above.
+_MAX_LENGTH = 2**64 - 1
 WSGIEnvironment = dict[str, Any]
 StartResponse = Callable[[str, list[tuple[str, str]]], object]
 WSGIApp = Callable[[WSGIEnvironment, StartResponse], Iterable[bytes]]
@@ -53,12 +55,17 @@ def _ascii_digits(raw: object) -> int:
     """Read a length as RFC 9110 8.6 defines it: one or more ASCII digits and nothing else.
 
     int() would also take a sign, surrounding whitespace, underscores and non-ASCII digits; the
-    native layer refuses all of them, so the body must not be read on the strength of one.
+    native layer refuses all of them, so the body must not be read on the strength of one. It
+    also refuses a number that does not fit 64 bits, as the standalone server does, so that one
+    is a bad length here too rather than a body over the limit.
     """
     text = str(raw)
     if not (text.isascii() and text.isdigit()):
         raise ValueError("CONTENT_LENGTH is not a run of ASCII digits")
-    return int(text)
+    value = int(text)
+    if value > _MAX_LENGTH:
+        raise ValueError("CONTENT_LENGTH does not fit 64 bits")
+    return value
 
 
 def _wire_path(environ: WSGIEnvironment) -> tuple[bytes, bool]:

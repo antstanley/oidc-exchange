@@ -148,6 +148,74 @@ def test_wsgi_refuses_a_content_length_that_is_not_ascii_digits_without_reading(
     assert recorder.request == {}
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"wsgi.input_terminated": True},
+        {"wsgi.input_terminated": False},
+        {"HTTP_TRANSFER_ENCODING": "chunked"},
+        {"HTTP_TRANSFER_ENCODING": "chunked", "wsgi.input_terminated": True},
+        {"HTTP_TRANSFER_ENCODING": "chunked", "wsgi.input_terminated": False},
+    ],
+)
+@pytest.mark.parametrize("length", ["+16", " 16", "1_6", "١٦", str(2**64)])
+def test_wsgi_refuses_a_bad_content_length_however_the_body_is_framed(length, extra):
+    """A bad length is never taken for a missing one.
+
+    Without a length the app reads a terminated stream to its end, or answers 411 to a coded body
+    that has no end. A length it refuses must reach neither branch: the answer is 400 and the
+    stream is left alone.
+    """
+    from oidc_exchange._wsgi import make_wsgi_app
+
+    recorder = _Recorder()
+    app = make_wsgi_app(cast(OidcExchange, recorder))
+    stream = io.BytesIO(b"grant_type=bogus")
+    status, body = _call(
+        app,
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/token",
+            "CONTENT_LENGTH": length,
+            "wsgi.input": stream,
+            **extra,
+        },
+    )
+    assert (status, body) == (400, b"")
+    assert stream.tell() == 0
+    assert recorder.request == {}
+
+
+@pytest.mark.parametrize(
+    ("length", "expected"),
+    [
+        (str(2**64 - 1), 413),  # the largest length the native layer reads: over the limit
+        (str(2**64), 400),  # one more does not fit 64 bits: not a length at all
+        ("9" * 26, 400),
+        ("9" * 5000, 400),  # longer than int() will convert
+    ],
+)
+def test_wsgi_refuses_a_content_length_that_does_not_fit_64_bits(length, expected):
+    """The native layer and the standalone server answer 400 above 64 bits, so the app does too."""
+    from oidc_exchange._wsgi import make_wsgi_app
+
+    recorder = _Recorder()
+    app = make_wsgi_app(cast(OidcExchange, recorder))
+    stream = io.BytesIO(b"grant_type=bogus")
+    status, body = _call(
+        app,
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/token",
+            "CONTENT_LENGTH": length,
+            "wsgi.input": stream,
+        },
+    )
+    assert (status, body) == (expected, b"")
+    assert stream.tell() == 0
+    assert recorder.request == {}
+
+
 @pytest.mark.parametrize("length", ["16", "016", "0000000016"])
 def test_wsgi_accepts_a_content_length_of_ascii_digits(test_config, length):
     """Leading zeros are still digits: the form reaches the token endpoint."""
