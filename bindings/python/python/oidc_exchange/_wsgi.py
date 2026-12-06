@@ -59,10 +59,13 @@ def _headers(environ: WSGIEnvironment) -> list[tuple[str, str]]:
         for key, value in environ.items()
         if key.startswith("HTTP_")
     ]
-    if "CONTENT_TYPE" in environ:
-        headers.append(("content-type", str(environ["CONTENT_TYPE"])))
-    if "CONTENT_LENGTH" in environ:
-        headers.append(("content-length", str(environ["CONTENT_LENGTH"])))
+    # PEP 3333 lets both be "empty or absent". Servers built on wsgiref, such as Django's
+    # runserver, set CONTENT_LENGTH to "" when there is no body. An empty value means the
+    # client sent no such header, so forward none rather than an empty one.
+    for key, name in (("CONTENT_TYPE", "content-type"), ("CONTENT_LENGTH", "content-length")):
+        value = environ.get(key)
+        if value is not None and value != "":
+            headers.append((name, str(value)))
     return headers
 
 
