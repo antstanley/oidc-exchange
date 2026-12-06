@@ -6,6 +6,83 @@ use crate::domain::AuditSeverity;
 use crate::error::Error;
 use crate::secret::Secret;
 
+/// Longest received value an adapter-selection error repeats back. Adapter names
+/// are short identifiers; anything longer, or containing other characters, is
+/// more likely a misplaced secret (a `${DATABASE_URL}` expanded into the wrong
+/// key, say) than a misspelt adapter, so it is described rather than printed.
+const SHOWN_VALUE_LEN_MAX: usize = 32;
+
+/// The received value as an adapter-selection error may show it: quoted when it
+/// looks like an adapter name, otherwise only its length.
+fn shown_value(value: &str) -> String {
+    let looks_like_a_name = value.len() <= SHOWN_VALUE_LEN_MAX
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if looks_like_a_name {
+        format!("{value:?}")
+    } else {
+        format!("a {}-byte value (not shown)", value.len())
+    }
+}
+
+/// Render accepted values as `"a", "b", "c"` for error messages.
+fn quoted_list<'a>(values: impl Iterator<Item = &'a str>) -> String {
+    values
+        .map(|value| format!("{value:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Declares a closed adapter-selection domain: the enum, the spelling of each
+/// variant in config, and `ALL`, the one list that parsing, error messages and
+/// documentation tests derive from. `as_str` is an exhaustive match over the
+/// same variant list `ALL` is built from, so the two cannot drift apart.
+macro_rules! adapter_domain {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $( $(#[$variant_meta:meta])* $variant:ident => $spelling:literal ),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        $vis enum $name {
+            $( $(#[$variant_meta])* $variant ),+
+        }
+
+        impl $name {
+            /// Every accepted value, in the order error messages list them.
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub fn as_str(&self) -> &'static str {
+                match self {
+                    $(Self::$variant => $spelling),+
+                }
+            }
+
+            /// The accepted values rendered as `"a", "b"` for messages.
+            pub fn accepted() -> String {
+                quoted_list(Self::ALL.iter().map(Self::as_str))
+            }
+
+            fn parse_field(field: &str, value: String) -> Result<Self, Error> {
+                Self::ALL
+                    .iter()
+                    .copied()
+                    .find(|candidate| candidate.as_str() == value)
+                    .ok_or_else(|| Error::ConfigError {
+                        detail: format!(
+                            "{field}: {} is not an accepted value; expected one of {}",
+                            shown_value(&value),
+                            Self::accepted()
+                        ),
+                    })
+            }
+        }
+    };
+}
+
 /// Top-level serde boundary for configuration, matching the TOML structure.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -384,15 +461,13 @@ impl Config {
             // still be wrong is the key manager: operator tokens are verified
             // against this service's own keys, so a keyless process cannot
             // serve the mechanism.
-            if !matches!(
-                self.key_manager.adapter,
-                ProviderAdapter::Local | ProviderAdapter::Kms
-            ) {
+            if self.key_manager.adapter.is_none() {
                 return Err(Error::ConfigError {
                     detail: format!(
-                        "key_manager.adapter ({:?}) cannot serve the operator_token \
-                         mechanism: token verification requires a real key manager",
-                        self.key_manager.adapter.as_str()
+                        "key_manager.adapter is not set, so nothing can serve the \
+                         operator_token mechanism: token verification requires a real key \
+                         manager; set key_manager.adapter to one of {}",
+                        KeyManagerAdapter::accepted()
                     ),
                 });
             }
@@ -2289,11 +2364,12 @@ impl SqsAuditConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RawKeyManagerConfig {
-    #[serde(default = "default_unconfigured_adapter")]
-    pub adapter: String,
+    /// Unset unless a config source names an adapter: there is no default
+    /// signing adapter, so an unset value is never mistaken for a choice.
+    pub adapter: Option<String>,
     pub kms: Option<RawKmsConfig>,
     pub local: Option<RawLocalKeyConfig>,
     /// Additional public keys to publish, by label. A map rather than a list so
@@ -2303,20 +2379,11 @@ pub struct RawKeyManagerConfig {
     pub verification_keys: BTreeMap<String, RawVerificationKeyConfig>,
 }
 
-impl Default for RawKeyManagerConfig {
-    fn default() -> Self {
-        Self {
-            adapter: default_unconfigured_adapter(),
-            kms: None,
-            local: None,
-            verification_keys: BTreeMap::new(),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct KeyManagerConfig {
-    pub adapter: ProviderAdapter,
+    /// `None` when no config source set `key_manager.adapter`. Only a role that
+    /// never signs or verifies (`admin` without `operator_token`) runs without one.
+    pub adapter: Option<KeyManagerAdapter>,
     pub kms: Option<KmsConfig>,
     pub local: Option<LocalKeyConfig>,
     /// Public keys published beside the signing key. They verify and never sign.
@@ -2328,14 +2395,13 @@ pub struct KeyManagerConfig {
 /// accepts.
 pub const MAX_VERIFICATION_KEYS: usize = 8;
 
-fn default_unconfigured_adapter() -> String {
-    "oidc".to_string()
-}
-
 impl KeyManagerConfig {
     fn resolve(raw: RawKeyManagerConfig) -> Result<Self, Error> {
         let resolved = Self {
-            adapter: ProviderAdapter::parse_field("key_manager.adapter", raw.adapter)?,
+            adapter: raw
+                .adapter
+                .map(|adapter| KeyManagerAdapter::parse_field("key_manager.adapter", adapter))
+                .transpose()?,
             kms: raw.kms.map(KmsConfig::resolve).transpose()?,
             local: raw.local.map(LocalKeyConfig::resolve).transpose()?,
             verification_keys: raw
@@ -2352,9 +2418,13 @@ impl KeyManagerConfig {
     /// `None` when that adapter's section is absent.
     pub fn signing_key(&self) -> Option<(&str, SigningAlgorithm)> {
         match self.adapter {
-            ProviderAdapter::Local => self.local.as_ref().map(|k| (k.kid.as_ref(), k.algorithm)),
-            ProviderAdapter::Kms => self.kms.as_ref().map(|k| (k.kid.as_ref(), k.algorithm)),
-            _ => None,
+            Some(KeyManagerAdapter::Local) => {
+                self.local.as_ref().map(|k| (k.kid.as_ref(), k.algorithm))
+            }
+            Some(KeyManagerAdapter::Kms) => {
+                self.kms.as_ref().map(|k| (k.kid.as_ref(), k.algorithm))
+            }
+            None => None,
         }
     }
 
@@ -2479,30 +2549,22 @@ impl LocalKeyConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RawRepositoryConfig {
-    #[serde(default = "default_unconfigured_adapter")]
-    pub adapter: String,
+    /// Unset unless a config source names an adapter: there is no default
+    /// store, so an unset value is never mistaken for a choice.
+    pub adapter: Option<String>,
     pub dynamodb: Option<RawDynamoConfig>,
     pub postgres: Option<RawPostgresConfig>,
     pub sqlite: Option<RawSqliteConfig>,
 }
 
-impl Default for RawRepositoryConfig {
-    fn default() -> Self {
-        Self {
-            adapter: default_unconfigured_adapter(),
-            dynamodb: None,
-            postgres: None,
-            sqlite: None,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct RepositoryConfig {
-    pub adapter: ProviderAdapter,
+    /// `None` when no config source set `repository.adapter`; the server refuses
+    /// to start without one.
+    pub adapter: Option<RepositoryAdapter>,
     pub dynamodb: Option<DynamoConfig>,
     pub postgres: Option<PostgresConfig>,
     pub sqlite: Option<SqliteConfig>,
@@ -2511,7 +2573,10 @@ pub struct RepositoryConfig {
 impl RepositoryConfig {
     fn resolve(raw: RawRepositoryConfig) -> Result<Self, Error> {
         Ok(Self {
-            adapter: ProviderAdapter::parse_field("repository.adapter", raw.adapter)?,
+            adapter: raw
+                .adapter
+                .map(|adapter| RepositoryAdapter::parse_field("repository.adapter", adapter))
+                .transpose()?,
             dynamodb: raw.dynamodb.map(DynamoConfig::resolve).transpose()?,
             postgres: raw.postgres.map(PostgresConfig::resolve).transpose()?,
             sqlite: raw.sqlite.map(SqliteConfig::resolve).transpose()?,
@@ -2551,7 +2616,7 @@ impl Default for RawSessionRepositoryConfig {
 
 #[derive(Debug, Clone)]
 pub struct SessionRepositoryConfig {
-    pub adapter: Option<ProviderAdapter>,
+    pub adapter: Option<SessionRepositoryAdapter>,
     pub valkey: Option<ValkeyConfig>,
     pub lmdb: Option<LmdbConfig>,
     /// How often the long-lived runtimes' session reaper sweeps expired
@@ -2607,22 +2672,11 @@ impl Default for RawRateLimitConfig {
     }
 }
 
-/// Closed domain for `rate_limit.store`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RateLimitStore {
-    InProcess,
-    None,
-}
-
-impl RateLimitStore {
-    fn parse_field(field: &str, value: String) -> Result<Self, Error> {
-        match value.as_str() {
-            "in_process" => Ok(Self::InProcess),
-            "none" => Ok(Self::None),
-            other => Err(Error::ConfigError {
-                detail: format!("{field} {other:?} must be \"in_process\" or \"none\""),
-            }),
-        }
+adapter_domain! {
+    /// Closed domain for `rate_limit.store`.
+    pub enum RateLimitStore {
+        InProcess => "in_process",
+        None => "none",
     }
 }
 
@@ -2707,7 +2761,9 @@ impl SessionRepositoryConfig {
         Ok(Self {
             adapter: raw
                 .adapter
-                .map(|adapter| ProviderAdapter::parse_field("session_repository.adapter", adapter))
+                .map(|adapter| {
+                    SessionRepositoryAdapter::parse_field("session_repository.adapter", adapter)
+                })
                 .transpose()?,
             valkey: raw.valkey.map(ValkeyConfig::resolve).transpose()?,
             lmdb: raw.lmdb.map(LmdbConfig::resolve).transpose()?,
@@ -2843,7 +2899,7 @@ pub struct RawUserSyncConfig {
 #[derive(Debug, Clone)]
 pub struct UserSyncConfig {
     pub enabled: bool,
-    pub adapter: Option<ProviderAdapter>,
+    pub adapter: Option<UserSyncAdapter>,
     pub webhook: Option<WebhookConfig>,
 }
 
@@ -2853,7 +2909,7 @@ impl UserSyncConfig {
             enabled: raw.enabled,
             adapter: raw
                 .adapter
-                .map(|adapter| ProviderAdapter::parse_field("user_sync.adapter", adapter))
+                .map(|adapter| UserSyncAdapter::parse_field("user_sync.adapter", adapter))
                 .transpose()?,
             webhook: raw.webhook.map(WebhookConfig::resolve).transpose()?,
         })
@@ -3384,7 +3440,10 @@ impl ProviderConfig {
         let token_endpoint = endpoint("token_endpoint")?;
         let revocation_endpoint = endpoint("revocation_endpoint")?;
 
-        let adapter = IdentityProviderAdapter::parse_field("providers.adapter", raw.adapter)?;
+        let adapter = IdentityProviderAdapter::parse_field(
+            &format!("providers.{provider_id}.adapter"),
+            raw.adapter,
+        )?;
 
         // The issuer is required only for the generic OIDC adapter; the Apple
         // adapter pins its issuer to `https://appleid.apple.com` internally and
@@ -3560,70 +3619,75 @@ impl SigningAlgorithm {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AuditAdapter {
-    Noop,
-    Stdout,
-    Stderr,
-    /// `stdout` under a detected Lambda runtime, `stderr` elsewhere.
-    Auto,
-    Sqs,
-}
-impl AuditAdapter {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Noop => "noop",
-            Self::Stdout => "stdout",
-            Self::Stderr => "stderr",
-            Self::Auto => "auto",
-            Self::Sqs => "sqs",
-        }
-    }
-
-    fn parse_field(field: &str, value: String) -> Result<Self, Error> {
-        match value.as_str() {
-            "noop" => Ok(Self::Noop),
-            "stdout" => Ok(Self::Stdout),
-            "stderr" => Ok(Self::Stderr),
-            "auto" => Ok(Self::Auto),
-            "sqs" => Ok(Self::Sqs),
-            _ => Err(Error::ConfigError {
-                detail: format!("{field}: invalid audit adapter {value:?}"),
-            }),
-        }
+adapter_domain! {
+    /// The closed domain for `audit.adapter`.
+    pub enum AuditAdapter {
+        Noop => "noop",
+        Stdout => "stdout",
+        Stderr => "stderr",
+        /// `stdout` under a detected Lambda runtime, `stderr` elsewhere.
+        Auto => "auto",
+        Sqs => "sqs",
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TelemetryExporter {
-    None,
-    Otlp,
-    Stdout,
-    Xray,
-    Prometheus,
+adapter_domain! {
+    /// The closed domain for `telemetry.exporter`.
+    pub enum TelemetryExporter {
+        None => "none",
+        Otlp => "otlp",
+        Stdout => "stdout",
+        Xray => "xray",
+        Prometheus => "prometheus",
+    }
 }
-impl TelemetryExporter {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Otlp => "otlp",
-            Self::Stdout => "stdout",
-            Self::Xray => "xray",
-            Self::Prometheus => "prometheus",
+
+adapter_domain! {
+    /// The closed domain for `key_manager.adapter`: the signing adapters the
+    /// server can build.
+    pub enum KeyManagerAdapter {
+        Local => "local",
+        Kms => "kms",
+    }
+}
+
+adapter_domain! {
+    /// The closed domain for `repository.adapter`: the stores that hold users
+    /// (and, unless `session_repository.adapter` says otherwise, sessions).
+    pub enum RepositoryAdapter {
+        Dynamodb => "dynamodb",
+        Postgres => "postgres",
+        Sqlite => "sqlite",
+    }
+}
+
+adapter_domain! {
+    /// The closed domain for `session_repository.adapter`: the session-only
+    /// stores, plus the `[repository]` stores, whose sections they then read.
+    pub enum SessionRepositoryAdapter {
+        Dynamodb => "dynamodb",
+        Postgres => "postgres",
+        Sqlite => "sqlite",
+        Valkey => "valkey",
+        Lmdb => "lmdb",
+    }
+}
+
+impl From<RepositoryAdapter> for SessionRepositoryAdapter {
+    /// Sessions fall back to the user store when `session_repository.adapter` is unset.
+    fn from(adapter: RepositoryAdapter) -> Self {
+        match adapter {
+            RepositoryAdapter::Dynamodb => Self::Dynamodb,
+            RepositoryAdapter::Postgres => Self::Postgres,
+            RepositoryAdapter::Sqlite => Self::Sqlite,
         }
     }
+}
 
-    fn parse_field(field: &str, value: String) -> Result<Self, Error> {
-        match value.as_str() {
-            "none" => Ok(Self::None),
-            "otlp" => Ok(Self::Otlp),
-            "stdout" => Ok(Self::Stdout),
-            "xray" => Ok(Self::Xray),
-            "prometheus" => Ok(Self::Prometheus),
-            _ => Err(Error::ConfigError {
-                detail: format!("{field}: invalid telemetry exporter {value:?}"),
-            }),
-        }
+adapter_domain! {
+    /// The closed domain for `user_sync.adapter`.
+    pub enum UserSyncAdapter {
+        Webhook => "webhook",
     }
 }
 
@@ -3657,80 +3721,17 @@ impl InternalAuthMethod {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProviderAdapter {
-    Oidc,
-    Local,
-    Kms,
-    Sqlite,
-    Dynamodb,
-    Postgres,
-    Valkey,
-    Lmdb,
-    Webhook,
-}
-impl ProviderAdapter {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Oidc => "oidc",
-            Self::Local => "local",
-            Self::Kms => "kms",
-            Self::Sqlite => "sqlite",
-            Self::Dynamodb => "dynamodb",
-            Self::Postgres => "postgres",
-            Self::Valkey => "valkey",
-            Self::Lmdb => "lmdb",
-            Self::Webhook => "webhook",
-        }
-    }
-
-    fn parse_field(field: &str, value: String) -> Result<Self, Error> {
-        match value.as_str() {
-            "oidc" => Ok(Self::Oidc),
-            "local" => Ok(Self::Local),
-            "kms" => Ok(Self::Kms),
-            "sqlite" => Ok(Self::Sqlite),
-            "dynamodb" => Ok(Self::Dynamodb),
-            "postgres" => Ok(Self::Postgres),
-            "valkey" => Ok(Self::Valkey),
-            "lmdb" => Ok(Self::Lmdb),
-            "webhook" => Ok(Self::Webhook),
-            _ => Err(Error::ConfigError {
-                detail: format!("{field}: invalid provider adapter {value:?}"),
-            }),
-        }
-    }
-}
-
-/// The closed domain for `providers.<name>.adapter`. Deliberately *not*
-/// [`ProviderAdapter`]: that enum is shared by the four storage/key fields
-/// (`key_manager`/`repository`/`session_repository`/`user_sync`), and widening it
-/// with an `Apple` value would also make `repository.adapter = "apple"` parse.
-/// A provider block selects only an identity provider, so its adapter has its own
-/// two-value domain, parsed during `Config::resolve` — a storage/key value on a
-/// provider block is therefore rejected at config load rather than at registry
-/// build.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdentityProviderAdapter {
-    Oidc,
-    Apple,
-}
-impl IdentityProviderAdapter {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Oidc => "oidc",
-            Self::Apple => "apple",
-        }
-    }
-
-    fn parse_field(field: &str, value: String) -> Result<Self, Error> {
-        match value.as_str() {
-            "oidc" => Ok(Self::Oidc),
-            "apple" => Ok(Self::Apple),
-            _ => Err(Error::ConfigError {
-                detail: format!("{field}: invalid provider adapter {value:?}"),
-            }),
-        }
+adapter_domain! {
+    /// The closed domain for `providers.<name>.adapter`. Every adapter-selection
+    /// field has its own domain (`key_manager`, `repository`,
+    /// `session_repository`, `user_sync`, `audit` and this one), so a value
+    /// that belongs to another field — `repository.adapter = "oidc"`, or
+    /// `adapter = "postgres"` on a provider block — is rejected at config load,
+    /// naming the field and what it accepts, rather than passing load and
+    /// failing when the adapter is built.
+    pub enum IdentityProviderAdapter {
+        Oidc => "oidc",
+        Apple => "apple",
     }
 }
 
@@ -4038,8 +4039,8 @@ endpoint_origins = ["https://oauth2.googleapis.com", "https://www.googleapis.com
             match field {
                 "server.role" => raw.server.role = value.into(),
                 "registration.mode" => raw.registration.mode = value.into(),
-                "key_manager.adapter" => raw.key_manager.adapter = value.into(),
-                "repository.adapter" => raw.repository.adapter = value.into(),
+                "key_manager.adapter" => raw.key_manager.adapter = Some(value.into()),
+                "repository.adapter" => raw.repository.adapter = Some(value.into()),
                 "audit.adapter" => raw.audit.adapter = value.into(),
                 "telemetry.exporter" => raw.telemetry.exporter = value.into(),
                 _ => unreachable!("test case field is known"),
@@ -4085,7 +4086,7 @@ endpoint_origins = ["https://oauth2.googleapis.com", "https://www.googleapis.com
     /// beside it.
     fn raw_with_verification_keys(keys: &[VerificationKeyCase]) -> RawConfig {
         let mut raw = default_raw_config();
-        raw.key_manager.adapter = "local".into();
+        raw.key_manager.adapter = Some("local".into());
         raw.key_manager.local = Some(RawLocalKeyConfig {
             private_key_path: "key.pem".into(),
             algorithm: "ES384".into(),
@@ -4189,14 +4190,149 @@ endpoint_origins = ["https://oauth2.googleapis.com", "https://www.googleapis.com
             match field {
                 "server.role" => raw.server.role = value.into(),
                 "registration.mode" => raw.registration.mode = value.into(),
-                "key_manager.adapter" => raw.key_manager.adapter = value.into(),
-                "repository.adapter" => raw.repository.adapter = value.into(),
+                "key_manager.adapter" => raw.key_manager.adapter = Some(value.into()),
+                "repository.adapter" => raw.repository.adapter = Some(value.into()),
                 "audit.adapter" => raw.audit.adapter = value.into(),
                 "telemetry.exporter" => raw.telemetry.exporter = value.into(),
                 _ => unreachable!("test case field is known"),
             }
             assert_config_error(Config::resolve(raw), field);
         }
+    }
+
+    /// The committed default selects no store and no signing adapter. It used to
+    /// carry `adapter = "oidc"` for both as a placeholder, which passed load and
+    /// surfaced at startup as `unknown repository adapter: oidc`.
+    #[test]
+    fn the_committed_default_selects_no_store_and_no_key_manager() {
+        let config = Config::test_default();
+        assert_eq!(config.repository.adapter, None);
+        assert_eq!(config.key_manager.adapter, None);
+        assert_eq!(config.session_repository.adapter, None);
+        assert_eq!(config.user_sync.adapter, None);
+    }
+
+    /// Every adapter-selection field rejects a value from outside its own domain
+    /// at load, naming the field, the value received and every accepted value.
+    #[test]
+    fn adapter_selection_errors_name_the_field_the_value_and_the_choices() {
+        type Set = fn(&mut RawConfig, String);
+        let cases: [(&str, &str, String, Set); 8] = [
+            (
+                "repository.adapter",
+                "oidc",
+                RepositoryAdapter::accepted(),
+                |raw, v| raw.repository.adapter = Some(v),
+            ),
+            (
+                "key_manager.adapter",
+                "oidc",
+                KeyManagerAdapter::accepted(),
+                |raw, v| raw.key_manager.adapter = Some(v),
+            ),
+            (
+                "session_repository.adapter",
+                "webhook",
+                SessionRepositoryAdapter::accepted(),
+                |raw, v| raw.session_repository.adapter = Some(v),
+            ),
+            (
+                "user_sync.adapter",
+                "noop",
+                UserSyncAdapter::accepted(),
+                |raw, v| raw.user_sync.adapter = Some(v),
+            ),
+            (
+                "audit.adapter",
+                "syslog",
+                AuditAdapter::accepted(),
+                |raw, v| raw.audit.adapter = v,
+            ),
+            (
+                "rate_limit.store",
+                "valkey",
+                RateLimitStore::accepted(),
+                |raw, v| raw.rate_limit.store = v,
+            ),
+            (
+                "telemetry.exporter",
+                "zipkin",
+                TelemetryExporter::accepted(),
+                |raw, v| raw.telemetry.exporter = v,
+            ),
+            (
+                "providers.myidp.adapter",
+                "postgres",
+                IdentityProviderAdapter::accepted(),
+                |raw, v| {
+                    raw.providers.insert(
+                        "myidp".to_string(),
+                        toml::from_str(&format!(
+                            "adapter = {v:?}\nissuer = \"https://idp.example.com\""
+                        ))
+                        .expect("provider fixture deserializes"),
+                    );
+                },
+            ),
+        ];
+
+        for (field, value, accepted, set) in cases {
+            let mut raw = default_raw_config();
+            set(&mut raw, value.to_string());
+            let Error::ConfigError { detail } =
+                Config::resolve(raw).expect_err("a value from another domain is rejected")
+            else {
+                unreachable!("expected ConfigError");
+            };
+            for expected in [field, &format!("{value:?}"), &accepted] {
+                assert!(
+                    detail.contains(expected),
+                    "{field}: expected {expected:?} in {detail:?}"
+                );
+            }
+        }
+    }
+
+    /// The accepted lists are the domains the server builds, and each listed
+    /// value parses back to itself.
+    #[test]
+    fn adapter_domains_list_exactly_what_they_accept() {
+        assert_eq!(
+            RepositoryAdapter::accepted(),
+            r#""dynamodb", "postgres", "sqlite""#
+        );
+        assert_eq!(KeyManagerAdapter::accepted(), r#""local", "kms""#);
+        assert_eq!(
+            SessionRepositoryAdapter::accepted(),
+            r#""dynamodb", "postgres", "sqlite", "valkey", "lmdb""#
+        );
+        assert_eq!(UserSyncAdapter::accepted(), r#""webhook""#);
+        for adapter in RepositoryAdapter::ALL {
+            assert_eq!(
+                RepositoryAdapter::parse_field("repository.adapter", adapter.as_str().into())
+                    .expect("a listed value parses"),
+                *adapter
+            );
+            // Every store a user repository can use can also hold sessions.
+            assert_eq!(
+                SessionRepositoryAdapter::from(*adapter).as_str(),
+                adapter.as_str()
+            );
+        }
+    }
+
+    /// A value that does not look like an adapter name (a URL expanded into the
+    /// wrong key, say) is described by length, never repeated.
+    #[test]
+    fn adapter_selection_errors_do_not_repeat_values_that_are_not_names() {
+        let mut raw = default_raw_config();
+        raw.repository.adapter = Some("postgres://app:hunter2@db.internal/app".into());
+        let Error::ConfigError { detail } = Config::resolve(raw).expect_err("a URL is not a store")
+        else {
+            unreachable!("expected ConfigError");
+        };
+        assert!(!detail.contains("hunter2"), "value leaked: {detail}");
+        assert!(detail.contains("38-byte value (not shown)"), "{detail}");
     }
 
     /// `[grants]` deserializes to its explicit values when present; every key is
@@ -4538,7 +4674,7 @@ auth_method = "shared_secret"
 
     fn operator_token_raw() -> RawConfig {
         let mut raw = served_raw("admin", &["operator_token"], None);
-        raw.key_manager.adapter = "local".to_string();
+        raw.key_manager.adapter = Some("local".to_string());
         raw.key_manager.local = Some(RawLocalKeyConfig {
             private_key_path: "/tmp/test-key.pem".to_string(),
             algorithm: "EdDSA".to_string(),
@@ -4550,7 +4686,7 @@ auth_method = "shared_secret"
     #[test]
     fn operator_token_on_a_keyless_manager_is_rejected() {
         let mut raw = operator_token_raw();
-        raw.key_manager.adapter = "oidc".to_string();
+        raw.key_manager.adapter = None;
         raw.key_manager.local = None;
         assert_rejected(raw, "key_manager.adapter");
     }

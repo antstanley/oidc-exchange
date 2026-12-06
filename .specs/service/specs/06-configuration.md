@@ -18,7 +18,8 @@ Sources, lowest precedence first:
 1. `config/default.toml` — compiled-in defaults (committed; see below).
 2. `config/{OIDC_EXCHANGE_ENV}.toml` — deep-merged overlay when `OIDC_EXCHANGE_ENV` is set
    (e.g. `production`, `sqlite-only`); tables merge recursively, scalars and arrays replace.
-   File-backed entry points only.
+   File-backed entry points only. An overlay file that does not exist is skipped without an
+   error, as is a missing `config/default.toml`.
 3. `OIDC_EXCHANGE__{section}__{key}` environment variables — structural overrides reaching
    every config path, including map-valued sections. A double underscore separates path
    segments and each segment is lowercased; a single underscore stays inside its segment
@@ -64,7 +65,9 @@ post-condition on the resolved tree, so a value carrying placeholder text is a l
 whatever assembled it.
 
 Errors raised during resolution or validation name the environment variable and the config
-path, never the resolved value. `internal_api.shared_secret` and `user_sync.webhook.secret`
+path, never the resolved value (an adapter-selection error repeats a value only when it looks
+like an adapter name and did not come through a placeholder; see
+[Adapter selection errors](#adapter-selection-errors)). `internal_api.shared_secret` and `user_sync.webhook.secret`
 stay redacted on every error and diagnostic path, exactly as they are in `Debug`.
 
 ## Configuration entry points
@@ -94,6 +97,10 @@ oidc-exchange config check [<path>] [--dir <config-dir>] [--file <path>]
 `config check` layers the sources for the shape being checked — `--dir` (default `config/`) for
 the server layering, `--file` for the single-document layering the bindings use — runs the same
 resolve, and exits without constructing an adapter, binding a socket, or writing anything.
+After the resolve it runs the required-adapter check `build_service` starts with
+(`bootstrap::check_required_adapters`; see [Adapter selection errors](#adapter-selection-errors)),
+in all three forms, so a config that sets no store, or no key manager for a role that signs,
+fails the check rather than passing it and failing at startup.
 Exit `0` prints a summary of the resolved configuration with every secret-bearing field
 rendered through its redacting `Debug`; any `ConfigError` exits non-zero with the message the
 server would have printed at startup. It is the supported way to prove that a deployment's
@@ -175,7 +182,11 @@ blocked_hosts = []
 ```
 
 The default is deliberately minimal — no key manager, no repository, no providers — but it
-is no longer silent: audit events go to stdout by default. Its HTTPS issuer and audience are
+is no longer silent: audit events go to stdout by default. `key_manager.adapter` and
+`repository.adapter` have no default value at all: when no source sets them they stay unset,
+and the server refuses to start with an error naming the key (see
+[Adapter selection errors](#adapter-selection-errors)), rather than with a placeholder value
+the operator never wrote. Its HTTPS issuer and audience are
 deliberately documentation placeholders, not production identity values. A deployment must
 replace them with its own non-empty values before it can issue tokens for its namespace. A
 service that would sign tokens carrying `iss: ""` and `aud: ""` is not usefully runnable, and
@@ -353,7 +364,9 @@ that window ends. It also bounds how many throttled requests one address runs at
 or `[key_manager.kms] { key_id, algorithm, kid }`. `algorithm` must be a standard JWS `alg` name
 (RFC 7518 §3.1) supported by the chosen adapter: `EdDSA` or `ES384` for `local`, and
 `RS`/`PS`/`ES` 256/384/512 for `kms`. AWS `SigningAlgorithmSpec` names such as `ECDSA_SHA_256`
-are rejected. Ignored (replaced by the noop adapter) when `server.role = "admin"`.
+are rejected. No default: leaving it unset stops a role that signs (`exchange`, `all`) at
+startup. Ignored (replaced by the noop adapter) when `server.role = "admin"`, unless
+`operator_token` is enabled.
 
 `[key_manager.verification_keys.<name>] { kid, algorithm, public_key_path }` publishes an extra
 public key that only verifies tokens and never signs new ones. `<name>` is a label of your
@@ -374,7 +387,7 @@ verification-only) that uses `EdDSA` or `ES256`.
 
 ### `[repository]` (users + sessions)
 
-`adapter` (`dynamodb` | `postgres` | `sqlite`), with one of
+`adapter` (`dynamodb` | `postgres` | `sqlite`; no default, and every role needs it), with one of
 `[repository.dynamodb] { table_name, region? }`,
 `[repository.postgres] { url, max_connections?, run_migrations? }`, or
 `[repository.sqlite] { path }`, where `path` is a file, `:memory:`, or a SQLite `file:` URI
@@ -385,7 +398,9 @@ to `true`; set it to `false` for locked-down databases where migrations are appl
 
 When present, overrides where sessions are stored: `adapter` (`valkey` | `lmdb`) with
 `[session_repository.valkey] { url, key_prefix? }` or `[session_repository.lmdb] { path,
-max_size_mb? }`. Absent → sessions live in the `[repository]` store. `cleanup_interval`
+max_size_mb? }`. It also accepts the `[repository]` stores (`dynamodb` | `postgres` |
+`sqlite`), which read their `[repository.*]` section. Absent → sessions live in the
+`[repository]` store. `cleanup_interval`
 (duration string, default `"1h"`) — how often the long-lived runtimes run
 `cleanup_expired_sessions` ([04-http-api.md](04-http-api.md) → Bootstrap). The sweep covers
 `sessions` and `retired_refresh_tokens` alike; on the natively-expiring stores (DynamoDB
@@ -394,8 +409,8 @@ reaped.
 
 ### `[user_sync]`
 
-`enabled` (bool), `adapter` (`webhook`), and `[user_sync.webhook] { url, secret, timeout?,
-retries? }`. `url` must be `https` because the payload carries the full user record. The
+`enabled` (bool), `adapter` (`webhook`; unset with `enabled = true` selects the noop sync), and
+`[user_sync.webhook] { url, secret, timeout?, retries? }`. `url` must be `https` because the payload carries the full user record. The
 `secret` is a `Secret<String>` and cannot be formatted.
 
 ### `[telemetry]`
@@ -491,13 +506,18 @@ The closed domains:
 | `key_manager.local.algorithm` | `SigningAlgorithm` | `EdDSA` \| `ES384` |
 | `key_manager.verification_keys.<name>.algorithm` | `SigningAlgorithm` | `EdDSA` or any `key_manager.kms.algorithm` value |
 | `key_manager.kms.algorithm` | `SigningAlgorithm` | `RS256` \| `RS384` \| `RS512` \| `PS256` \| `PS384` \| `PS512` \| `ES256` \| `ES384` \| `ES512` (JWS names, RFC 7518 §3.1 — not AWS `SigningAlgorithmSpec` names) |
+| `key_manager.adapter` | `Option<KeyManagerAdapter>` | `local` \| `kms`; unset when no source sets it |
+| `repository.adapter` | `Option<RepositoryAdapter>` | `dynamodb` \| `postgres` \| `sqlite`; unset when no source sets it |
+| `session_repository.adapter` | `Option<SessionRepositoryAdapter>` | `dynamodb` \| `postgres` \| `sqlite` \| `valkey` \| `lmdb`; unset → the `repository.adapter` store |
+| `user_sync.adapter` | `Option<UserSyncAdapter>` | `webhook` |
 | `audit.adapter` | `AuditAdapter` | `noop` \| `stdout` \| `stderr` \| `auto` \| `sqs` |
+| `rate_limit.store` | `RateLimitStore` | `in_process` \| `none` |
 | `audit.blocking_threshold`, `audit.emit_threshold` | `AuditSeverity` | syslog severity name |
 | `telemetry.exporter` | `TelemetryExporter` | `none` \| `stdout` \| `otlp` \| `xray` \| `prometheus` |
 | `internal_api.auth_methods[]` (alias `auth_method`) | `InternalAuthMethod` | `operator_token` \| `mtls` \| `shared_secret` (`oidc` parses but fails at startup); no repeats |
 | `user_sync.webhook.url` | `HttpsUrl` | `https` only |
 | `providers.<name>.{issuer,authorization_endpoint,jwks_uri,token_endpoint,revocation_endpoint}` | `HttpsUrl` | `https` only |
-| `providers.<name>.adapter` | `ProviderAdapter` | `oidc` \| `apple` |
+| `providers.<name>.adapter` | `IdentityProviderAdapter` | `oidc` \| `apple` |
 | `oauth21.resources.<name>` key | `ResourceName` | non-empty ASCII `[A-Za-z0-9_-]`, at most 64 characters |
 | `oauth21.resources.<name>.uri` | `CanonicalResourceUri` | required, absolute `https` URI with host, no userinfo, no query, no fragment; ASCII, at most 2048 bytes, lowercase scheme and host, no explicit `:443`, no dot segments; stored and compared verbatim |
 | `oauth21.resources.<name>.{access_token_ttl,refresh_token_ttl}` | `Option<Duration>` | strictly positive when set; inherits `[token]` value when omitted |
@@ -548,6 +568,37 @@ Validation is a step of the shared resolve, so it runs identically on every entr
 [Configuration entry points](#configuration-entry-points) — including config supplied as a
 string through the FFI bindings (`bootstrap::parse_config`).
 
+### Adapter selection errors
+
+Each adapter-selection field (`key_manager.adapter`, `repository.adapter`,
+`session_repository.adapter`, `user_sync.adapter`, `audit.adapter`, `rate_limit.store`,
+`telemetry.exporter`, `providers.<name>.adapter`) has its own closed domain, declared once with
+the list of values it accepts. Parsing, the error message and the bootstrap `match` all derive
+from that declaration, so a value that belongs to a different field (`repository.adapter =
+"oidc"`) fails at load rather than reaching bootstrap, and bootstrap's `match` is exhaustive. No
+Cargo feature compiles an adapter out, so every listed value is buildable.
+
+- **A value outside the domain** fails at load (and in `config check`) with a `ConfigError`
+  naming the field, the value received and every accepted value. The value is repeated only
+  when it looks like an adapter name (at most 32 ASCII letters, digits, `_` or `-`); anything
+  else — a URL expanded from the wrong placeholder, say — is described by its length. On the
+  entry points that layer sources (all but the bare `config check <path>`), the error ends with
+  the source that set the value: `config file <path>`, `the supplied config TOML` (FFI inline
+  TOML), or `the OIDC_EXCHANGE__… environment variable` as spelt in the environment, plus
+  `through ${VAR}` when the value came through a placeholder. The same source suffix is added
+  to any load error that begins with a config path some source set. A value that came through a
+  placeholder is never repeated, whatever it looks like: placeholders carry secrets, and a
+  secret can look like a name. Where such an error would quote the value, it says
+  `a value from a placeholder (not shown)` instead. This too applies to any load error that
+  begins with a config path some source set.
+- **An unset `repository.adapter`** (every role) **or `key_manager.adapter`** (every role but
+  an `admin` instance without `operator_token`) stops `build_service`, before it builds any
+  adapter, and fails `config check`, with a `ConfigError` naming the key, its
+  `OIDC_EXCHANGE__{SECTION}__{KEY}` variable and the accepted values, and pointing at the two
+  usual reasons a value the operator wrote never arrived: unknown section and key names are
+  ignored rather than rejected, and a missing overlay file is skipped. With `operator_token`
+  enabled, an unset `key_manager.adapter` already fails at load.
+
 ## Defaults summary
 
 | Setting | Default |
@@ -562,6 +613,7 @@ string through the FFI bindings (`bootstrap::parse_config`).
 | `grants.nonce_ttl` / `max_assertion_lifetime` | `10m` / `1h` |
 | `token.refresh_rotation` / `refresh_rotation_grace` / `refresh_reuse_retention` | `true` / `"10s"` / `"24h"` |
 | `session_repository.cleanup_interval` | `"1h"` |
+| `key_manager.adapter`, `repository.adapter`, `session_repository.adapter`, `user_sync.adapter` | unset (no default; see [Adapter selection errors](#adapter-selection-errors)) |
 | `audit.adapter` / `blocking_threshold` / `emit_threshold` / `durability` | `stdout` / `warning` / `info` / `observe` |
 | `rate_limit.enabled` / `store` / `window` / `max_concurrent_requests` | `true` / `in_process` / `"1m"` / `256` |
 | `rate_limit.per_ip` / `per_ip_failures` / `per_subject` / `per_provider` | `60` / `10` / `10` / `600` |
@@ -597,8 +649,10 @@ string through the FFI bindings (`bootstrap::parse_config`).
 - *Required non-empty issuer and audience.* **`server.issuer` and `token.audience` are closed
   non-empty domains.** The committed HTTPS values are deployment placeholders, not identities to
   use in production.
-- *`serde(default)` everywhere.* **Every config section has defaults.** A minimal TOML boots,
-  and adding a field never breaks deserialization of existing files.
+- *`serde(default)` everywhere.* **Every config section has defaults.** A minimal TOML resolves,
+  and adding a field never breaks deserialization of existing files. The adapter selections
+  are the exception: they default to *unset*, never to a stand-in value, so a deployment that
+  forgot one is told which key it forgot.
 - *Secrets are unprintable by type.* **Credential-bearing config values are `Secret<T>`, a
   newtype implementing neither `Debug` nor `Display`.** `WebhookConfig.secret`,
   `InternalApiConfig.shared_secret`, and `OidcProviderConfig.client_secret` previously relied on

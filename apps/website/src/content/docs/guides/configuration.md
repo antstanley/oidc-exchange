@@ -10,10 +10,12 @@ Configure oidc-exchange with TOML files and environment variables. TOML is a tex
 Configuration is loaded and merged in the following order, with later sources overriding earlier ones:
 
 1. Load baseline defaults from `config/default.toml`.
-2. Load overrides from `config/{OIDC_EXCHANGE_ENV}.toml`. Set `OIDC_EXCHANGE_ENV` to select an environment such as `production`, `staging`, or `local`. If unset, the service loads only `default.toml`.
+2. Load overrides from `config/{OIDC_EXCHANGE_ENV}.toml`. Set `OIDC_EXCHANGE_ENV` to select an environment such as `production`, `staging`, or `local`. If unset, the service loads only `default.toml`. If the named file does not exist, the service skips it without an error, so check the file name and location when settings you wrote seem to be missing.
 3. Apply environment variables named `OIDC_EXCHANGE__{section}__{key}`. Separate each part with two underscores. For example, `OIDC_EXCHANGE__SERVER__PORT=9090` sets the port.
 4. Replace `${VAR_NAME}` placeholders with values from the environment. An unset variable causes a configuration error.
 5. Validate the merged settings against the accepted types and values. Invalid security settings, including non-HTTPS issuer, provider, or webhook URLs, cause a startup error.
+
+Unknown section and key names are ignored, not rejected. A misspelt `[repositories]` section or an `adaptor` key has no effect.
 
 Use `${VAR_NAME}` placeholders for secrets such as client secrets and API keys. Supply their values through environment variables. Do not store secrets in TOML files.
 
@@ -124,7 +126,7 @@ max_assertion_lifetime = "1h"          # ceiling on an accepted provider ID toke
 
 # ─── Key management ───────────────────────────────────────────────
 [key_manager]
-adapter = "local"                      # "local" or "kms"
+adapter = "local"                      # "local" or "kms"; no default (the admin role can omit it)
 
 # Local key signing: load a PEM private key from disk
 [key_manager.local]
@@ -148,7 +150,7 @@ kid = "key-2024-01"
 
 # ─── User and session storage ─────────────────────────────────────
 [repository]
-adapter = "dynamodb"                   # "dynamodb", "postgres", or "sqlite"
+adapter = "dynamodb"                   # "dynamodb", "postgres", or "sqlite"; required, no default
 
 [repository.dynamodb]
 table_name = "oidc-exchange"
@@ -167,7 +169,7 @@ path = "./data/oidc-exchange.db"
 # the main repository. Useful for pairing a relational user store with
 # a fast session store.
 [session_repository]
-adapter = "valkey"                     # "valkey" or "lmdb"
+adapter = "valkey"                     # "valkey" or "lmdb" (or a [repository] store)
 cleanup_interval = "1h"                # how often expired sessions/retirement records are swept
 
 [session_repository.valkey]
@@ -209,7 +211,7 @@ region = "us-east-1"                   # optional, uses SDK default if omitted
 # ─── User sync (webhook) ──────────────────────────────────────────
 [user_sync]
 enabled = false                        # set to true to enable
-adapter = "webhook"                    # "webhook" or "noop"
+adapter = "webhook"                    # "webhook" (omit it, or set enabled = false, for no sync)
 
 [user_sync.webhook]
 url = "https://internal-api.example.com/user-events"
@@ -307,6 +309,23 @@ Examples:
 | `OIDC_EXCHANGE__REGISTRATION__MODE=existing_users_only` | `registration.mode` | Restrict registration |
 | `OIDC_EXCHANGE__TOKEN__ACCESS_TOKEN_TTL=5m` | `token.access_token_ttl` | Shorten token lifetime |
 | `OIDC_EXCHANGE__TELEMETRY__ENABLED=true` | `telemetry.enabled` | Enable telemetry |
+| `OIDC_EXCHANGE__REPOSITORY__ADAPTER=postgres` | `repository.adapter` | Select the user and session store |
+
+## Adapter selection errors
+
+`key_manager.adapter` and `repository.adapter` have no default. Every deployment needs `repository.adapter`. Every deployment needs `key_manager.adapter` too, except one with the `admin` role that does not use the `operator_token` authentication method. If no config file or environment variable sets one that the server needs, the server refuses to start, and `oidc-exchange config check` fails, with an error that names the key, the environment variable that sets it, and the accepted values:
+
+```
+repository.adapter is not set: no config file or environment variable gave it a value. Set `adapter` under [repository], or the OIDC_EXCHANGE__REPOSITORY__ADAPTER environment variable, to one of "dynamodb", "postgres", "sqlite". ...
+```
+
+A value that the setting does not accept fails at load, and in `oidc-exchange config check`, with the key, the value, the accepted values, and where the value came from: a config file, the TOML passed to a language binding, an environment variable, or a `${VAR}` placeholder:
+
+```
+repository.adapter: "oidc" is not an accepted value; expected one of "dynamodb", "postgres", "sqlite" (value set by the OIDC_EXCHANGE__REPOSITORY__ADAPTER environment variable)
+```
+
+The error shows the value only if you wrote it directly and it looks like an adapter name. A value that came through a `${VAR}` placeholder is never shown, and any other value that does not look like a name is reported by its length, so that a secret does not reach the logs. The same rules apply to `session_repository.adapter`, `user_sync.adapter`, `audit.adapter`, `rate_limit.store`, `telemetry.exporter`, and `providers.<name>.adapter`.
 
 ## Secret placeholder syntax
 
@@ -350,6 +369,8 @@ Durations are written as `<integer><s|m|h|d>`. Every duration setting is capped 
 | `oauth21.cimd.allowed_hosts` / `blocked_hosts` | `[]` / `[]` |
 | `server.request_timeout` / `max_request_body_bytes` | `30s` / `2097152` (2 MiB) |
 | `session_repository.cleanup_interval` | `1h` |
+| `key_manager.adapter`, `repository.adapter` | none (set the ones your role needs) |
+| `session_repository.adapter` | none (sessions use the `repository.adapter` store) |
 | `telemetry.enabled` | `false` |
 | `telemetry.exporter` | `none` |
 | `telemetry.sample_rate` | `1.0` |
