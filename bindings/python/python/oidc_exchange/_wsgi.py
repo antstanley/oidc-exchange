@@ -14,23 +14,31 @@ StartResponse = Callable[[str, list[tuple[str, str]]], object]
 WSGIApp = Callable[[WSGIEnvironment, StartResponse], Iterable[bytes]]
 
 
+class _InvalidLengthError(Exception):
+    """CONTENT_LENGTH is set but is not a non-negative whole number."""
+
+
 def _error(start_response: StartResponse, status: str) -> list[bytes]:
     start_response(status, [])
     return [b""]
 
 
 def _content_length(environ: WSGIEnvironment) -> int | None:
+    """The length the server gave, or None when CONTENT_LENGTH is absent or empty."""
     raw = environ.get("CONTENT_LENGTH")
     if raw in (None, ""):
-        return 0
+        return None
     try:
         value = int(raw)
     except (TypeError, ValueError, OverflowError):
-        return None
-    return value if value >= 0 else None
+        raise _InvalidLengthError from None
+    if value < 0:
+        raise _InvalidLengthError
+    return value
 
 
 def _read_body(stream: BinaryIO, length: int) -> bytes:
+    """Read up to `length` bytes, stopping early at the end of the stream."""
     body = bytearray()
     while length:
         chunk = stream.read(min(length, READ_CHUNK_BYTES))
@@ -69,24 +77,73 @@ def _headers(environ: WSGIEnvironment) -> list[tuple[str, str]]:
     return headers
 
 
+def _declares_transfer_coding(headers: list[tuple[str, str]]) -> bool:
+    return any(name.lower() == "transfer-encoding" and value.strip() for name, value in headers)
+
+
+def _framed_as_read(headers: list[tuple[str, str]], length: int) -> list[tuple[str, str]]:
+    """Describe a body the server has already de-chunked by its length, as RFC 9112 7.1.3 does.
+
+    The server removed the chunked coding before the app saw the body, so `chunked` no longer
+    describes it: drop it from transfer-encoding (keeping any other coding) and drop any
+    content-length, then give the length actually read. An empty body needs no length, since a
+    request with neither header has none (RFC 9112 6.3).
+    """
+    framed: list[tuple[str, str]] = []
+    for name, value in headers:
+        lower = name.lower()
+        if lower == "content-length":
+            continue
+        if lower == "transfer-encoding":
+            codings = [c.strip() for c in value.split(",")]
+            kept = [c for c in codings if c and c.lower() != "chunked"]
+            if kept:
+                framed.append((name, ", ".join(kept)))
+            continue
+        framed.append((name, value))
+    if length:
+        framed.append(("content-length", str(length)))
+    return framed
+
+
 def make_wsgi_app(oidc: OidcExchange, max_request_body_bytes: int | None = None) -> WSGIApp:
     """RAW_URI/REQUEST_URI support is server-specific; PATH_INFO fallback is decoded."""
     limit = max_request_body_bytes or oidc.limits()["max_body_bytes"]
 
     def app(environ: WSGIEnvironment, start_response: StartResponse) -> Iterable[bytes]:
-        content_length = _content_length(environ)
-        if content_length is None:
+        try:
+            content_length = _content_length(environ)
+        except _InvalidLengthError:
             return _error(start_response, "400 Bad Request")
-        if content_length > limit:
-            return _error(start_response, "413 Payload Too Large")
+        headers = _headers(environ)
+        stream = environ["wsgi.input"]
+        if content_length is not None:
+            if content_length > limit:
+                return _error(start_response, "413 Payload Too Large")
+            body = _read_body(stream, content_length)
+        elif environ.get("wsgi.input_terminated"):
+            # The server promises the stream ends where the body does (it has removed any
+            # chunked framing), so read to the end, but never more than one byte past the cap.
+            body = _read_body(stream, limit + 1)
+            if len(body) > limit:
+                return _error(start_response, "413 Payload Too Large")
+            headers = _framed_as_read(headers, len(body))
+        elif _declares_transfer_coding(headers):
+            # A body framed by transfer-encoding, with no length and no promise that the stream
+            # ends with it: reading to the end could wait on the open connection forever, and
+            # reading nothing would answer as if the client had sent an empty form.
+            return _error(start_response, "411 Length Required")
+        else:
+            # Neither a length nor a transfer-encoding: the request has no body (RFC 9112 6.3).
+            body = b""
         raw_path, path_is_raw = _wire_path(environ)
         response = oidc.handle_request_sync(
             {
                 "method": environ["REQUEST_METHOD"],
                 "raw_path": raw_path,
                 "query": str(environ.get("QUERY_STRING", "")).encode("latin-1"),
-                "headers": _headers(environ),
-                "body": _read_body(environ["wsgi.input"], content_length),
+                "headers": headers,
+                "body": body,
                 "path_is_raw": path_is_raw,
             }
         )

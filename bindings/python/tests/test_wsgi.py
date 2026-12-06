@@ -2,6 +2,7 @@
 
 import io
 import json
+import socket
 import subprocess
 import sys
 import tempfile
@@ -281,3 +282,220 @@ def test_wsgi_refuses_a_content_length_that_is_blank_or_not_a_whole_number(test_
         },
     )
     assert (status, body) == (400, b"")
+
+
+class _CountingStream(io.BytesIO):
+    """A request stream that remembers how many bytes the app took from it."""
+
+    def __init__(self, data: bytes):
+        super().__init__(data)
+        self.taken = 0
+
+    def read(self, size: int | None = -1) -> bytes:
+        chunk = super().read(size)
+        self.taken += len(chunk)
+        return chunk
+
+
+FORM = b"grant_type=bogus"
+
+
+def test_wsgi_reads_a_terminated_body_that_has_no_length(test_config):
+    """gunicorn and Werkzeug de-chunk a body and mark the input terminated, giving no length."""
+    app = OidcExchange(config_string=test_config).wsgi_app()
+    status, body = _call(
+        app,
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/token",
+            "CONTENT_TYPE": "application/x-www-form-urlencoded",
+            "HTTP_TRANSFER_ENCODING": "chunked",
+            "wsgi.input_terminated": True,
+            "wsgi.input": io.BytesIO(FORM),
+        },
+    )
+    # The token endpoint parsed the form, rather than answering as if it were empty.
+    assert status == 400
+    assert json.loads(body)["error"] == "unsupported_grant_type"
+
+
+@pytest.mark.parametrize(("length", "expected"), [(3, 200), (4, 200), (5, 413), (4096, 413)])
+def test_wsgi_caps_a_terminated_body_that_has_no_length(length, expected):
+    """A body read to its end is held to the cap, and no more than one byte past it is read."""
+    from oidc_exchange._wsgi import make_wsgi_app
+
+    recorder = _Recorder()
+    app = make_wsgi_app(cast(OidcExchange, recorder), max_request_body_bytes=4)
+    stream = _CountingStream(b"x" * length)
+    status, _ = _call(
+        app,
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/token",
+            "wsgi.input_terminated": True,
+            "wsgi.input": stream,
+        },
+    )
+    assert status == expected
+    assert stream.taken == min(length, 5)
+    if expected == 200:
+        assert recorder.request["body"] == b"x" * length
+    else:
+        assert recorder.request == {}
+
+
+@pytest.mark.parametrize(
+    ("environ", "sent", "headers"),
+    [
+        # The server removed the chunked coding, so the body is described by its length.
+        (
+            {"HTTP_TRANSFER_ENCODING": "chunked", "CONTENT_TYPE": "text/plain"},
+            b"abc",
+            [("content-type", "text/plain"), ("content-length", "3")],
+        ),
+        (
+            {"HTTP_TRANSFER_ENCODING": "Chunked", "CONTENT_LENGTH": ""},
+            b"abc",
+            [("content-length", "3")],
+        ),
+        # Any other coding is still the client's, so it is kept.
+        (
+            {"HTTP_TRANSFER_ENCODING": "gzip, chunked"},
+            b"abc",
+            [("transfer-encoding", "gzip"), ("content-length", "3")],
+        ),
+        # An empty body needs no length; a request with neither header has none.
+        ({"HTTP_TRANSFER_ENCODING": "chunked"}, b"", []),
+        ({}, b"", []),
+        ({}, b"abc", [("content-length", "3")]),
+        # Ordered headers from the server are rewritten the same way, and a stale length dropped.
+        (
+            {
+                "oidc_exchange.headers": [
+                    ("Transfer-Encoding", "chunked"),
+                    ("Content-Length", "99"),
+                    ("x-a", "1"),
+                ]
+            },
+            b"abc",
+            [("x-a", "1"), ("content-length", "3")],
+        ),
+    ],
+)
+def test_wsgi_describes_a_body_read_to_its_end_by_its_length(environ, sent, headers):
+    """The native layer gets the length it was given, and no chunked coding it cannot see."""
+    from oidc_exchange._wsgi import make_wsgi_app
+
+    recorder = _Recorder()
+    app = make_wsgi_app(cast(OidcExchange, recorder))
+    status, _ = _call(
+        app,
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/token",
+            "wsgi.input_terminated": True,
+            "wsgi.input": io.BytesIO(sent),
+            **environ,
+        },
+    )
+    assert status == 200
+    assert recorder.request["headers"] == headers
+    assert recorder.request["body"] == sent
+
+
+def test_wsgi_prefers_a_length_to_reading_a_terminated_body_to_its_end():
+    """With a CONTENT_LENGTH, a terminated input is still read only that far."""
+    from oidc_exchange._wsgi import make_wsgi_app
+
+    recorder = _Recorder()
+    app = make_wsgi_app(cast(OidcExchange, recorder))
+    _call(
+        app,
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/token",
+            "CONTENT_LENGTH": "3",
+            "wsgi.input_terminated": True,
+            "wsgi.input": io.BytesIO(b"abcdef"),
+        },
+    )
+    assert recorder.request["headers"] == [("content-length", "3")]
+    assert recorder.request["body"] == b"abc"
+
+
+@pytest.mark.parametrize(
+    "environ",
+    [
+        # What wsgiref, and Django's runserver, pass for a chunked request.
+        {"CONTENT_LENGTH": "", "HTTP_TRANSFER_ENCODING": "chunked"},
+        {"HTTP_TRANSFER_ENCODING": "chunked"},
+        {"HTTP_TRANSFER_ENCODING": "chunked", "wsgi.input_terminated": False},
+        {"oidc_exchange.headers": [("transfer-encoding", "chunked")]},
+    ],
+)
+def test_wsgi_asks_for_a_length_when_a_coded_body_has_no_end(environ):
+    """Without a length or a terminated input, a chunked body cannot be read safely: 411."""
+    from oidc_exchange._wsgi import make_wsgi_app
+
+    recorder = _Recorder()
+    app = make_wsgi_app(cast(OidcExchange, recorder))
+    stream = _CountingStream(b"3\r\nabc\r\n0\r\n\r\n")
+    status, body = _call(
+        app, {"REQUEST_METHOD": "POST", "PATH_INFO": "/token", "wsgi.input": stream, **environ}
+    )
+    assert (status, body) == (411, b"")
+    assert stream.taken == 0
+    assert recorder.request == {}
+
+
+def _post_chunked(port: int) -> bytes:
+    """Send a chunked form POST to /token over a raw socket and return the whole response."""
+    request = (
+        b"POST /token HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+        b"Content-Type: application/x-www-form-urlencoded\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"6\r\n" + FORM[:6] + b"\r\na\r\n" + FORM[6:] + b"\r\n0\r\n\r\n"
+    )
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as conn:
+        conn.sendall(request)
+        response = b""
+        while chunk := conn.recv(65536):
+            response += chunk
+    return response
+
+
+def _serve(server) -> threading.Thread:
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_wsgi_under_werkzeug_reads_a_chunked_body(test_config):
+    """Werkzeug's server de-chunks the body and marks the input terminated; the form arrives."""
+    from werkzeug.serving import make_server as make_werkzeug_server
+
+    app = OidcExchange(config_string=test_config).wsgi_app()
+    server = make_werkzeug_server("127.0.0.1", 0, app)
+    thread = _serve(server)
+    try:
+        response = _post_chunked(server.server_port)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+    head, _, body = response.partition(b"\r\n\r\n")
+    assert head.split(b" ", 2)[1] == b"400"
+    assert json.loads(body)["error"] == "unsupported_grant_type"
+
+
+def test_wsgi_under_wsgiref_refuses_a_chunked_body_with_411(test_config):
+    """wsgiref passes the chunked stream on raw, with no length; the app asks for one."""
+    app = OidcExchange(config_string=test_config).wsgi_app()
+    server = make_server("127.0.0.1", 0, app, handler_class=_QuietHandler)
+    thread = _serve(server)
+    try:
+        response = _post_chunked(server.server_port)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+    assert response.split(b"\r\n", 1)[0].split(b" ", 2)[1] == b"411"

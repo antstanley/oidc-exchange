@@ -1,5 +1,6 @@
 """Tests for OidcExchange ASGI adapter."""
 
+import json
 import subprocess
 import tempfile
 from pathlib import Path
@@ -92,3 +93,56 @@ async def test_asgi_jwks(test_config):
         body = response.json()
         assert "keys" in body
         assert isinstance(body["keys"], list)
+
+
+async def _call_with_chunks(app, chunks):
+    """Call an ASGI app with a chunked POST /token delivered as one message per chunk."""
+    pending = [
+        {"type": "http.request", "body": chunk, "more_body": index < len(chunks) - 1}
+        for index, chunk in enumerate(chunks)
+    ]
+    received = []
+    sent = []
+
+    async def receive():
+        message = pending.pop(0)
+        received.append(message)
+        return message
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/token",
+        "raw_path": b"/token",
+        "query_string": b"",
+        "headers": [
+            (b"content-type", b"application/x-www-form-urlencoded"),
+            (b"transfer-encoding", b"chunked"),
+        ],
+    }
+    await app(scope, receive, send)
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    return sent[0]["status"], body, len(received)
+
+
+async def test_asgi_adds_up_a_chunked_body_sent_as_several_messages(test_config):
+    """A chunked request reaches the app as several messages; the whole form is forwarded."""
+    from oidc_exchange._asgi import make_asgi_app
+
+    app = make_asgi_app(OidcExchange(config_string=test_config), max_request_body_bytes=16)
+    status, body, received = await _call_with_chunks(app, [b"grant_", b"type=", b"bogus", b""])
+    # The token endpoint parsed the form, so the transfer-encoding it was given did no harm.
+    assert (status, received) == (400, 4)
+    assert json.loads(body)["error"] == "unsupported_grant_type"
+
+
+async def test_asgi_refuses_a_chunked_body_at_the_message_that_passes_the_cap(test_config):
+    """The cap holds across messages, and nothing after the message that passes it is read."""
+    from oidc_exchange._asgi import make_asgi_app
+
+    app = make_asgi_app(OidcExchange(config_string=test_config), max_request_body_bytes=16)
+    status, body, received = await _call_with_chunks(app, [b"grant_type=", b"bogus!", b"more"])
+    assert (status, body, received) == (413, b"", 2)
