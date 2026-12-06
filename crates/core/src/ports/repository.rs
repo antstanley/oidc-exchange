@@ -251,7 +251,7 @@ pub trait SessionRepository: Send + Sync {
     /// (Postgres, SQLite, LMDB) the sweep also reclaims expired single-use
     /// records written by [`Self::put_single_use`], and the returned count
     /// covers those too; on stores with native expiry (DynamoDB TTL, Valkey
-    /// `SET EX`) single-use records need no sweep. Correctness of
+    /// `SET PX`) single-use records need no sweep. Correctness of
     /// [`Self::put_single_use`] / [`Self::take_single_use`] never depends on
     /// this having run — both evaluate `expires_at` themselves.
     async fn cleanup_expired_sessions(&self) -> Result<u64>;

@@ -3209,8 +3209,9 @@ impl SessionRepository for DynamoRepository {
     /// hash no family claims, deletes exactly the `SESSION#`/`RETIRED#` items
     /// they name, and removes their family keys and live hashes from the
     /// roster on condition that those hashes are still live there. A refresh
-    /// of a matching session retries (bounded by [`REVOCATION_MAX_ATTEMPTS`]),
-    /// while everything else that happens to the roster is ignored.
+    /// or sign-out of a matching session, a pruning that ended it, or another
+    /// revocation retries (bounded by [`REVOCATION_MAX_ATTEMPTS`]), while
+    /// everything else that happens to the roster is ignored.
     ///
     /// The count is deduplicated across attempts by family id (and legacy
     /// hash), so a retry that re-names an already-deleted family cannot
@@ -4361,10 +4362,9 @@ mod tests {
     /// positive per the constructor's precondition.
     const TEST_REUSE_RETENTION_SECS: u64 = 3600;
 
-    /// Name of the global secondary index the test tables create, as the
-    /// reference tables do. No code path reads it (listings and revocations
-    /// enumerate the user-item roster), but session and retirement items
-    /// still carry GSI1 keys.
+    /// Name of the global secondary index the test tables create. No code
+    /// path reads it (listings and revocations enumerate the user-item
+    /// roster), but session and retirement items still carry GSI1 keys.
     const GSI1_NAME: &str = "GSI1";
 
     /// Endpoint of the AWS emulator the `#[ignore]`d tests run against:

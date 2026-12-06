@@ -148,10 +148,10 @@ pub fn session_to_item(session: &Session) -> HashMap<String, AttributeValue> {
 
     // GSI1 keys: the owning user's partition, and a `FAM#…` sort key that
     // groups every generation of one sign-in under its stable family id. They
-    // are still written because the reference tables define the index, but no
-    // code path queries it: listings and revocations read the authoritative
-    // user-item roster instead, because the index is eventually consistent
-    // and can omit a session written moments earlier.
+    // are still written, but no code path queries the index: listings and
+    // revocations read the authoritative user-item roster instead, because
+    // the index is eventually consistent and can omit a session written
+    // moments earlier.
     item.insert(
         "GSI1pk".to_string(),
         AttributeValue::S(format!("USER#{}", session.user_id)),

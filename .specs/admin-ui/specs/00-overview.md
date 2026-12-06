@@ -2,8 +2,8 @@
 
 **Status:** Implemented · **Date:** 2026-12-05 · **Owner:** Ant Stanley · **Scope:** apps/admin-ui
 
-A SvelteKit web console for operators to view stats and manage users, claims, and sessions. It
-is a separate service that talks to the OIDC exchange service's internal API; it is not part of
+A SvelteKit web console for operators to view stats and manage users and their claims. It has no
+session pages yet (see the open questions). It is a separate service that talks to the OIDC exchange service's internal API; it is not part of
 the Rust binary.
 
 > **Read first:** [.specs/architecture-principles.md](../../architecture-principles.md). The
@@ -87,13 +87,18 @@ Server-side wrapper over the service internal routes, base `INTERNAL_API_URL` (d
 mirrors the service `User` (as `User`) and `AdminStats` (as `Stats`)
 ([service/specs/01-domain-model.md](../../service/specs/01-domain-model.md)).
 
-Every request resolves one operator credential from the server environment, in this order:
+Every request resolves one operator credential from the server environment
+(`resolveOperatorCredential`). An unset variable and an empty one are the same. It first checks
+that `INTERNAL_API_CLIENT_CERT` and `INTERNAL_API_CLIENT_KEY` are both set or both unset: with
+only one of the two set, every call fails with `InternalApiConfigurationError`, even when
+`INTERNAL_API_TOKEN` or `INTERNAL_API_SECRET` is set, so a half-configured certificate never
+falls back to another credential. Then it takes the first of these that is set:
 
 1. `INTERNAL_API_TOKEN`: an operator token, sent as `Authorization: Bearer …`.
 2. `INTERNAL_API_CLIENT_CERT` and `INTERNAL_API_CLIENT_KEY`: a PEM client certificate and key,
    presented over mutual TLS through `node:https` (`src/lib/tls-transport.ts`) with no
-   `Authorization` header. Setting only one of the two is a configuration error, not a fallback
-   to the next credential.
+   `Authorization` header. This transport always speaks TLS, whatever the scheme of
+   `INTERNAL_API_URL`, and connects to port 443 when the URL names no port.
 3. `INTERNAL_API_SECRET`: the compatibility shared secret, sent as `Authorization: Bearer …`.
 
 With none of them set, every call fails with `InternalApiConfigurationError`.
@@ -103,7 +108,10 @@ The client calls `GET /internal/stats`; `GET /internal/users` with `cursor` and 
 most 1000 pages); `POST /internal/users`; `GET/PATCH/DELETE /internal/users/:id`; the four
 `/internal/users/:id/claims` verbs; the per-user session routes (list, revoke one, revoke all,
 narrow scopes); and the OAuth transaction routes (read, approve, deny). A non-2xx response
-becomes an `InternalApiError` carrying the status and the body's `error` code.
+becomes an `InternalApiError` carrying the status and the body's `error` code (`unknown_error`
+when the body is not JSON or has none); `getUser` alone answers a `404` with `null` instead. A
+listing that `listUsers` has not finished after 1000 pages fails with an `InternalApiError`
+`pager_exhausted`.
 
 ## Environment
 
@@ -154,8 +162,8 @@ or a service `[token] audience` that differs from `ADMIN_UI_AUDIENCE` admits no 
 
 - A `/sessions` list view and an in-UI audit-log viewer are not implemented (the service has no
   list-all-sessions endpoint). The client has the per-user session calls, but no page uses them
-yet; from the console, a user's sessions end only when the user is suspended or deleted. The provider-redirect
-  flow is not built, so no `login/callback` route is public. If built later, its cross-site return
-  needs `SameSite=Lax` or a same-site landing hop.
+  yet; from the console, a user's sessions end only when the user is suspended or deleted. The
+  provider-redirect flow is not built, so no `login/callback` route is public. If built later,
+  its cross-site return needs `SameSite=Lax` or a same-site landing hop.
 - Whether this private package is deployed is unresolved. CI lints, format-checks, type-checks,
   and tests it, but does not build a release artifact.

@@ -193,9 +193,9 @@ the roster has changed by then: for `revoke_family` the family's `live` hash mus
 `revoke_all_user_sessions` the whole `sessions` set and the whole `families` map. If it fails, another
 write to the roster has come in between: for `revoke_family`, a refresh or sign-out of that family, a
 pruning that ended its live session or removed it, or another revocation that removed it; for
-`revoke_all_user_sessions`, any write to the roster,
-such as a sign-in, a refresh, a sign-out, a pruning or another revocation. The revocation then starts
-again from the new roster. The check is part of the write because a session stored between the two would
+`revoke_all_user_sessions`, any write that changes `sessions` or `families`, such as a sign-in, a
+refresh, a sign-out, a pruning or another revocation. The revocation then starts again from the new
+roster. The check is part of the write because a session stored between the two would
 disappear from the roster while it is live, and no listing or revocation would find it again.
 `revoke_all_user_sessions` compares `families` as well because `sessions` alone can return to what was
 read: a sign-in, a refresh of it and its sign-out leave `sessions` as it was, and add a family with no
@@ -215,7 +215,7 @@ Both return the count: for `revoke_family` the count is records removed (live pl
 session write becomes a transaction touching the user item, so a single user's concurrent
 logins now contend on one item, and that item grows with the user's sessions and retirement
 items. That is the price of a revocation that means what it says; SR5 in the conformance suite
-([02-ports-and-adapters.md](02-ports-and-adapters.md)) is what proves it. Each entry under `families.<family_id>` in the user item (`pk = USER#<user_id>`, `sk = USER`) also carries `session_kind` (`S`: `"first_party"` or `"oauth_client"`), written transactionally by `store_refresh_token` and preserved (or materialized for pre-migration families) by `rotate_refresh_token`; pre-migration roster entries omitting `session_kind` read back as `SessionKind::FirstParty`, and any pre-rotation hash in `sessions` unclaimed by `families` likewise counts as `SessionKind::FirstParty`. `revoke_user_sessions_by_kind` runs the same strongly consistent read-delete-update loop bounded by `REVOCATION_MAX_ATTEMPTS`: it filters `roster.families` (and unclaimed `sessions` hashes when `session_kind == FirstParty`) by `session_kind`, batch-deletes only matching `SESSION#` and `RETIRED#` items, and removes only the matching `families.#f…` keys and (when non-empty, respecting DynamoDB's non-empty `SS` constraint) their live hashes from `sessions` via chunked `UpdateItem`s, each conditioned on `sessions` still containing those hashes (a refresh of one of them fails it and starts the next attempt, and other changes to the roster are ignored), leaving all non-matching families and retirement records intact. Live-family counts are deduplicated by family id (and legacy hash) across retries so a retry never double-counts an already-deleted family.
+([02-ports-and-adapters.md](02-ports-and-adapters.md)) is what proves it. Each entry under `families.<family_id>` in the user item (`pk = USER#<user_id>`, `sk = USER`) also carries `session_kind` (`S`: `"first_party"` or `"oauth_client"`), written transactionally by `store_refresh_token` and preserved (or materialized for pre-migration families) by `rotate_refresh_token`; pre-migration roster entries omitting `session_kind` read back as `SessionKind::FirstParty`, and any pre-rotation hash in `sessions` unclaimed by `families` likewise counts as `SessionKind::FirstParty`. `revoke_user_sessions_by_kind` runs the same strongly consistent read-delete-update loop bounded by `REVOCATION_MAX_ATTEMPTS`: it filters `roster.families` (and unclaimed `sessions` hashes when `session_kind == FirstParty`) by `session_kind`, batch-deletes only matching `SESSION#` and `RETIRED#` items, and removes only the matching `families.#f…` keys and (when non-empty, respecting DynamoDB's non-empty `SS` constraint) their live hashes from `sessions` via chunked `UpdateItem`s, each conditioned on `sessions` still containing those hashes (whatever takes one of them out of `sessions` in between fails it and starts the next attempt: a refresh or sign-out of that session, a pruning that ended it, or another revocation; other changes to the roster are ignored), leaving all non-matching families and retirement records intact. Live-family counts are deduplicated by family id (and legacy hash) across retries so a retry never double-counts an already-deleted family.
 
 **Pruning the roster.** A sign-in adds about 260 bytes to the roster item and a refresh adds 64. DynamoDB
 refuses to let an item grow beyond 400 KB, and then the user can neither sign in nor refresh. But it does
@@ -276,8 +276,8 @@ item (`EXT#<provider>#<external_id>` / `UNIQUE`, attribute `user_id`) and an emp
 `attribute_not_exists(pk)`, making `(provider, external_id)` unique at write time. A
 `TransactionCanceledException` whose cancellation reasons include `ConditionalCheckFailed`
 means the guard already existed (a racing duplicate `create_user`) and is mapped to
-`Error::Conflict`. A `TransactionConflict` cancellation (another sign-up or status change writing the
-`STATS#USERS` counters at that moment) writes nothing and is retried with backoff, up to
+`Error::Conflict`. A `TransactionConflict` cancellation or a `TransactionInProgressException` (another
+sign-up or status change writing the `STATS#USERS` counters at that moment) writes nothing and is retried with backoff, up to
 `UPDATE_MAX_ATTEMPTS`; any other transaction failure (e.g. a missing table, throttling) maps to
 `Error::StoreError`. Guard items for users written before this invariant existed are backfilled
 by `DynamoRepository::backfill_uniqueness_guards`, a one-off, idempotent migration step (each
