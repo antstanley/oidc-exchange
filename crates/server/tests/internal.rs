@@ -1252,6 +1252,34 @@ async fn invalid_recount_start_is_400_before_the_store_is_asked() {
     assert!(repo.recount_modes().is_empty(), "the store was never asked");
 }
 
+/// A caller who is not an operator is refused before `start` is looked at:
+/// `401`, whatever the query says, and the store is not asked.
+#[tokio::test]
+async fn recount_start_is_not_checked_for_a_caller_who_is_not_an_operator() {
+    let (app, repo) = build_admin_plane_with_store();
+    for query in ["", "?start=true", "?start=yes", "?start=true&start=true"] {
+        for authorization in [None, Some("Bearer not-the-secret")] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(format!("/internal/stats/recount{query}"));
+            if let Some(authorization) = authorization {
+                request = request.header("authorization", authorization);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{query} {authorization:?}"
+            );
+        }
+    }
+    assert!(repo.recount_modes().is_empty(), "the store was never asked");
+}
+
 /// The admin plane over one shared mock store (users and sessions together),
 /// returned alongside the store so tests can seed it.
 fn build_admin_plane_with_store() -> (Router, MockRepository) {

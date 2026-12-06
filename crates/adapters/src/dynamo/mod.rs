@@ -451,7 +451,10 @@ enum RecountWork {
 }
 
 /// The epoch and position of the recount that the counter item says is
-/// running, if one is.
+/// running, if one is. A recount runs in an epoch that a start named, so an
+/// item marked running without an epoch (only a hand-written one can be) has
+/// no running recount: the stats do not report one, a step that may not start
+/// reports the state of the counts, and a start replaces it.
 fn running_recount(
     item: Option<&HashMap<String, AttributeValue>>,
 ) -> Option<(CountEpoch, Option<String>)> {
@@ -2093,11 +2096,9 @@ impl DynamoRepository {
                 }
             };
         }
-        let running = item
-            .get(RECOUNT_STATE_ATTR)
-            .and_then(|state| state.as_s().ok())
-            .is_some_and(|state| state == RECOUNT_RUNNING);
-        let recount = if running {
+        // The same test as a recount step makes, so that the stats and
+        // `recount_users` say the same of one counter item.
+        let recount = if running_recount(Some(&item)).is_some() {
             Some(UserCountsRecount::Running)
         } else if clamped_any {
             Some(UserCountsRecount::Needed)
@@ -2188,7 +2189,7 @@ impl DynamoRepository {
 
     /// Start a recount in a fresh epoch, replacing `current`, with every
     /// bucket at zero. The fresh epoch, or `None` if the counter is no longer
-    /// in `current` or a recount is running.
+    /// in `current` or a recount is running in it.
     async fn start_recount(&self, current: &CountEpoch) -> Result<Option<CountEpoch>> {
         let fresh = CountEpoch::fresh();
         let (as_read, as_read_value) = current.condition("#epoch", ":as_read");
@@ -2203,8 +2204,12 @@ impl DynamoRepository {
                  #deleted = :zero, #recount = :running, recount_started_at = :now \
                  REMOVE #cursor, #completed_at",
             )
+            // A recount is running only in an epoch (`running_recount`). A
+            // counter marked running without one was written by hand; no step
+            // can carry on with it, so a start replaces it.
             .condition_expression(format!(
-                "{as_read} AND (attribute_not_exists(#recount) OR #recount <> :running)"
+                "{as_read} AND (attribute_not_exists(#recount) OR #recount <> :running \
+                 OR attribute_not_exists(#epoch))"
             ))
             .expression_attribute_names("#epoch", COUNTER_EPOCH_ATTR)
             .expression_attribute_names("#active", "active")
@@ -8183,6 +8188,56 @@ mod tests {
         let _ = client.delete_table().table_name(TABLE).send().await;
     }
 
+    /// A counter item marked `running` without an epoch, which only a hand
+    /// edit can leave behind, has no recount that a step could carry on with.
+    /// The stats and a step that may not start say so, and a start replaces
+    /// it instead of being refused for ever.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_start_replaces_a_counter_marked_running_without_an_epoch() {
+        const TABLE: &str = "oidc-exchange-test-recount-no-epoch";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let ids = seed_uncounted_users(&client, TABLE, 9, "recount_no_epoch").await;
+        client
+            .put_item()
+            .table_name(TABLE)
+            .item("pk", AttributeValue::S(STATS_COUNTER_PK.to_string()))
+            .item("sk", AttributeValue::S(STATS_COUNTER_SK.to_string()))
+            .item("active", AttributeValue::N("4".to_string()))
+            .item(
+                RECOUNT_STATE_ATTR,
+                AttributeValue::S(RECOUNT_RUNNING.to_string()),
+            )
+            .send()
+            .await
+            .expect("write the counter by hand");
+
+        let mut repo =
+            DynamoRepository::new(client.clone(), TABLE.to_string(), TEST_REUSE_RETENTION_SECS);
+        repo.recount_tuning = SMALL_STEPS;
+        assert_eq!(
+            repo.count_users().await.expect("count_users").recount,
+            None,
+            "no recount runs without an epoch"
+        );
+        assert_eq!(
+            repo.recount_users(UserRecountMode::Continue)
+                .await
+                .expect("a step that may not start")
+                .state,
+            UserRecountState::Idle,
+            "as the stats say"
+        );
+        assert_eq!(counter_epoch(&client, TABLE).await, None, "nothing written");
+
+        let (_, counted) = recount_to_completion(&repo).await;
+        assert_eq!(counted, ids.len() as u64);
+        assert_counts_are_right(&repo, &client, TABLE).await;
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
     /// The active-session count obeys its named TTL: one walk populates the
     /// cache, calls inside the window are served without touching DynamoDB,
     /// and expiry forces exactly one refresh that sees newer sessions.
@@ -12393,6 +12448,225 @@ mod tests {
                 counted: 0,
             }
         );
+    }
+
+    /// The start of a recount is a plain `UpdateItem` of the counter item,
+    /// which DynamoDB refuses while a sign-up's transaction is writing that
+    /// item. The step sends it again; if it is refused every time, the step
+    /// fails as a conflict (a `409`, which the caller repeats), having
+    /// started nothing.
+    #[tokio::test]
+    async fn a_start_that_collides_with_a_sign_up_is_sent_again() {
+        use wiremock::{MockServer, ResponseTemplate};
+
+        let transaction_conflict = || {
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "__type": "com.amazonaws.dynamodb.v20120810#TransactionConflictException",
+                "message": "Transaction is ongoing for the item",
+            }))
+        };
+        let never_recounted = || counter_answer(serde_json::json!({ "active": { "N": "3" } }));
+
+        // Refused twice, then written: the step goes on with its recount.
+        let server = MockServer::start().await;
+        calls("GetItem")
+            .respond_with(never_recounted())
+            .expect(1)
+            .mount(&server)
+            .await;
+        calls("UpdateItem")
+            .and(wiremock::matchers::body_string_contains(":zero"))
+            .respond_with(transaction_conflict())
+            .up_to_n_times(2)
+            .expect(2)
+            .mount(&server)
+            .await;
+        calls("UpdateItem")
+            .and(wiremock::matchers::body_string_contains(":zero"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .named("the start, sent a third time")
+            .mount(&server)
+            .await;
+        calls("Scan")
+            .respond_with(last_empty_page())
+            .expect(1)
+            .mount(&server)
+            .await;
+        calls("UpdateItem")
+            .and(wiremock::matchers::body_string_contains(RECOUNT_COMPLETE))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let step = repo_at(&server)
+            .recount_users(UserRecountMode::Start)
+            .await
+            .expect("a start that was sent again");
+        assert_eq!(step.state, UserRecountState::Complete);
+        server.verify().await;
+
+        // Refused every time: a conflict, after a bounded number of tries.
+        let server = MockServer::start().await;
+        calls("GetItem")
+            .respond_with(never_recounted())
+            .expect(1)
+            .mount(&server)
+            .await;
+        calls("UpdateItem")
+            .respond_with(transaction_conflict())
+            .expect(u64::from(RECOUNT_MAX_ATTEMPTS))
+            .mount(&server)
+            .await;
+        calls("Scan")
+            .respond_with(last_empty_page())
+            .expect(0)
+            .mount(&server)
+            .await;
+        let step = repo_at(&server).recount_users(UserRecountMode::Start).await;
+        assert!(matches!(step, Err(Error::Conflict { .. })), "{step:?}");
+        server.verify().await;
+    }
+
+    /// A counter that keeps changing under a start without another step
+    /// starting a recount (here it is refused while it names no epoch at
+    /// all) is tried a bounded number of times, then reported as a conflict.
+    #[tokio::test]
+    async fn a_start_that_is_refused_without_another_start_gives_up() {
+        use wiremock::{MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        calls("GetItem")
+            .respond_with(counter_answer(
+                serde_json::json!({ "active": { "N": "3" } }),
+            ))
+            .expect(1 + u64::from(RECOUNT_START_ATTEMPTS))
+            .mount(&server)
+            .await;
+        calls("UpdateItem")
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "__type": "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException",
+                "message": "The conditional request failed",
+            })))
+            .expect(u64::from(RECOUNT_START_ATTEMPTS))
+            .mount(&server)
+            .await;
+        calls("Scan")
+            .respond_with(last_empty_page())
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let step = repo_at(&server).recount_users(UserRecountMode::Start).await;
+        assert!(matches!(step, Err(Error::Conflict { .. })), "{step:?}");
+        server.verify().await;
+    }
+
+    /// For one counter item, a step that may not start and the stats
+    /// (`users.recount` on `GET /internal/stats`) say the same: `needed`
+    /// together, and `complete` or `idle` only when the stats report nothing
+    /// wrong. That includes a counter marked `running` without an epoch,
+    /// which has no recount to carry on with.
+    #[tokio::test]
+    async fn a_step_that_may_not_start_agrees_with_the_stats() {
+        use wiremock::MockServer;
+
+        let running = serde_json::json!({ "S": RECOUNT_RUNNING });
+        let complete = serde_json::json!({ "S": RECOUNT_COMPLETE });
+        for (counter, expected) in [
+            (None, UserRecountState::Idle),
+            (
+                Some(serde_json::json!({ "active": { "N": "4" } })),
+                UserRecountState::Idle,
+            ),
+            (
+                Some(serde_json::json!({ "active": { "N": "-2" } })),
+                UserRecountState::Needed,
+            ),
+            (
+                Some(serde_json::json!({ "active": { "S": "four" } })),
+                UserRecountState::Needed,
+            ),
+            (
+                Some(serde_json::json!({
+                    "epoch": { "S": "epoch-1" }, "recount": complete, "active": { "N": "4" },
+                })),
+                UserRecountState::Complete,
+            ),
+            (
+                Some(serde_json::json!({
+                    "epoch": { "S": "epoch-1" }, "recount": complete, "deleted": { "N": "-1" },
+                })),
+                UserRecountState::Needed,
+            ),
+            // Marked running by hand, in no epoch.
+            (
+                Some(serde_json::json!({ "recount": running, "active": { "N": "4" } })),
+                UserRecountState::Idle,
+            ),
+            (
+                Some(serde_json::json!({ "recount": running, "active": { "N": "-4" } })),
+                UserRecountState::Needed,
+            ),
+            // A recount state that is not text, or not one the service writes.
+            (
+                Some(serde_json::json!({ "epoch": { "S": "epoch-1" }, "recount": { "N": "1" } })),
+                UserRecountState::Idle,
+            ),
+            (
+                Some(
+                    serde_json::json!({ "epoch": { "S": "epoch-1" }, "recount": { "S": "paused" } }),
+                ),
+                UserRecountState::Idle,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let answer = match &counter {
+                Some(fields) => counter_answer(fields.clone()),
+                None => wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})),
+            };
+            calls("GetItem")
+                .respond_with(answer)
+                .expect(2)
+                .mount(&server)
+                .await;
+            let repo = repo_at(&server);
+            let step = repo
+                .recount_users(UserRecountMode::Continue)
+                .await
+                .expect("a step");
+            assert_eq!(step.state, expected, "counter {counter:?}");
+            let stats = repo.count_users().await.expect("count_users").recount;
+            let agreed = match expected {
+                UserRecountState::Needed => Some(UserCountsRecount::Needed),
+                _ => None,
+            };
+            assert_eq!(stats, agreed, "counter {counter:?}");
+            // Nothing but the two reads of the counter item.
+            let requests = server.received_requests().await.expect("requests");
+            assert_eq!(requests.len(), 2, "counter {counter:?}");
+            server.verify().await;
+        }
+
+        // And a recount that is running, in an epoch, is `running` in both.
+        let server = MockServer::start().await;
+        calls("GetItem")
+            .respond_with(recount_counter(RECOUNT_RUNNING))
+            .mount(&server)
+            .await;
+        let stats = repo_at(&server).count_users().await.expect("count_users");
+        assert_eq!(stats.recount, Some(UserCountsRecount::Running));
+        assert!(running_recount(Some(&HashMap::from([
+            (
+                COUNTER_EPOCH_ATTR.to_string(),
+                AttributeValue::S("epoch-1".to_string())
+            ),
+            (
+                RECOUNT_STATE_ATTR.to_string(),
+                AttributeValue::S(RECOUNT_RUNNING.to_string())
+            ),
+        ])))
+        .is_some());
     }
 
     /// A status change that collides with another write to the user or the
