@@ -23,8 +23,8 @@ changed.
   [IAM permissions](https://oidc-exchange.iamstan.dev/deployment/aws-lambda/#iam-permissions) in
   the AWS Lambda guide and [IAM roles](https://oidc-exchange.iamstan.dev/deployment/ecs-fargate/#iam-roles)
   in the ECS guide: `GetItem`, `BatchGetItem`, `PutItem`, `UpdateItem`, `DeleteItem`,
-  `BatchWriteItem` and `Scan` (the guides also grant `Query`). The policies that the 0.7.0 docs
-  gave left some of these out:
+  `BatchWriteItem` and `Scan`. (Earlier versions of the guides also granted `Query`, which the
+  service has not used since 0.3.0.) The policies that the 0.7.0 docs gave left some of these out:
   - the AWS Lambda guide: `dynamodb:BatchGetItem` and `dynamodb:Scan`
   - the ECS guide: `dynamodb:BatchGetItem` and `dynamodb:Scan`
   - the ECS Terraform example: `dynamodb:BatchGetItem` and `dynamodb:BatchWriteItem`

@@ -103,6 +103,10 @@ To upgrade, follow [Build the Auth Service](#build-the-auth-service) again, incl
 
 This example swaps keys in a single deploy and accepts that short interruption. If you need zero-downtime rotation, see [Rotate signing keys](https://oidc-exchange.iamstan.dev/guides/key-rotation/).
 
+### Upgrading a stack whose table has the `GSI1` index
+
+Earlier versions of this example gave the table a global secondary index, `GSI1`, and granted the auth Lambda `dynamodb:Query` on it. No version of the service since 0.3.0 reads the index, so this version defines neither. Running `npx cdk deploy` on a stack that was created from an earlier version deletes the index. The table and its items stay, and the service keeps working while the index is deleted.
+
 ## Test
 
 1. Open the **ApiUrl** from the CDK stack outputs in your browser

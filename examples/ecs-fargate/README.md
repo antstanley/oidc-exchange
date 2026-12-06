@@ -112,12 +112,18 @@ Two later changes also reach an existing stack:
   access tokens with the placeholder audience `https://api.example.com`. Set that to keep your
   tokens unchanged, or set your API's URL: new sign-ins get it at once and existing sessions at
   their next refresh, so your API has to accept both until the older access tokens expire (15
-  minutes by default). The config in your image and the task definition must change together, so
-  build and push the image first, as in steps 1 to 3 above.
+  minutes by default). The config in your image and the task definition must change together: a
+  container with the new `config/fargate.toml` and the old task definition fails at startup,
+  because `AUDIENCE_URL` is not set, and the old image ignores `audience_url`. So follow steps 1
+  to 3 of this section: push the new image under a new tag, set `container_image` to that tag,
+  and run `terraform apply`. Do not overwrite the tag that your running tasks use.
 - **The table's index:** earlier versions gave the DynamoDB table a global secondary index,
   `GSI1`. No version since 0.3.0 reads it, so this version no longer defines it, and
   `terraform apply` deletes it. The items stay, and writes get cheaper. Keep the index while any
-  instance of 0.2.0 or earlier uses the table.
+  instance of 0.2.0 or earlier uses the table. To keep it, before you apply, add the `GSI1pk` and
+  `GSI1sk` attributes and the `global_secondary_index` block back to `aws_dynamodb_table.main` in
+  `infra/main.tf`, and add `dynamodb:Query` and the resource
+  `"${aws_dynamodb_table.main.arn}/index/*"` back to the task role's DynamoDB statement.
 
 ## Cleanup
 
