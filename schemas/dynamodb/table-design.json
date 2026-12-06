@@ -38,7 +38,7 @@
     },
     "count_by_status": {
       "operation": "GetItem (consistent)",
-      "description": "Reads the three counts from the UserStatsCounter item. A missing item reads as no users. A count below zero or not a whole number reads as 0 and logs a warning (counter_clamped = true).",
+      "description": "Reads the three counts from the UserStatsCounter item. A missing item reads as no users. A count below zero or not a whole number reads as 0 and logs a warning (counter_clamped = true), at most once an hour per process for an unchanged value.",
       "pk": "STATS#USERS",
       "sk": "COUNTS"
     },

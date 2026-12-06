@@ -319,7 +319,13 @@ makes a retried status change find the new status and adjust nothing. A user ite
 outside the adapter (a restore or an import) has the same effect as an old one.
 `count_by_status` reads a bucket below zero, or one that is not a whole number, as `0` and logs
 a warning (`counter_clamped = true`, with `bucket` and the `observed` value) rather than
-failing, so `GET /internal/stats` keeps answering. Such a table under-reports those buckets
+failing, so `GET /internal/stats` keeps answering. The bucket keeps its stored value, so the
+warning is not logged on every read: a process logs it when it first reads the bucket that
+way, when the stored value changes, and once an hour while it stays the same
+(`COUNTER_CLAMP_WARNING_INTERVAL`); the reads in between log at debug level. A bucket that is
+not a number at all (written by hand) also reads as `0`, and `observed` then names only its
+type; the writers do not tolerate it, because DynamoDB refuses the `ADD` and with it the
+user write in the same transaction. Such a table under-reports those buckets
 until the counters are recomputed from the `PROFILE` items, which needs a full scan while no
 user is written. The adapter has no step for that.
 

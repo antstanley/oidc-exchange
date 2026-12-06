@@ -813,12 +813,7 @@ impl AppService {
         let deleted = *user_counts.get("deleted").unwrap_or(&0);
 
         Ok(AdminStats {
-            users: UserStats {
-                total: active + suspended + deleted,
-                active,
-                suspended,
-                deleted,
-            },
+            users: UserStats::from_counts(active, suspended, deleted),
             sessions: SessionStats {
                 active: active_sessions,
             },
@@ -881,7 +876,40 @@ pub struct UserStats {
     pub deleted: u64,
 }
 
+impl UserStats {
+    /// The counts for each status and their total.
+    ///
+    /// A store reports what it holds, and a counter item edited by hand can
+    /// hold any `u64`. The total therefore saturates: an overflowing sum must
+    /// not fail the stats request, or wrap round to a small total.
+    fn from_counts(active: u64, suspended: u64, deleted: u64) -> Self {
+        Self {
+            total: active.saturating_add(suspended).saturating_add(deleted),
+            active,
+            suspended,
+            deleted,
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SessionStats {
     pub active: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UserStats;
+
+    #[test]
+    fn user_stats_total_saturates_instead_of_overflowing() {
+        let stats = UserStats::from_counts(3, 2, 1);
+        assert_eq!(stats.total, 6);
+
+        let stats = UserStats::from_counts(u64::MAX, 1, u64::MAX);
+        assert_eq!(stats.total, u64::MAX);
+        assert_eq!(stats.active, u64::MAX);
+        assert_eq!(stats.suspended, 1);
+        assert_eq!(stats.deleted, u64::MAX);
+    }
 }
