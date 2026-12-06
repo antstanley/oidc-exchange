@@ -352,12 +352,12 @@ impl<S: SessionRepository> SessionRepository for Overlap<S> {
     }
 
     /// `/token` may call this, but not a sign-out.
-    async fn revoke_family(&self, family_id: &str) -> Result<u64> {
+    async fn revoke_family(&self, user_id: &str, family_id: &str) -> Result<u64> {
         assert!(
             self.meanwhile.lock().await.tab.is_none(),
-            "this scans the whole table on DynamoDB"
+            "a sign-out keeps the retirement records that this deletes"
         );
-        self.sessions.revoke_family(family_id).await
+        self.sessions.revoke_family(user_id, family_id).await
     }
 
     // Everything else goes straight to the store.

@@ -664,7 +664,8 @@ pub async fn assert_older_generation_resolves_as_retired<S: SessionRepository + 
 /// **SR5 (revocation completeness).** `revoke_family` removes the family's
 /// live generation *and* every retained retirement record, returns their
 /// combined count, and touches nothing outside the family. Negative space:
-/// a second revocation of the same (now empty) family reports `0` — the
+/// a revocation that names another user as the owner removes nothing; a
+/// second revocation of the same (now empty) family reports `0` — the
 /// count is honest about work not done — and an unknown but well-formed
 /// family id also reports `Ok(0)` rather than erroring.
 pub async fn assert_family_revocation_removes_everything_and_returns_count<
@@ -696,9 +697,35 @@ pub async fn assert_family_revocation_removes_everything_and_returns_count<
         .await
         .expect("active count before revocation");
 
+    // Named with another owner, family A stays whole: neither its live
+    // generation nor its retirement record is touched.
+    assert_eq!(
+        repo.revoke_family("usr_someone_else", &family_a.family_id)
+            .await
+            .expect("revoke family A as another user's"),
+        0,
+        "a family must not be revoked under another user's id"
+    );
+    assert_eq!(
+        repo.resolve_refresh_token(family_a.gen1.refresh_token_hash.expose())
+            .await
+            .expect("resolve family A's live generation"),
+        RefreshResolution::Live(family_a.gen1.clone()),
+        "another user's revocation must leave the live generation"
+    );
+    assert!(
+        matches!(
+            repo.resolve_refresh_token(family_a.gen0.refresh_token_hash.expose())
+                .await
+                .expect("resolve family A's retired generation"),
+            RefreshResolution::Superseded { .. }
+        ),
+        "another user's revocation must leave the retirement record"
+    );
+
     // Family A: one live generation (gen1) + one retirement record (gen0).
     let removed = repo
-        .revoke_family(&family_a.family_id)
+        .revoke_family(&family_a.user_id, &family_a.family_id)
         .await
         .expect("revoke family A");
     assert_eq!(
@@ -745,16 +772,19 @@ pub async fn assert_family_revocation_removes_everything_and_returns_count<
 
     // The count is honest: nothing left to remove, nothing reported.
     assert_eq!(
-        repo.revoke_family(&family_a.family_id)
+        repo.revoke_family(&family_a.user_id, &family_a.family_id)
             .await
             .expect("second revoke of family A"),
         0,
         "revoking an already-empty family must report zero removals"
     );
     assert_eq!(
-        repo.revoke_family(&fixture_family_id(&format!("{tag}:family:never-created")))
-            .await
-            .expect("revoke of an unknown family"),
+        repo.revoke_family(
+            &family_a.user_id,
+            &fixture_family_id(&format!("{tag}:family:never-created"))
+        )
+        .await
+        .expect("revoke of an unknown family"),
         0,
         "revoking an unknown well-formed family id must report zero, not error"
     );
@@ -1044,7 +1074,9 @@ pub async fn assert_listing_returns_live_generations_newest_first<S: SessionRepo
     );
 
     // Revocation removes a family from the listing.
-    repo.revoke_family(&newest.family_id).await.expect("revoke");
+    repo.revoke_family(&user, &newest.family_id)
+        .await
+        .expect("revoke");
     let after = repo.list_live_sessions(&user, at, 50).await.expect("list");
     assert_eq!(after.len(), 2, "a revoked family must leave the listing");
 }
@@ -1243,7 +1275,7 @@ pub async fn assert_revocation_during_a_refresh_leaves_nothing_live<
             let refresh = repo.rotate_refresh_token(gen0.refresh_token_hash.expose(), &gen1);
             let revoke = async {
                 match method {
-                    "family" => repo.revoke_family(&chain.family_id).await,
+                    "family" => repo.revoke_family(user, &chain.family_id).await,
                     "all" => repo.revoke_all_user_sessions(user).await,
                     _ => {
                         repo.revoke_user_sessions_by_kind(user, SessionKind::OauthClient)

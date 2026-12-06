@@ -9,7 +9,7 @@
       {
         "index_name": "GSI1",
         "required": false,
-        "description": "Not needed. Session and retirement items still carry GSI1pk/GSI1sk, but no access pattern queries the index (none has since 0.3.0; 0.2.0 and earlier do), so the IAM policy needs no dynamodb:Query and no index resource. The reference tables no longer define it; a table that has it can keep it or delete it.",
+        "description": "Not needed. No access pattern queries the index (none has since 0.3.0; 0.2.0 and earlier do, but only for GSI1sk values beginning SESSION#, which no item written since 0.3.0 has), so the IAM policy needs no dynamodb:Query and no index resource. Session and retirement items written by earlier versions carry GSI1pk/GSI1sk; this version writes them on no item. The reference tables no longer define the index; a table that has it can keep it or delete it.",
         "key_schema": {
           "GSI1pk": { "type": "S" },
           "GSI1sk": { "type": "S" }
@@ -84,8 +84,8 @@
       "description": "Read the session (pk SESSION#<hash>, sk SESSION), then in one transaction delete it, conditioned on attribute_exists(pk), and remove its hash from the user roster's sessions set, leaving its family with an empty live hash. The family's RETIRED# items stay. Returns false when the session is not there, for example because a refresh replaced it. A TransactionConflict is tried again, at most REVOCATION_MAX_ATTEMPTS times in all."
     },
     "revoke_family": {
-      "operation": "Scan (consistent, filter family_id = :fid, projection user_id) + GetItem (consistent) + BatchWrite (delete) + UpdateItem (conditioned)",
-      "description": "The family id does not name its user, so a strongly consistent Scan of the whole table finds the users whose items carry it, repeated once if it finds none, because a refresh during the scan can move the family's items past it. For each user, read the roster, batch delete the SESSION# and RETIRED# items it names for the family, and remove the family and its live hash from the roster on condition that the live hash is unchanged; a failed condition, or a conflict with a transaction on the roster, starts again from the read, at most REVOCATION_MAX_ATTEMPTS times. Returns the number of items the roster named: the live session and each retirement item, each counted once across retries."
+      "operation": "GetItem (consistent) + BatchWrite (delete) + UpdateItem (conditioned)",
+      "description": "The caller names the family's owner (it learned it with the family: from the session, the retirement record, the authorization code, or the sub of a verified access token), so no Scan is needed. Read that user's roster (pk USER#<user_id>, sk USER); if it does not name the family (another user's family, one already revoked, one that never existed), remove nothing and return 0 after that one read. Otherwise batch delete the SESSION# and RETIRED# items it names for the family, and remove the family and its live hash from the roster on condition that the live hash is unchanged; a failed condition, or a conflict with a transaction on the roster, starts again from the read, at most REVOCATION_MAX_ATTEMPTS times. Returns the number of items the roster named: the live session and each retirement item, each counted once across retries."
     },
     "revoke_all_user_sessions": {
       "operation": "GetItem (consistent) + BatchWrite (delete) + UpdateItem (conditioned)",
@@ -220,8 +220,8 @@
     "Session": {
       "pk": "SESSION#<refresh_token_hash>",
       "sk": "SESSION",
-      "GSI1pk": "USER#<user_id>",
-      "GSI1sk": "FAM#<family_id>#SESSION#<created_at>",
+      "GSI1pk": "not written; USER#<user_id> on items written by earlier versions",
+      "GSI1sk": "not written; FAM#<family_id>#SESSION#<created_at> on items written by earlier versions",
       "attributes": {
         "user_id": "S",
         "refresh_token_hash": "S",
@@ -246,8 +246,8 @@
     "RetiredRefreshToken": {
       "pk": "RETIRED#<refresh_token_hash>",
       "sk": "RETIRED",
-      "GSI1pk": "USER#<user_id>",
-      "GSI1sk": "FAM#<family_id>#RETIRED#<retired_at>",
+      "GSI1pk": "not written; USER#<user_id> on items written by earlier versions",
+      "GSI1sk": "not written; FAM#<family_id>#RETIRED#<retired_at> on items written by earlier versions",
       "description": "Written by rotate_refresh_token in the same transaction that deletes the session it replaces. Names the successor, so that a replaced token presented again within token.refresh_rotation_grace is answered from the live generation, and one presented later is recognised as reuse for as long as the item is kept: its expires_at (and ttl) is retired_at + token.refresh_reuse_retention, or the session's expires_at if that is earlier. A refresh of a session from before rotation (no family_id) writes none.",
       "attributes": {
         "refresh_token_hash": "S",

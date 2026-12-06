@@ -1777,68 +1777,6 @@ impl DynamoRepository {
         .await
     }
 
-    /// Discover the candidate owner ids of `family_id` by scanning the *base
-    /// table* under strong consistency for any session or retirement item
-    /// carrying the family. This is deliberately not a GSI1 query: the query
-    /// would need the owner id it is trying to discover, and an index read
-    /// could not be made consistent even if it could. A base-table
-    /// `Scan`/`Filter` pair answers from the same committed state the
-    /// strongly consistent `GetItem`s read, so a family written moments ago
-    /// is discoverable now — the GSI-staleness window that strands
-    /// credentials cannot hide an owner from this path.
-    async fn user_ids_for_family(&self, family_id: &str) -> Result<Vec<String>> {
-        assert!(
-            !family_id.is_empty(),
-            "user_ids_for_family: family_id must not be empty"
-        );
-
-        let mut user_ids: Vec<String> = Vec::new();
-        let mut exclusive_start_key: Option<HashMap<String, AttributeValue>> = None;
-
-        loop {
-            let mut scan = self
-                .client
-                .scan()
-                .table_name(&self.table_name)
-                .consistent_read(true)
-                .filter_expression("family_id = :fid")
-                .expression_attribute_values(":fid", AttributeValue::S(family_id.to_string()))
-                .projection_expression("user_id");
-
-            if let Some(ref start_key) = exclusive_start_key {
-                scan = scan.set_exclusive_start_key(Some(start_key.clone()));
-            }
-
-            let result = scan.send().await.map_err(Self::store_err)?;
-
-            for item in result.items.unwrap_or_default() {
-                let user_id = item
-                    .get("user_id")
-                    .and_then(|v| v.as_s().ok())
-                    .ok_or_else(|| Error::StoreError {
-                        detail: format!(
-                            "item carrying family {family_id} is missing its user_id attribute"
-                        ),
-                    })?
-                    .clone();
-                assert!(
-                    !user_id.is_empty(),
-                    "user_ids_for_family: discovered an empty owner id for family {family_id}"
-                );
-                if !user_ids.contains(&user_id) {
-                    user_ids.push(user_id);
-                }
-            }
-
-            match result.last_evaluated_key {
-                Some(key) => exclusive_start_key = Some(key),
-                None => break,
-            }
-        }
-
-        Ok(user_ids)
-    }
-
     /// Send the update with which a revocation drops what it has deleted from
     /// the roster, or a pruning what has ended. Its condition is that the
     /// roster still names the same live sessions (and, for
@@ -1919,9 +1857,9 @@ impl DynamoRepository {
         })
     }
 
-    /// One user's share of [`SessionRepository::revoke_family`]: the
-    /// converging read-delete-clear protocol described there, plus
-    /// the count of the items it deleted.
+    /// The body of [`SessionRepository::revoke_family`]: the converging
+    /// read-delete-clear protocol described there, plus the count of the
+    /// items it deleted.
     async fn revoke_family_for_user(&self, family_id: &str, user_id: &str) -> Result<u64> {
         use futures::StreamExt as _;
 
@@ -3784,11 +3722,18 @@ impl SessionRepository for DynamoRepository {
     }
 
     /// Remove the family's live generation and every retained retirement
-    /// record (SR5), enumerating the authoritative user-item roster under a
-    /// strongly consistent read rather than the eventually consistent GSI —
-    /// an index can omit a session written moments earlier and strand a live
-    /// credential with nothing left to find it. Idempotent: an unknown (but
-    /// well-formed) family id removes nothing and returns `Ok(0)`.
+    /// record (SR5), enumerating the owner's authoritative user-item roster
+    /// under a strongly consistent read rather than the eventually consistent
+    /// GSI — an index can omit a session written moments earlier and strand a
+    /// live credential with nothing left to find it. Idempotent: an unknown
+    /// (but well-formed) family id removes nothing and returns `Ok(0)`, and so
+    /// does a family that `user_id`'s roster does not name, such as one of
+    /// another user.
+    ///
+    /// The caller names the owner, so the family is found with key reads of
+    /// that user's roster and nothing scans the table. Every write that creates
+    /// a family or a member of it updates the owner's roster in the same
+    /// transaction, so the roster names every item this has to delete.
     ///
     /// Each attempt reads the family's roster entry, deletes exactly the
     /// items it names, then removes the family's roster state on condition
@@ -3797,28 +3742,18 @@ impl SessionRepository for DynamoRepository {
     /// bounded by [`REVOCATION_MAX_ATTEMPTS`], erroring rather than reporting
     /// partial success. Once the live item is deleted, any concurrent rotation
     /// loses its own CAS (its delete condition needs that item).
-    #[instrument(skip(self), fields(family_id))]
-    async fn revoke_family(&self, family_id: &str) -> Result<u64> {
+    #[instrument(skip(self), fields(user_id, family_id))]
+    async fn revoke_family(&self, user_id: &str, family_id: &str) -> Result<u64> {
         assert!(
             is_valid_family_id(family_id),
             "revoke_family: malformed family id {family_id:?}"
         );
+        assert!(
+            !user_id.is_empty(),
+            "revoke_family: user_id must not be empty"
+        );
 
-        let mut user_ids = self.user_ids_for_family(family_id).await?;
-        if user_ids.is_empty() {
-            // A refresh during the scan can delete the session before the scan
-            // gets to it, and put its replacement and its retirement record
-            // where the scan has already been. The record stays there, so a
-            // second scan finds it.
-            user_ids = self.user_ids_for_family(family_id).await?;
-        }
-
-        let mut removed: u64 = 0;
-        for user_id in user_ids {
-            removed += self.revoke_family_for_user(family_id, &user_id).await?;
-        }
-
-        Ok(removed)
+        self.revoke_family_for_user(family_id, user_id).await
     }
 
     #[instrument(skip(self), fields(user_id))]
@@ -5434,9 +5369,10 @@ mod tests {
     /// positive per the constructor's precondition.
     const TEST_REUSE_RETENTION_SECS: u64 = 3600;
 
-    /// Name of the global secondary index the test tables create. No code
-    /// path reads it (listings and revocations enumerate the user-item
-    /// roster), but session and retirement items still carry GSI1 keys.
+    /// Name of the global secondary index the test tables create, as a table
+    /// from an earlier deployment may have it. No code path reads it (listings
+    /// and revocations enumerate the user-item roster), and no item this
+    /// version writes carries its keys.
     const GSI1_NAME: &str = "GSI1";
 
     /// Endpoint of the AWS emulator the `#[ignore]`d tests run against:
@@ -8824,7 +8760,7 @@ mod tests {
 
         // Family revocation: one live generation + one retirement record.
         let removed = repo
-            .revoke_family(&chain.family_id)
+            .revoke_family(&chain.user_id, &chain.family_id)
             .await
             .expect("revoke family immediately after writes");
         assert_eq!(
@@ -8964,7 +8900,7 @@ mod tests {
             "the retired generation must join the family's member set"
         );
         assert!(
-            repo.revoke_family(&chain.family_id)
+            repo.revoke_family(&chain.user_id, &chain.family_id)
                 .await
                 .expect("final revoke")
                 >= 2,
@@ -9658,7 +9594,9 @@ mod tests {
         let live = &generations[REFRESHES];
         assert_roster_is_exact(&client, table, user, &[live]).await;
 
-        repo.revoke_family(&live.family_id).await.expect("revoke");
+        repo.revoke_family(&live.user_id, &live.family_id)
+            .await
+            .expect("revoke");
         assert_eq!(retired_item_count(&client, table).await, 0);
 
         let _ = client.delete_table().table_name(table).send().await;
@@ -9874,7 +9812,7 @@ mod tests {
         // The records that are left can still be found and deleted.
         for session in [&revoked, &cut_short] {
             assert_eq!(
-                repo.revoke_family(&session.family_id)
+                repo.revoke_family(&session.user_id, &session.family_id)
                     .await
                     .expect("revoke"),
                 1
@@ -9958,7 +9896,9 @@ mod tests {
                                 assert!(repo.revoke_session(hash).await.expect(change));
                             }
                             "revoke family" => {
-                                repo.revoke_family(&changing.family_id).await.expect(change);
+                                repo.revoke_family(&changing.user_id, &changing.family_id)
+                                    .await
+                                    .expect(change);
                             }
                             "revoke all" => {
                                 repo.revoke_all_user_sessions(&changing.user_id)
@@ -10297,7 +10237,7 @@ mod tests {
                             assert!(revoked.expect("revoke session"));
                         }
                         _ => {
-                            let removed = repo.revoke_family(&from.family_id).await;
+                            let removed = repo.revoke_family(&from.user_id, &from.family_id).await;
                             assert!(removed.expect("revoke family") > 0);
                         }
                     }
@@ -10375,63 +10315,189 @@ mod tests {
         let _ = client.delete_table().table_name(TABLE).send().await;
     }
 
-    /// `revoke_family` scans the table for the family's owner. The scan reads
-    /// page by page, so a refresh can move the session from a page that is
-    /// still to come to one that has been read. The session must still be
-    /// found and revoked.
+    /// `revoke_family` finds the family in the roster of the owner it is given:
+    /// one strongly consistent `GetItem`, the deletes and the roster update,
+    /// and never a `Scan`, whatever the table holds. That holds for a family
+    /// written before this version too: its items carry the GSI1 attributes
+    /// and its roster entry has no `session_kind`. A family named with
+    /// another owner, and one that does not exist, cost one `GetItem` and
+    /// remove nothing.
     #[tokio::test]
     #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
-    async fn revoke_family_finds_a_session_refreshed_during_its_scan() {
-        const TABLE: &str = "oidc-exchange-test-dynamo-revoke-scan";
+    async fn revoke_family_reads_the_owners_roster_and_never_scans() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-revoke-no-scan";
         let client = create_test_client().await;
         create_test_table(&client, TABLE).await;
-        let user = "usr_revoke_scan";
-        seed_fixture_users(&client, TABLE, &[user]).await;
+        let (user, other) = ("usr_revoke_no_scan", "usr_revoke_no_scan_other");
+        seed_fixture_users(&client, TABLE, &[user, other]).await;
 
-        // Floci scans in key order and returns 1 MB at a time. These items
-        // put `SESSION#0…` and `RETIRED#…` on the first page and `SESSION#f…`
-        // on the last.
-        for n in 0..5 {
+        let requests: Arc<Mutex<Vec<String>>> = Arc::default();
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (seen, on) = (Arc::clone(&requests), Arc::clone(&armed));
+        let repo = repo_with_hook(TABLE, move |operation, _| {
+            if on.load(Ordering::SeqCst) {
+                seen.lock().expect("requests").push(operation.to_string());
+            }
+        })
+        .await;
+        let revoke = async |owner: &str, family_id: &str| {
+            requests.lock().expect("requests").clear();
+            armed.store(true, Ordering::SeqCst);
+            let removed = repo.revoke_family(owner, family_id).await.expect("revoke");
+            armed.store(false, Ordering::SeqCst);
+            (removed, requests.lock().expect("requests").clone())
+        };
+
+        // A family as 0.7.0 left it: refreshed once, both items carrying the
+        // GSI1 keys, and a roster entry from before `session_kind`.
+        let chain = session_contract::family_chain("dynamo:revoke-no-scan", 0, user);
+        repo.store_refresh_token(&chain.gen0).await.expect("store");
+        assert!(repo
+            .rotate_refresh_token(chain.gen0.refresh_token_hash.expose(), &chain.gen1)
+            .await
+            .expect("refresh"));
+        for (pk, sk, kind) in [
+            (
+                DynamoRepository::session_pk(chain.gen1.refresh_token_hash.expose()),
+                "SESSION",
+                "SESSION",
+            ),
+            (
+                DynamoRepository::retired_pk(chain.gen0.refresh_token_hash.expose()),
+                RETIRED_SK,
+                "RETIRED",
+            ),
+        ] {
             client
-                .put_item()
+                .update_item()
                 .table_name(TABLE)
-                .item("pk", AttributeValue::S(format!("SESSION#7{n}")))
-                .item("sk", AttributeValue::S("FILLER".to_string()))
-                .item("filler", AttributeValue::S("x".repeat(300_000)))
+                .key("pk", pk)
+                .key("sk", AttributeValue::S(sk.to_string()))
+                .update_expression("SET GSI1pk = :gpk, GSI1sk = :gsk")
+                .expression_attribute_values(":gpk", AttributeValue::S(format!("USER#{user}")))
+                .expression_attribute_values(
+                    ":gsk",
+                    AttributeValue::S(format!(
+                        "FAM#{}#{kind}#2026-01-01T00:00:00Z",
+                        chain.family_id
+                    )),
+                )
                 .send()
                 .await
-                .expect("put filler");
+                .expect("add the GSI1 keys 0.7.0 wrote");
         }
-        let chain = session_contract::family_chain("dynamo:revoke-scan", 0, user);
-        let mut before = chain.gen0.clone();
-        before.refresh_token_hash = Secret::new(format!("f{}", "0".repeat(63)));
-        let after = refreshed(&before, "0");
+        client
+            .update_item()
+            .table_name(TABLE)
+            .key("pk", AttributeValue::S(format!("USER#{user}")))
+            .key("sk", DynamoRepository::user_sk())
+            .update_expression("REMOVE families.#f.session_kind")
+            .expression_attribute_names("#f", &chain.family_id)
+            .send()
+            .await
+            .expect("drop session_kind from the roster entry");
 
-        let (old, new) = (before.clone(), after.clone());
-        let repo = repo_with_hook(TABLE, move |operation, earlier| {
-            if (operation, earlier) == ("Scan", 1) {
-                let (old, new) = (old.clone(), new.clone());
+        let (removed, sent) = revoke(other, &chain.family_id).await;
+        assert_eq!(removed, 0, "another user's revocation removes nothing");
+        assert_eq!(
+            sent,
+            ["GetItem"],
+            "another user's revocation reads one roster"
+        );
+        assert!(matches!(
+            repo.resolve_refresh_token(chain.gen1.refresh_token_hash.expose())
+                .await
+                .expect("resolve"),
+            RefreshResolution::Live(_)
+        ));
+
+        let (removed, sent) = revoke(user, &chain.family_id).await;
+        assert_eq!(removed, 2, "the live generation and the retirement record");
+        assert_eq!(sent, ["GetItem", "BatchWriteItem", "UpdateItem"]);
+        for hash in [&chain.gen0, &chain.gen1] {
+            assert_eq!(
+                repo.resolve_refresh_token(hash.refresh_token_hash.expose())
+                    .await
+                    .expect("resolve"),
+                RefreshResolution::Unknown
+            );
+        }
+        assert_eq!(
+            repo.get_user_roster(user).await.expect("roster"),
+            UserRoster::default()
+        );
+
+        // Revoked already, and never stored: one read each.
+        let (removed, sent) = revoke(user, &chain.family_id).await;
+        assert_eq!((removed, sent), (0, vec!["GetItem".to_string()]));
+        let unknown = session_contract::fixture_family_id("dynamo:revoke-no-scan:unknown");
+        let (removed, sent) = revoke(user, &unknown).await;
+        assert_eq!((removed, sent), (0, vec!["GetItem".to_string()]));
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
+    /// A refresh that lands after `revoke_family` has deleted the items its
+    /// roster read named, and before it clears the roster, finds no live
+    /// session to replace and loses. Nothing of the family is left.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_refresh_after_the_deletes_of_a_family_revocation_loses() {
+        const TABLE: &str = "oidc-exchange-test-dynamo-revoke-then-refresh";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let user = "usr_revoke_then_refresh";
+        seed_fixture_users(&client, TABLE, &[user]).await;
+
+        let chain = session_contract::family_chain("dynamo:revoke-then-refresh", 0, user);
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (on, refused) = (Arc::clone(&armed), Arc::clone(&lost));
+        let (old, new) = (chain.gen1.clone(), chain.gen2.clone());
+        let repo = repo_with_hook(TABLE, move |operation, _| {
+            if operation == "UpdateItem" && on.swap(false, Ordering::SeqCst) {
+                let (old, new, refused) = (old.clone(), new.clone(), Arc::clone(&refused));
                 run_on_table(TABLE, |repo| async move {
-                    assert!(repo
+                    let swapped = repo
                         .rotate_refresh_token(old.refresh_token_hash.expose(), &new)
                         .await
-                        .expect("refresh"));
+                        .expect("refresh");
+                    refused.store(!swapped, Ordering::SeqCst);
                 });
             }
         })
         .await;
-        repo.store_refresh_token(&before).await.expect("store");
-
-        assert_eq!(
-            repo.revoke_family(&chain.family_id).await.expect("revoke"),
-            2,
-            "the live generation and the retirement record of the one before"
-        );
+        repo.store_refresh_token(&chain.gen0).await.expect("store");
         assert!(repo
-            .get_session_by_refresh_token(&after.refresh_token_hash)
+            .rotate_refresh_token(chain.gen0.refresh_token_hash.expose(), &chain.gen1)
             .await
-            .expect("read")
-            .is_none());
+            .expect("refresh"));
+
+        armed.store(true, Ordering::SeqCst);
+        assert_eq!(
+            repo.revoke_family(user, &chain.family_id)
+                .await
+                .expect("revoke"),
+            2
+        );
+        assert!(
+            lost.load(Ordering::SeqCst),
+            "the refresh must find the live session gone"
+        );
+        for session in [&chain.gen0, &chain.gen1, &chain.gen2] {
+            assert_eq!(
+                repo.resolve_refresh_token(session.refresh_token_hash.expose())
+                    .await
+                    .expect("resolve"),
+                RefreshResolution::Unknown,
+                "generation {} survived",
+                session.generation
+            );
+        }
+        assert_eq!(
+            repo.get_user_roster(user).await.expect("roster"),
+            UserRoster::default()
+        );
 
         let _ = client.delete_table().table_name(TABLE).send().await;
     }
@@ -10885,7 +10951,7 @@ mod tests {
             repo.store_refresh_token(&gen0).await.expect("store");
 
             match method {
-                "family" => repo.revoke_family(&chain.family_id).await,
+                "family" => repo.revoke_family(&chain.user_id, &chain.family_id).await,
                 "all" => repo.revoke_all_user_sessions(user).await,
                 _ => {
                     repo.revoke_user_sessions_by_kind(user, SessionKind::OauthClient)

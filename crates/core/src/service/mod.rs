@@ -908,7 +908,7 @@ mod validate_access_token_tests {
         async fn rotate_refresh_token(&self, _: &str, _: &Session) -> Result<bool> {
             unreachable!("validate_access_token must not rotate sessions")
         }
-        async fn revoke_family(&self, _: &str) -> Result<u64> {
+        async fn revoke_family(&self, _: &str, _: &str) -> Result<u64> {
             unreachable!("validate_access_token must not revoke families")
         }
         async fn take_single_use(&self, _: &str) -> Result<bool> {

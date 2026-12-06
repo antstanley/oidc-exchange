@@ -204,7 +204,11 @@ impl AppService {
             .cancel_authorization_codes(user_id, Some(session_id))
             .await?;
         let removed = match self.find_live_session(user_id, session_id).await? {
-            Some(session) => self.session_repo.revoke_family(&session.family_id).await?,
+            Some(session) => {
+                self.session_repo
+                    .revoke_family(&session.user_id, &session.family_id)
+                    .await?
+            }
             None => 0,
         };
         if cancelled == 0 && removed == 0 {

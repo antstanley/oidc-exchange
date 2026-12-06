@@ -1993,7 +1993,7 @@ async fn ids_that_name_nothing_stay_not_found() {
         .expect("the other user's calls did not touch the code");
     let session = h.repo.get_all_sessions().await.remove(0);
     h.repo
-        .revoke_family(&session.family_id)
+        .revoke_family(&session.user_id, &session.family_id)
         .await
         .expect("the client signs out");
     assert_nothing_left(&h, &session.user_id, &approved.session_id).await;

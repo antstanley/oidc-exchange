@@ -140,7 +140,10 @@ impl AppService {
         };
         assert!(is_valid_family_id(&family_id));
 
-        let sessions_revoked = self.session_repo.revoke_family(&family_id).await?;
+        let sessions_revoked = self
+            .session_repo
+            .revoke_family(&user_id, &family_id)
+            .await?;
 
         // One family is one sign-in: the terminal record is the session-scoped
         // TokenRevocation, enriched with correlation detail (never a token
@@ -226,8 +229,9 @@ impl AppService {
     /// session, because each of them has to replace its live generation, or,
     /// without rotation, to find it again after signing.
     ///
-    /// Makes only keyed store calls. `revoke_family` would do the same, but it
-    /// scans the whole table on DynamoDB.
+    /// Makes only keyed store calls. `revoke_family` would reach the session
+    /// too, but it also deletes the family's retirement records, which a
+    /// sign-out keeps.
     async fn end_session_of(&self, token_hash: &Secret<String>) -> Result<Option<Session>> {
         let arrived = Timestamp::now();
         // Without rotation, `/token` accepts no replaced token. Only one that

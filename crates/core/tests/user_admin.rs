@@ -1841,8 +1841,8 @@ mod session_revocation {
         async fn revoke_session(&self, hash: &Secret<String>) -> Result<bool> {
             self.inner.revoke_session(hash).await
         }
-        async fn revoke_family(&self, family_id: &str) -> Result<u64> {
-            self.inner.revoke_family(family_id).await?;
+        async fn revoke_family(&self, user_id: &str, family_id: &str) -> Result<u64> {
+            self.inner.revoke_family(user_id, family_id).await?;
             Ok(0)
         }
         async fn revoke_all_user_sessions(&self, user_id: &str) -> Result<u64> {

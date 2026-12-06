@@ -478,7 +478,7 @@ mod tests {
                 detail: "failing fixture store".into(),
             })
         }
-        async fn revoke_family(&self, _family_id: &str) -> Result<u64> {
+        async fn revoke_family(&self, _user_id: &str, _family_id: &str) -> Result<u64> {
             Err(Error::StoreError {
                 detail: "failing fixture store".into(),
             })

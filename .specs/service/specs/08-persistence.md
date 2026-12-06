@@ -40,15 +40,16 @@ Configuration therefore caps every duration at 1000 years (`MAX_DURATION_SECS`,
 
 ## DynamoDB (`adapters/dynamo`)
 
-Single-table design. Keys `pk`/`sk`. Some items also carry `GSI1pk`/`GSI1sk`, the keys of a
-global secondary index `GSI1` (projection `ALL`) that the table does not need (below).
+Single-table design. Keys `pk`/`sk`. Session and retirement items written by earlier versions
+also carry `GSI1pk`/`GSI1sk`, the keys of a global secondary index `GSI1` (projection `ALL`)
+that the table does not need (below). This version writes them on no item.
 
 | Item | pk | sk | GSI1pk | GSI1sk |
 |---|---|---|---|---|
 | User | `USER#<id>` | `PROFILE` | — | — |
 | User uniqueness guard | `EXT#<provider>#<external_id>` | `UNIQUE` | — | — |
-| Session | `SESSION#<refresh_token_hash>` | `SESSION` | `USER#<user_id>` | `FAM#<family_id>#SESSION#<created_at>` |
-| Retired refresh token | `RETIRED#<refresh_token_hash>` | `RETIRED` | `USER#<user_id>` | `FAM#<family_id>#RETIRED#<retired_at>` |
+| Session | `SESSION#<refresh_token_hash>` | `SESSION` | — (earlier versions: `USER#<user_id>`) | — (earlier versions: `FAM#<family_id>#SESSION#<created_at>`) |
+| Retired refresh token | `RETIRED#<refresh_token_hash>` | `RETIRED` | — (earlier versions: `USER#<user_id>`) | — (earlier versions: `FAM#<family_id>#RETIRED#<retired_at>`) |
 | OAuth 2.1 transaction | `AUTH_TX#<tx_id>` | `AUTH_TX` | — | — |
 | OAuth 2.1 auth code | `AUTH_CODE#<code_hash>` | `AUTH_CODE` | — | — |
 | A user's recent auth codes | `USER#<user_id>` | `AUTH_CODES` | — | — |
@@ -57,10 +58,15 @@ global secondary index `GSI1` (projection `ALL`) that the table does not need (b
 | Single-use record | `SINGLEUSE#<key>` | `SINGLEUSE` | — | — |
 
 No code path queries GSI1 any more: listings and revocations read the per-user roster
-(below), and a user is looked up through the guard item. Session and retirement items still
-carry GSI1 keys, but the table does not need the index: the reference tables no longer define
-it, and a table that has it from an earlier deployment can keep or drop it. No release since
-0.3.0 queries it; 0.2.0 and earlier do. `schemas/dynamodb/table-design.json`
+(below), and a user is looked up through the guard item. The table does not need the index:
+the reference tables no longer define it, and a table that has it from an earlier deployment
+can keep or drop it. No release since 0.3.0 queries it; 0.2.0 and earlier do, but only for
+sort keys that begin with `SESSION#` (their `revoke_all_user_sessions`), and no item written
+since 0.3.0 has such a key. So no version reads the GSI1 keys of an item written since 0.3.0,
+and this version no longer writes them: they made each session item about 120 bytes larger
+(811 instead of 689 bytes for a typical one) and, on a table that kept the index, cost an index
+write for each put and delete of a session or retirement item, three for each refresh. Items
+written by earlier versions keep their GSI1 keys until they expire. `schemas/dynamodb/table-design.json`
 lists every item and access pattern.
 
 Access patterns:
@@ -74,7 +80,7 @@ Access patterns:
 | `revoke_session` | strongly consistent `GetItem` on `SESSION#<hash>`, then one `TransactWriteItems`: conditioned delete of the session and roster update |
 | `store_refresh_token` | one `TransactWriteItems`: conditioned put of the session and roster update; in about 1 of 8 calls, and when the roster is full, a pruning of the roster first (below). A `TransactionConflict` cancellation (another write to the user's roster in progress) writes nothing and is retried with backoff, bounded by `ROSTER_CAS_ATTEMPTS`, because the caller may already have used up a single-use code or assertion |
 | `rotate_refresh_token` | in about 1 of 8 calls, and when the roster is full, a pruning of the roster first (below); then one `TransactWriteItems`: conditioned delete of the live session (`attribute_exists(pk)` and `scopes` matching `replacement.scopes`), put of the retirement item, conditioned put of the replacement, and roster update conditioned on the roster's `sessions` set still equalling the strongly consistent read the new set was computed from (a failure of that condition alone writes nothing and re-reads, bounded by `ROSTER_CAS_ATTEMPTS`, so a session of another family stored or revoked for the same user in between is never dropped from or resurrected in the roster); a `TransactionConflict` cancellation on any statement (another in-flight write on one of the items, e.g. a second family of the same user rotating at the same instant) likewise writes nothing and is retried with backoff inside the same bound instead of surfacing as a store error. The retirement item's `retired_at` is taken on each attempt just before its transaction, after any pruning and backoff, because the grace period runs from it. A roster that does not name the live session while a second read still finds the session is read again once after a backoff, since separate reads can catch another transaction half-committed; only a second such read is a store error |
-| `revoke_family` / `revoke_all_user_sessions` / `revoke_user_sessions_by_kind` | strongly consistent `GetItem` of the user item's roster, deletes (for `revoke_family` one `DeleteItem` per item with `ReturnValues = ALL_OLD`, up to 25 at once, so that only items that existed are counted; a delete that DynamoDB refuses with `TransactionConflictException` because a transaction is writing the item, such as the refresh of the session being revoked, or that it throttles, is sent again with backoff, bounded by `BATCH_WRITE_MAX_ATTEMPTS`; every delete is sent even if one fails, and a failure leaves the roster as it was, so that revoking the family again finishes the work; for the others `BatchWrite`, unprocessed items retried), and a roster `UpdateItem` conditioned on the roster still being as read: for `revoke_family`, the family's `live` hash is unchanged; for `revoke_all_user_sessions`, the whole `sessions` set and the whole `families` map are unchanged; for `revoke_user_sessions_by_kind`, which removes only matching families and their live hashes in chunks, `sessions` still contains the deleted live hashes (below); a failed condition, or a conflict with a transaction on the roster, starts again, bounded by `REVOCATION_MAX_ATTEMPTS`. `revoke_family` first finds the family's owner with a strongly consistent `Scan`, repeated once if it finds nothing |
+| `revoke_family` / `revoke_all_user_sessions` / `revoke_user_sessions_by_kind` | strongly consistent `GetItem` of the user item's roster, deletes (for `revoke_family` one `DeleteItem` per item with `ReturnValues = ALL_OLD`, up to 25 at once, so that only items that existed are counted; a delete that DynamoDB refuses with `TransactionConflictException` because a transaction is writing the item, such as the refresh of the session being revoked, or that it throttles, is sent again with backoff, bounded by `BATCH_WRITE_MAX_ATTEMPTS`; every delete is sent even if one fails, and a failure leaves the roster as it was, so that revoking the family again finishes the work; for the others `BatchWrite`, unprocessed items retried), and a roster `UpdateItem` conditioned on the roster still being as read: for `revoke_family`, the family's `live` hash is unchanged; for `revoke_all_user_sessions`, the whole `sessions` set and the whole `families` map are unchanged; for `revoke_user_sessions_by_kind`, which removes only matching families and their live hashes in chunks, `sessions` still contains the deleted live hashes (below); a failed condition, or a conflict with a transaction on the roster, starts again, bounded by `REVOCATION_MAX_ATTEMPTS`. `revoke_family` reads the roster of the owner its caller names, and makes no `Scan` |
 | `update_session_scopes` | one `UpdateItem` on `SESSION#<hash>` / `SESSION` setting `scopes`, conditioned on `attribute_exists(pk) AND family_id = :family_id AND scopes = :expected`; a `TransactionConflictException` (a refresh of the session committing) writes nothing and is retried with backoff, bounded by `OAUTH21_CAS_MAX_ATTEMPTS` |
 | `list_live_sessions` | strongly consistent `GetItem` of the user item's `families` roster, then `BatchGetItem` of the live generations; if any are missing, `TransactGetItems` of the user item and the missing ones, at most 99 at a time; GSI1 is never queried |
 | `count_by_status` / `count_users` | strongly consistent `GetItem` on `STATS#USERS` / `COUNTS`; a missing item reads as no users, and a bucket below zero or not a whole number reads as `0` with a warning. `count_users` also reports `recount = running` while the item's `recount` is `running`, and otherwise `needed` if a bucket was read as `0` that way (see the counters paragraphs after `update_user`) |
@@ -209,10 +215,18 @@ none), not rebuilt from the parsed roster, so a family stored before `session_ki
 matches. DynamoDB compares the map by value: the order of map keys and of set members does not matter,
 and any added, removed or changed family fails the condition.
 
-`revoke_family` gets only a family id, so it first scans the table for an item of that family to learn
-whose it is. The scan is not a snapshot. A refresh while it runs can delete the session that the scan has
-not reached yet, and put the new session and the retirement record of the old one where the scan has
-already been. A scan that finds nothing is therefore repeated once, which finds the retirement record.
+`revoke_family` is given the family's owner as well as its id. Every caller learns the owner together
+with the family: from the session or the retirement record it resolved, from the authorization code, or
+from the `sub` of the verified access token that names the family. So it reads that user's roster, and
+finds the family there or nowhere. A family that the roster does not name, such as one of another user,
+one already revoked, or one that never existed, costs that one `GetItem` and removes nothing. Before
+this change the adapter got only the family id and scanned the whole table, under strong consistency,
+for an item of the family to learn its owner, and scanned it twice when it found none. On a table of 50,000
+items (21 MB) in Floci one such scan read 21 pages and reported 5,334 read units; a revocation by
+access token, a reused refresh token and a replayed authorization code each started one, and anyone
+holding a valid access token could repeat the first as often as the rate limit allows. Coverage did not
+change: the scan only learned the owner, and the deletion was always driven by the owner's roster, as it
+is now, so a family the roster does not name was not removed then either.
 
 Both return the count: for `revoke_family` the count is records removed (live plus retired), counting only the items a delete found: the roster also names hashes that have no item, such as the generation that `revoke_session` signed out, or a retirement record that has expired. If the SDK repeats a delete whose answer was lost, that item is deleted and not counted. For `revoke_all_user_sessions` the count is the number of families in the roster that had a live generation, each counted once however often the revocation starts again, not the number of hashes deleted. One case counts twice: a session from before refresh rotation that is refreshed while the revocation runs, once under its hash and once under its new family. `revoke_user_sessions_by_kind` does the same. The cost is stated plainly: every
 session write becomes a transaction touching the user item, so a single user's concurrent
@@ -733,8 +747,8 @@ mirror it.
 
 - *Single-table DynamoDB.* **Users and sessions share one table.** Direct `GetItem`
   on the token hash for refresh, a strongly consistent read of the user's roster for revoke-all,
-  and TTL-driven cleanup with no extra infrastructure. GSI1's keys are still written, but nothing
-  reads the index and the reference tables no longer define it.
+  and TTL-driven cleanup with no extra infrastructure. Nothing reads GSI1, nothing writes its keys
+  any more, and the reference tables no longer define it.
 - *JSON columns for extensible maps.* **`metadata`/`claims` are JSONB (Postgres) / TEXT JSON
   (SQLite) / JSON strings (DynamoDB).** Schema-less extension fields without migrations per claim.
 - *SQLite write lock before the first read.* **A SQLite transaction that reads before it writes

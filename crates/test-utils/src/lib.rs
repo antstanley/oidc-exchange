@@ -661,7 +661,8 @@ impl SessionRepository for MockRepository {
 
     /// Remove the family's live generation and every retained retirement
     /// record, returning the combined count (SR5), under one lock acquisition.
-    async fn revoke_family(&self, family_id: &str) -> Result<u64> {
+    /// Items of another user than `user_id` stay.
+    async fn revoke_family(&self, user_id: &str, family_id: &str) -> Result<u64> {
         assert!(
             is_valid_family_id(family_id),
             "revoke_family: malformed family id {family_id:?}"
@@ -677,13 +678,13 @@ impl SessionRepository for MockRepository {
         let live_before = state.sessions.len();
         state
             .sessions
-            .retain(|_, session| session.family_id != family_id);
+            .retain(|_, session| session.family_id != family_id || session.user_id != user_id);
         let sessions_removed = (live_before - state.sessions.len()) as u64;
 
         let retired_before = state.retired.len();
         state
             .retired
-            .retain(|_, record| record.family_id != family_id);
+            .retain(|_, record| record.family_id != family_id || record.user_id != user_id);
         let retired_removed = (retired_before - state.retired.len()) as u64;
 
         Ok(sessions_removed + retired_removed)

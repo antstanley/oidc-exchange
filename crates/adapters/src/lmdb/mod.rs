@@ -777,9 +777,14 @@ impl SessionRepository for LmdbSessionRepository {
     /// record, returning the combined count (SR5), enumerating through the
     /// `family_index` inside one write transaction so a concurrent rotation
     /// cannot resurrect an entry mid-sweep. Idempotent: an unknown (but
-    /// well-formed) family id removes nothing and returns `Ok(0)`.
-    #[instrument(skip(self), fields(family_id))]
-    async fn revoke_family(&self, family_id: &str) -> oidc_exchange_core::error::Result<u64> {
+    /// well-formed) family id removes nothing and returns `Ok(0)`, and so does a
+    /// family of another user than `user_id`.
+    #[instrument(skip(self), fields(user_id, family_id))]
+    async fn revoke_family(
+        &self,
+        user_id: &str,
+        family_id: &str,
+    ) -> oidc_exchange_core::error::Result<u64> {
         assert!(
             is_valid_family_id(family_id),
             "revoke_family: malformed family id {family_id:?}"
@@ -787,11 +792,12 @@ impl SessionRepository for LmdbSessionRepository {
 
         let env = self.env.clone();
         let dbs = self.databases();
+        let user_id = user_id.to_owned();
         let family_id = family_id.to_owned();
 
         tokio::task::spawn_blocking(move || {
             let mut wtxn = env.write_txn().map_err(Dbs::store_err)?;
-            let removed = revoke_family_wtxn(&dbs, &mut wtxn, &family_id)?;
+            let removed = revoke_family_wtxn(&dbs, &mut wtxn, &user_id, &family_id)?;
             wtxn.commit().map_err(Dbs::store_err)?;
             Ok(removed)
         })
@@ -1968,10 +1974,12 @@ fn install_live_entry(
 /// Enumerate and remove one family's entries through the family index inside
 /// an open write transaction. Split from [`SessionRepository::revoke_family`]
 /// so the port method stays within the line budget and tests can exercise the
-/// transaction body directly.
+/// transaction body directly. A family whose entries belong to another user
+/// than `user_id` is left whole and counts `0`.
 fn revoke_family_wtxn(
     dbs: &Dbs,
     wtxn: &mut RwTxn,
+    user_id: &str,
     family_id: &str,
 ) -> oidc_exchange_core::error::Result<u64> {
     // Collect the family's entries from this same write transaction (the
@@ -2003,8 +2011,10 @@ fn revoke_family_wtxn(
         }
     }
 
-    let mut removed: u64 = 0;
-    for token_hash in &live_hashes {
+    // Read every entry before removing any, so that a family of another user
+    // is left as it was.
+    let mut sessions: Vec<(String, Session)> = Vec::new();
+    for token_hash in live_hashes {
         let bytes = dbs
             .sessions
             .get(wtxn, token_hash.as_str())
@@ -2019,9 +2029,9 @@ fn revoke_family_wtxn(
             session.family_id, family_id,
             "family_index entry must agree with the stored session's family"
         );
-        remove_live_entry(dbs, wtxn, token_hash, &session)?;
-        removed += 1;
+        sessions.push((token_hash, session));
     }
+    let mut records: Vec<RetiredRefreshToken> = Vec::new();
     for token_hash in &retired_hashes {
         let bytes = dbs
             .retired_tokens
@@ -2037,7 +2047,23 @@ fn revoke_family_wtxn(
             record.family_id, family_id,
             "family_index entry must agree with the stored record's family"
         );
-        remove_retired_entry(dbs, wtxn, &record)?;
+        records.push(record);
+    }
+    let owned = sessions
+        .iter()
+        .all(|(_, session)| session.user_id == user_id)
+        && records.iter().all(|record| record.user_id == user_id);
+    if !owned {
+        return Ok(0);
+    }
+
+    let mut removed: u64 = 0;
+    for (token_hash, session) in &sessions {
+        remove_live_entry(dbs, wtxn, token_hash, session)?;
+        removed += 1;
+    }
+    for record in &records {
+        remove_retired_entry(dbs, wtxn, record)?;
         removed += 1;
     }
 
@@ -2411,7 +2437,7 @@ mod single_use_tests {
         }
 
         let revoked = repo
-            .revoke_family(&new_family)
+            .revoke_family("usr_legacy", &new_family)
             .await
             .expect("revoke new family");
         assert_eq!(
@@ -2645,7 +2671,7 @@ mod single_use_tests {
         // Their retirement record survives: revoking their family must still
         // find exactly the live generation plus the record.
         let revoked = repo
-            .revoke_family(&theirs.family_id)
+            .revoke_family(&theirs.user_id, &theirs.family_id)
             .await
             .expect("revoke theirs");
         assert_eq!(
@@ -2846,7 +2872,9 @@ mod single_use_tests {
             );
         }
         assert_eq!(
-            repo.revoke_family(&chain.family_id).await.expect("revoke"),
+            repo.revoke_family(&chain.user_id, &chain.family_id)
+                .await
+                .expect("revoke"),
             0,
             "no family_index filing may survive the kind-filtered sweep"
         );
