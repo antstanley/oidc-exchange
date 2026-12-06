@@ -5,12 +5,12 @@
     {
       "name": "workspace-all-targets",
       "metadata_args": ["--locked", "--format-version", "1", "--all-features"],
-      "roots": ["oidc-exchange-adapters@0.7.0"]
+      "roots": ["oidc-exchange-adapters@0.8.0"]
     },
     {
       "name": "linux-release-target",
       "metadata_args": ["--locked", "--format-version", "1", "--all-features", "--filter-platform", "x86_64-unknown-linux-gnu"],
-      "roots": ["oidc-exchange-adapters@0.7.0"]
+      "roots": ["oidc-exchange-adapters@0.8.0"]
     }
   ],
   "protected_packages": [
