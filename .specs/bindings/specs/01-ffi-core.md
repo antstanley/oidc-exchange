@@ -110,8 +110,13 @@ and `BODY_ERROR` when a response body cannot be read.
    the path.
 5. **Headers** — inserted in wire order with `HeaderMap::append`, so duplicates survive and
    first-wins consumers read what the native server reads. A header name or value the
-   `http` crate rejects is dropped and counted in a warning, not fatal. A `Content-Length` that is
-   not a number, or differs from the body's length, yields `400`; one above the limit yields `413`.
+   `http` crate rejects is dropped and counted in a warning, not fatal, except a `Content-Length`
+   value, which is refused. A `Content-Length` must be one or more ASCII digits that fit a `u64`
+   (RFC 9110 §8.6 `1*DIGIT`; leading zeros are digits). Any other value — a sign, surrounding
+   whitespace, a comma-joined list, a non-ASCII digit, a control character, an empty value, a
+   number too large for a `u64` — or one that differs from the body's length yields `400`; one
+   above the limit yields `413`. Each repeated `Content-Length` is checked the same way, so repeats
+   pass only when every one is valid and equals the body's length.
 
 `peer_address` takes the place of the socket peer when the service resolves the client address
 ([04-http-api.md](../../service/specs/04-http-api.md) → Middleware stack), so
@@ -154,10 +159,11 @@ status.
 
 The corpus covers `%2F` and `%2E%2E` in a path segment, an encoded `?` and `#`, duplicate
 `X-Forwarded-For` in both orders, `/authorize` and `/auth/keys` against an `/auth` base path, an
-empty path, a non-numeric `Content-Length`, a `Content-Length` far above the cap, and bodies one
-byte below, at, and one byte above the cap. The Lambda, ASGI, and WSGI shapes are also run as a host
-that supplies only a decoded path. What such a host cannot preserve is recorded as a declared
-`host-loss` qualification with its reason, not as a skip. The `conformance` CI job is a merge gate.
+empty path, a non-numeric `Content-Length`, a `Content-Length` with a leading `+`, a
+`Content-Length` far above the cap, and bodies one byte below, at, and one byte above the cap. The
+Lambda, ASGI, and WSGI shapes are also run as a host that supplies only a decoded path. What such
+a host cannot preserve is recorded as a declared `host-loss` qualification with its reason, not as
+a skip. The `conformance` CI job is a merge gate.
 
 ## Implementation layout
 

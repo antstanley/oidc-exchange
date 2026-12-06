@@ -106,6 +106,94 @@ def test_wsgi_malformed_and_huge_content_lengths(test_config, length, expected):
     assert status[0].startswith(str(expected))
 
 
+# RFC 9110 8.6 allows only ASCII digits. int() takes a sign, padding, underscores and non-ASCII
+# decimal digits; the native layer refuses every value here, so the app refuses them before it
+# reads the body.
+NOT_ASCII_DIGITS = [
+    "+16",
+    "+0",
+    "-0",
+    " 16",
+    "16 ",
+    "\t16",
+    "1_6",
+    "0x10",
+    "16.0",
+    "16, 16",
+    "١٦",  # Arabic-Indic digits
+    "１６",  # fullwidth digits
+    "¹⁶",  # superscripts, for which str.isdigit() is true
+]
+
+
+@pytest.mark.parametrize("length", NOT_ASCII_DIGITS)
+def test_wsgi_refuses_a_content_length_that_is_not_ascii_digits_without_reading(length):
+    """The app answers 400 itself, and neither reads the body nor calls the native layer."""
+    from oidc_exchange._wsgi import make_wsgi_app
+
+    recorder = _Recorder()
+    app = make_wsgi_app(cast(OidcExchange, recorder))
+    stream = io.BytesIO(b"grant_type=bogus")
+    status, body = _call(
+        app,
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/token",
+            "CONTENT_LENGTH": length,
+            "wsgi.input": stream,
+        },
+    )
+    assert (status, body) == (400, b"")
+    assert stream.tell() == 0
+    assert recorder.request == {}
+
+
+@pytest.mark.parametrize("length", ["16", "016", "0000000016"])
+def test_wsgi_accepts_a_content_length_of_ascii_digits(test_config, length):
+    """Leading zeros are still digits: the form reaches the token endpoint."""
+    app = OidcExchange(config_string=test_config).wsgi_app()
+    status, body = _call(
+        app,
+        {
+            "REQUEST_METHOD": "POST",
+            "PATH_INFO": "/token",
+            "CONTENT_TYPE": "application/x-www-form-urlencoded",
+            "CONTENT_LENGTH": length,
+            "wsgi.input": io.BytesIO(b"grant_type=bogus"),
+        },
+    )
+    assert status == 400
+    assert json.loads(body)["error"] == "unsupported_grant_type"
+
+
+@pytest.mark.parametrize("length", ["+16", "1_6"])
+def test_wsgi_under_wsgiref_refuses_a_content_length_that_is_not_ascii_digits(test_config, length):
+    """wsgiref passes the header on as CONTENT_LENGTH unchecked, so the app is what refuses it."""
+    import socket
+
+    app = OidcExchange(config_string=test_config).wsgi_app()
+    server = make_server("127.0.0.1", 0, app, handler_class=_QuietHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    request = (
+        f"POST /token HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+        f"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {length}\r\n\r\n"
+    ).encode("ascii") + b"grant_type=bogus"
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_port), timeout=10) as conn:
+            conn.sendall(request)
+            response = b""
+            while chunk := conn.recv(65536):
+                response += chunk
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+    head, _, body = response.partition(b"\r\n\r\n")
+    assert head.split(b" ", 2)[1] == b"400"
+    assert body == b""
+
+
 def test_wsgi_jwks(test_config):
     """WSGI app responds to GET /keys with status 200 and a JSON body containing 'keys'."""
     instance = OidcExchange(config_string=test_config)

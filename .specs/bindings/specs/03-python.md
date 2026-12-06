@@ -61,7 +61,7 @@ empty path counts as `/`. Invalid config raises `RuntimeError` at construction.
   request reaches it as several `http.request` messages, which it adds up the same way.
 - **WSGI (`_wsgi.py`, `make_wsgi_app`)** — takes the raw path from `RAW_URI` or `REQUEST_URI`, and
   otherwise passes the decoded `PATH_INFO` with `path_is_raw=False`. A `CONTENT_LENGTH` that is
-  negative or not a number is answered with `400`, and one above the limit with `413`, before the
+  not one or more ASCII digits is answered with `400`, and one above the limit with `413`, before the
   body is read. The body is read in 64 KiB chunks. PEP 3333 lets `CONTENT_LENGTH` and
   `CONTENT_TYPE` be empty, and servers built on `wsgiref` (Django's `runserver` among them) set
   `CONTENT_LENGTH` to `""` for a request with no body. An empty value is treated as absent: the

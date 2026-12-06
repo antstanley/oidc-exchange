@@ -29,7 +29,7 @@ def _content_length(environ: WSGIEnvironment) -> int | None:
     if raw in (None, ""):
         return None
     try:
-        value = int(raw)
+        value = _ascii_digits(raw)
     except (TypeError, ValueError, OverflowError):
         raise _InvalidLengthError from None
     if value < 0:
@@ -47,6 +47,18 @@ def _read_body(stream: BinaryIO, length: int) -> bytes:
         body.extend(chunk)
         length -= len(chunk)
     return bytes(body)
+
+
+def _ascii_digits(raw: object) -> int:
+    """Read a length as RFC 9110 8.6 defines it: one or more ASCII digits and nothing else.
+
+    int() would also take a sign, surrounding whitespace, underscores and non-ASCII digits; the
+    native layer refuses all of them, so the body must not be read on the strength of one.
+    """
+    text = str(raw)
+    if not (text.isascii() and text.isdigit()):
+        raise ValueError("CONTENT_LENGTH is not a run of ASCII digits")
+    return int(text)
 
 
 def _wire_path(environ: WSGIEnvironment) -> tuple[bytes, bool]:
