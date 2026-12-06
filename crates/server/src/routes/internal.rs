@@ -241,14 +241,11 @@ pub async fn list_user_sessions(
 ) -> Result<impl IntoResponse, ApiError> {
     match state.service.admin_list_user_sessions(&id).await? {
         Some(sessions) => Ok(Json(serde_json::json!({ "sessions": sessions })).into_response()),
-        None => Ok((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "error": "not_found",
-                "error_description": format!("user not found: {}", id),
-            })),
-        )
-            .into_response()),
+        // The id stays in the server-side log: the body carries the fixed
+        // `not_found` description, never the caller's path parameter.
+        None => Err(ApiError::from(Error::NotFound {
+            detail: format!("user not found: {id}"),
+        })),
     }
 }
 
@@ -364,14 +361,11 @@ pub async fn get_user(
     let user = state.service.admin_get_user(&id).await?;
     match user {
         Some(u) => Ok(Json(serde_json::to_value(u).unwrap()).into_response()),
-        None => Ok((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "error": "not_found",
-                "error_description": format!("user not found: {}", id),
-            })),
-        )
-            .into_response()),
+        // The id stays in the server-side log: the body carries the fixed
+        // `not_found` description, never the caller's path parameter.
+        None => Err(ApiError::from(Error::NotFound {
+            detail: format!("user not found: {id}"),
+        })),
     }
 }
 

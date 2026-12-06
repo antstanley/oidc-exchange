@@ -105,6 +105,10 @@ refusal. `DELETE /internal/users/{id}/sessions` maps its own query refusal to
 any handler's extractors, so a request without a valid credential is `401` whatever its path,
 query or body.
 
+A user that `GET /internal/users/{id}` or `GET /internal/users/{id}/sessions` does not find is
+the `NotFound` row of [Error mapping](#error-mapping-errorrs) like every other `404`: `not_found`
+with its fixed description, never the `{id}` the caller sent. The id is logged with the request.
+
 The public form routes read their bodies through their own extractors over `FormBody<T>`
 (`extract.rs`), never axum's `Form` directly, and answer RFC 6749 §5.2's JSON
 `400 invalid_request` (RFC 7009 §2.2.1 for `/revoke`) instead of axum's plain-text `415` or `422`:

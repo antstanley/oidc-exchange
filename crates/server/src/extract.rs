@@ -218,3 +218,71 @@ fn invalid_request(reason: &'static str) -> ApiError {
         reason: reason.to_string(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::routing::get;
+    use axum::Router;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use super::PathParams;
+
+    async fn get_json(app: Router, uri: &str) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/json",
+            "{uri}"
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    /// A route whose pattern does not give the handler the parameters it
+    /// reads is a wiring bug, not the caller's mistake: it stays a `500`, in
+    /// the envelope, and says nothing of the route.
+    #[tokio::test]
+    async fn a_route_that_does_not_match_its_handler_is_the_500_envelope() {
+        async fn two(PathParams(_): PathParams<(String, String)>) {}
+        let app = Router::new()
+            .route("/one/{a}", get(two))
+            .route("/none", get(two));
+        for uri in ["/one/x", "/none"] {
+            let (status, body) = get_json(app.clone(), uri).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "error": "server_error",
+                    "error_description": "internal server error",
+                }),
+                "{uri}"
+            );
+        }
+    }
+
+    /// A typed path parameter the caller sent badly is the `400` envelope
+    /// with a fixed description that repeats neither the value nor the
+    /// parameter's name or type.
+    #[tokio::test]
+    async fn a_typed_path_parameter_that_does_not_parse_is_the_400_envelope() {
+        async fn number(PathParams(_): PathParams<u32>) {}
+        let app = Router::new().route("/n/{count}", get(number));
+        let (status, body) = get_json(app, "/n/SENTINEL").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "invalid_request",
+                "error_description": "malformed request path",
+            })
+        );
+    }
+}

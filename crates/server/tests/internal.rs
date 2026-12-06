@@ -2218,6 +2218,32 @@ async fn an_unreadable_list_users_query_is_the_invalid_request_envelope() {
     }
 }
 
+/// An unknown user is the fixed `404 (not_found)` envelope on the two routes
+/// that look one up themselves. The description never repeats the path
+/// parameter, which is the caller's input.
+#[tokio::test]
+async fn an_unknown_user_is_the_fixed_not_found_envelope() {
+    let app = build_admin_plane();
+    for uri in [
+        "/internal/users/usr_SENTINEL",
+        "/internal/users/usr_SENTINEL/sessions",
+        "/internal/users/%3Cscript%3ESENTINEL",
+    ] {
+        let response = send_raw(&app, "GET", uri, None, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        let body = body_to_json(response.into_body()).await;
+        assert_eq!(
+            body,
+            json!({
+                "error": "not_found",
+                "error_description": "the requested resource was not found",
+            }),
+            "{uri}"
+        );
+        assert!(!body.to_string().contains("SENTINEL"), "{uri}: {body}");
+    }
+}
+
 /// Authentication is decided before the path, query and body are read: a
 /// request without a valid operator credential gets the `401`, whatever they
 /// are, so a refusal tells an unauthenticated caller nothing about a route.

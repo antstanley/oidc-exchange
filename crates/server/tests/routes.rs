@@ -684,6 +684,154 @@ async fn an_oversized_form_keeps_the_body_limit_413() {
     }
 }
 
+/// A form refusal and the body limit's `413` are answers of the credential
+/// routes like any other, so each carries `Cache-Control: no-store` and
+/// `Pragma: no-cache` (RFC 6749 §5.1, §5.2).
+#[tokio::test]
+async fn form_refusals_carry_no_store_headers() {
+    let (app, _session_repo) = build_test_app();
+    const FORM: Option<&str> = Some("application/x-www-form-urlencoded");
+    let padding = "a".repeat(oidc_exchange_core::config::DEFAULT_MAX_REQUEST_BODY_BYTES);
+    for (path, content_type, body, status) in [
+        ("/revoke", FORM, String::new(), StatusCode::BAD_REQUEST),
+        (
+            "/revoke",
+            None,
+            "token=abc".to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/revoke",
+            FORM,
+            "token=abc&token=def".to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/revoke",
+            FORM,
+            format!("token={padding}"),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            "/token",
+            None,
+            "grant_type=refresh_token".to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/token",
+            FORM,
+            format!("grant_type=refresh_token&refresh_token={padding}"),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let response = post_raw(&app, path, content_type, body).await;
+        assert_eq!(response.status(), status, "{path} {content_type:?}");
+        assert_no_store_headers_marked(&response);
+    }
+}
+
+/// The form extractor refuses nothing a client may legitimately send: a
+/// `Content-Type` with a `charset` parameter, `+` and percent-encoded values,
+/// parameters the route does not know (RFC 6749 §3.2: ignored, even when
+/// repeated), client credentials in the body, and an `Authorization` header.
+/// An unknown token is still RFC 7009 §2.2's `200`.
+#[tokio::test]
+async fn revoke_accepts_every_legitimate_form() {
+    let (app, _session_repo) = build_test_app();
+    for (content_type, body) in [
+        (
+            "application/x-www-form-urlencoded; charset=UTF-8",
+            "token=abc",
+        ),
+        (
+            "application/x-www-form-urlencoded;charset=utf-8",
+            "token=a%2Bb+c%3D&token_type_hint=refresh_token",
+        ),
+        (
+            "application/x-www-form-urlencoded",
+            "token=abc&client_id=app&client_secret=s3cret&future=1&future=2",
+        ),
+        // An unsupported hint is ignored (RFC 7009 §2.1), not refused.
+        (
+            "application/x-www-form-urlencoded",
+            "token=abc&token_type_hint=bogus",
+        ),
+        // Percent-encoding that is not UTF-8 is an unknown token, not a
+        // malformed form.
+        ("application/x-www-form-urlencoded", "token=%ff"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/revoke")
+                    .header("content-type", content_type)
+                    .header("authorization", "Basic YXBwOnMzY3JldA==")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{content_type} {body}");
+        assert_no_store_headers_marked(&response);
+    }
+}
+
+/// `/token` reads the same forms: a `charset` parameter on the
+/// `Content-Type`, an `Authorization` header and a repeated unknown
+/// parameter do not turn a valid exchange into a refusal, while a repeated
+/// known parameter (RFC 6749 §3.2: at most once) is `invalid_request`.
+#[tokio::test]
+async fn token_accepts_a_charset_and_refuses_only_repeated_known_parameters() {
+    let (app, _repo, provider) = build_test_app_with_provider();
+    let exchange = "grant_type=authorization_code&code=test-code\
+                    &redirect_uri=http%3A%2F%2Flocalhost%2Fcallback&provider=test";
+    let send = |body: String| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/token")
+                    .header(
+                        "content-type",
+                        "application/x-www-form-urlencoded; charset=UTF-8",
+                    )
+                    .header("authorization", "Basic YXBwOnMzY3JldA==")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    let response = send(format!("{exchange}&future=1&future=2")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(provider.call_counts().exchange_code, 1);
+
+    for repeated in [
+        "grant_type=authorization_code",
+        "code=other",
+        "provider=test",
+    ] {
+        let response = send(format!("{exchange}&{repeated}")).await;
+        assert_invalid_request_json(
+            response,
+            "malformed request body: expected a urlencoded form",
+            repeated,
+        )
+        .await;
+    }
+    assert_eq!(
+        provider.call_counts().exchange_code,
+        1,
+        "a refused form reaches no provider"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 5. GET /keys returns JWKS
 // ---------------------------------------------------------------------------
