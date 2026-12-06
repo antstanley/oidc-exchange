@@ -38,7 +38,8 @@ key so older operator tokens issued without a `kid` header keep working.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/internal/stats` | aggregate user/session counts (`AdminStats`) |
+| GET | `/internal/stats` | aggregate user/session counts (`AdminStats`); `users.recount` is present only when the store knows the user counts to be off: `running` while a recount has not finished, `needed` when a stored count was unusable and read as `0` (DynamoDB only) |
+| POST | `/internal/stats/recount` | one bounded step of `UserRepository::recount_users`; returns `UserRecount` `{ "state": "running" \| "complete", "examined", "counted" }`, and the operator repeats the call until `state` is `complete`. Like the session cleanup it changes no user, so it is logged with the operator (`user recount step`) and not audited. `409` (`conflict`) if another recount started while the step ran, or the step collided with other writes too often; the call can be repeated. Only DynamoDB has work to do (see [08-persistence.md](08-persistence.md)) |
 | POST | `/internal/sessions/cleanup` | run `cleanup_expired_sessions` once; returns `{ "deleted": <count> }` |
 | GET | `/internal/users` | list users one page at a time: optional `cursor` (the previous page's `next_cursor`) and `limit` (default 50, at most 200; `0` is a `400`); `200` `UserPage` `{ "users", "next_cursor" }`, where `next_cursor` is `null` only after the last page and a page can be short before then; `400` (`invalid_request`) for an `offset` parameter, which has been removed, or a cursor this store did not issue |
 | POST | `/internal/users` | create user (`NewUser`) → 201 |

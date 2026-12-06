@@ -74,8 +74,9 @@ export interface UserPage {
   users: Array<User>;
   next_cursor: string | null;
 }
+export type UserCountsRecount = "running" | "needed";
 export interface Stats {
-  users: { total: number; active: number; suspended: number; deleted: number };
+  users: { total: number; active: number; suspended: number; deleted: number; recount?: UserCountsRecount };
   sessions: { active: number };
 }
 export type OperatorAuthMechanism = "mtls" | "operator_token" | "shared_secret";
@@ -124,6 +125,14 @@ export interface OAuthDenyRequest {
 export interface OAuthDenyResponse {
   /** Client redirect_uri carrying error, optional error_description, optional state, and iss; send the browser here. */
   redirect_to: string;
+}
+export type UserRecountState = "running" | "complete";
+export interface UserRecount {
+  state: UserRecountState;
+  /** Users this step looked at. */
+  examined: number;
+  /** Users this step added to the counts. */
+  counted: number;
 }
 export interface ErrorResponse {
   error: string;

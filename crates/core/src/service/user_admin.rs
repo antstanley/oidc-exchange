@@ -7,7 +7,8 @@ use crate::domain::{
     clamp_admin_page_limit, normalize_scope_tokens, scopes_subset, session_id_for_family,
     AdminMutationKind, AuditEvent, AuditOutcome, ClientAddr, NarrowSessionScopesRequest, NewUser,
     OperatorPrincipal, ScopeError, SecurityEvent, Session, SessionKind, SessionSummary, User,
-    UserPage, UserPatch, UserStatus, DEFAULT_ADMIN_PAGE_SIZE, MAX_ADMIN_PAGE_SIZE,
+    UserCountsRecount, UserPage, UserPatch, UserRecount, UserStatus, DEFAULT_ADMIN_PAGE_SIZE,
+    MAX_ADMIN_PAGE_SIZE,
 };
 use crate::error::{Error, Result};
 use crate::service::oauth21::ScopeHolder;
@@ -805,19 +806,48 @@ impl AppService {
 
     /// Get aggregate stats for the dashboard.
     pub async fn admin_stats(&self) -> Result<AdminStats> {
-        let user_counts = self.user_repo.count_by_status().await?;
+        let user_counts = self.user_repo.count_users().await?;
         let active_sessions = self.session_repo.count_active_sessions().await?;
 
-        let active = *user_counts.get("active").unwrap_or(&0);
-        let suspended = *user_counts.get("suspended").unwrap_or(&0);
-        let deleted = *user_counts.get("deleted").unwrap_or(&0);
-
+        let mut users = UserStats::from_counts(
+            user_counts.active,
+            user_counts.suspended,
+            user_counts.deleted,
+        );
+        users.recount = user_counts.recount;
         Ok(AdminStats {
-            users: UserStats::from_counts(active, suspended, deleted),
+            users,
             sessions: SessionStats {
                 active: active_sessions,
             },
         })
+    }
+
+    /// Do one bounded step of a recount of the per-status user counts
+    /// ([`crate::ports::UserRepository::recount_users`]), for
+    /// `POST /internal/stats/recount`. The operator repeats the call until the
+    /// state is `complete`.
+    ///
+    /// Like the session cleanup, this changes no user, so it is logged with
+    /// the operator who asked for it rather than written to the audit stream.
+    pub async fn admin_recount_users(&self, operator: &OperatorPrincipal) -> Result<UserRecount> {
+        operator.assert_invariants();
+        let step = self.user_repo.recount_users().await;
+        match &step {
+            Ok(step) => tracing::info!(
+                operator = %operator.id,
+                state = ?step.state,
+                examined = step.examined,
+                counted = step.counted,
+                "user recount step"
+            ),
+            Err(error) => tracing::warn!(
+                operator = %operator.id,
+                %error,
+                "user recount step failed; the counts hold the work done so far, so it can be called again"
+            ),
+        }
+        step
     }
 
     /// List users as one bounded, cursor-paginated page.
@@ -874,6 +904,11 @@ pub struct UserStats {
     pub active: u64,
     pub suspended: u64,
     pub deleted: u64,
+    /// Present when the store knows the counts to be off: `running` while a
+    /// recount has not finished, `needed` when a stored count was unusable
+    /// and read as 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recount: Option<UserCountsRecount>,
 }
 
 impl UserStats {
@@ -888,6 +923,7 @@ impl UserStats {
             active,
             suspended,
             deleted,
+            recount: None,
         }
     }
 }

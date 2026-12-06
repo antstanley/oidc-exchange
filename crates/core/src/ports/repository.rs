@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use crate::domain::{
     AuthCodeConsumeResult, AuthTransaction, AuthTxDecisionResult, AuthorizationCode, NewUser,
-    RefreshResolution, Session, SessionKind, User, UserPage, UserPatch,
+    RefreshResolution, Session, SessionKind, User, UserCounts, UserPage, UserPatch, UserRecount,
+    UserRecountState,
 };
 use crate::time::{SignedDuration, Timestamp};
 
@@ -44,6 +45,43 @@ pub trait UserRepository: Send + Sync {
     /// Set the status to `Deleted`, as [`Self::update_user`] does.
     async fn delete_user(&self, user_id: &str) -> Result<()>;
     async fn count_by_status(&self) -> Result<HashMap<String, u64>>;
+
+    /// The counts of [`Self::count_by_status`], with what the store knows to
+    /// be wrong with them. `GET /internal/stats` reads this.
+    ///
+    /// The default reports nothing wrong, which is right for a store that
+    /// counts the users on every call (PostgreSQL, SQLite). A store that keeps
+    /// counts of its own, as DynamoDB does, overrides it.
+    async fn count_users(&self) -> Result<UserCounts> {
+        let counts = self.count_by_status().await?;
+        let bucket = |status: &str| counts.get(status).copied().unwrap_or(0);
+        Ok(UserCounts {
+            active: bucket("active"),
+            suspended: bucket("suspended"),
+            deleted: bucket("deleted"),
+            recount: None,
+        })
+    }
+
+    /// Do one bounded step of a recount of the per-status user counts, and
+    /// say whether the recount is complete. The caller repeats the call
+    /// until it is. Once it is, the counts match the users' statuses, also
+    /// when users were created and changed status while it ran, and the
+    /// next call starts a new recount.
+    ///
+    /// A step that fails leaves the counts consistent with the work done so
+    /// far, so the call can simply be repeated.
+    ///
+    /// The default has nothing to do and reports the recount complete, which
+    /// is right for a store that counts the users on every call (PostgreSQL,
+    /// SQLite). A store that keeps counts of its own overrides it.
+    async fn recount_users(&self) -> Result<UserRecount> {
+        Ok(UserRecount {
+            state: UserRecountState::Complete,
+            examined: 0,
+            counted: 0,
+        })
+    }
 
     /// Read one bounded page of users.
     ///

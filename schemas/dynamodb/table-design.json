@@ -32,15 +32,21 @@
     },
     "create_user": {
       "operation": "TransactWriteItems (Put + Put + Put + Update)",
-      "description": "Put of the User item, Put of the UserUniquenessGuard item and Put of an empty SessionRoster item (families = {}), each conditioned on attribute_not_exists(pk), and an Update of the UserStatsCounter item (ADD active 1). A cancellation with a ConditionalCheckFailed reason is a Conflict: the identity already has a user. A cancellation with a TransactionConflict reason, or a TransactionInProgressException (for example two sign-ups, or a sign-up and a status change, moving the counter at once), writes nothing and is sent again after a backoff, at most UPDATE_MAX_ATTEMPTS times in all. Any other failure, or a conflict on the last attempt, is a StoreError."
+      "description": "Put of the User item, Put of the UserUniquenessGuard item and Put of an empty SessionRoster item (families = {}), each conditioned on attribute_not_exists(pk), and an Update of the UserStatsCounter item (ADD active 1) conditioned on its epoch being the one the User item's counted_in names (the epoch the process last read with a GetItem of the counter item). A cancellation with a ConditionalCheckFailed reason on one of the Puts is a Conflict: the identity already has a user. One on the counter Update alone means a recount started a new epoch: the epoch is read again and the sign-up sent again, within the same UPDATE_MAX_ATTEMPTS. A cancellation with a TransactionConflict reason, or a TransactionInProgressException (for example two sign-ups, or a sign-up and a status change, moving the counter at once), writes nothing and is sent again after a backoff, at most UPDATE_MAX_ATTEMPTS times in all. Any other failure, or a conflict on the last attempt, is a StoreError."
     },
     "update_user": {
       "operation": "GetItem (consistent) + PutItem (conditioned), or TransactWriteItems (Put + Update [+ Delete]) when the status changes",
-      "description": "Read the User item, apply the patch and write it back with version raised by one, conditioned on version = :read_version OR attribute_not_exists(version). A patch that changes the status writes it in a transaction together with an Update of the UserStatsCounter item (ADD -1 to the old status and 1 to the new one); a change to Deleted adds the guard Delete (see delete_user). A failed version condition or a TransactionConflict writes nothing and starts again from the read, at most UPDATE_MAX_ATTEMPTS times in all, then Conflict. A status change that the user lifecycle does not allow is refused on every attempt, before any write."
+      "description": "Read the User item, apply the patch and write it back with version raised by one, conditioned on version = :read_version OR attribute_not_exists(version), and on counted_in being as read. A patch that changes the status writes it in a transaction together with an Update of the UserStatsCounter item conditioned on its epoch: ADD -1 to the old status and 1 to the new one for a user counted in that epoch, or only 1 to the new one, with counted_in set to the epoch, for a user who is not (see UserStatsCounter). A failed condition on the counter means a new epoch: it is read again and the change starts again. A change to Deleted adds the guard Delete (see delete_user). A failed version condition or a TransactionConflict writes nothing and starts again from the read, at most UPDATE_MAX_ATTEMPTS times in all, then Conflict. A status change that the user lifecycle does not allow is refused on every attempt, before any write."
     },
     "count_by_status": {
       "operation": "GetItem (consistent)",
-      "description": "Reads the three counts from the UserStatsCounter item. A missing item reads as no users. A count below zero or not a whole number reads as 0 and logs a warning (counter_clamped = true), at most once an hour per process for an unchanged value.",
+      "description": "Reads the three counts from the UserStatsCounter item (count_users also reports recount = running while its recount is running, or needed when a count was read as 0 because it was unusable). A missing item reads as no users. A count below zero or not a whole number reads as 0 and logs a warning (counter_clamped = true), at most once an hour per process for an unchanged value.",
+      "pk": "STATS#USERS",
+      "sk": "COUNTS"
+    },
+    "recount_users": {
+      "operation": "GetItem (consistent) [+ UpdateItem to start], then per Scan page (consistent, Limit 500, filter sk = PROFILE): TransactWriteItems (Update of up to 99 User items + Update of UserStatsCounter) [+ GetItem of each user whose condition failed] + UpdateItem of UserStatsCounter",
+      "description": "One step of a recount (POST /internal/stats/recount). Resumes the running recount or starts one: an UpdateItem of the counter item, conditioned on it being as read, sets a fresh epoch, every count to 0 and recount = running. Each page is read from recount_cursor; each user whose counted_in is not the epoch is counted in a transaction that sets counted_in (conditioned on the status read and counted_in not being the epoch) and adds to the counts (conditioned on the epoch); then recount_cursor moves past the page, conditioned on the epoch, recount = running and the cursor read. The page with no LastEvaluatedKey sets recount = complete. A step stops after about 10 seconds at the end of a page. Reads the whole table once per recount with strongly consistent reads, and writes each User item once.",
       "pk": "STATS#USERS",
       "sk": "COUNTS"
     },
@@ -206,6 +212,7 @@
         "claims": "S (JSON string, optional)",
         "status": "S",
         "version": "N (raised by one on every write; every update is conditioned on it; absent on items from before versioning, read as 1)",
+        "counted_in": "S (optional: the counting epoch of UserStatsCounter in which this user is counted; absent means the epoch of a counter that was never recounted; every update is conditioned on it as read; a recount sets it without changing version)",
         "created_at": "S (ISO 8601)",
         "updated_at": "S (ISO 8601)"
       }
@@ -256,11 +263,16 @@
     "UserStatsCounter": {
       "pk": "STATS#USERS",
       "sk": "COUNTS",
-      "description": "How many users have each status. Every create_user and every status change moves it with an ADD in the same TransactWriteItems call as the user write, so it never counts a write that did not commit. The first write creates it. No GSI keys and no TTL. Users written before the counters existed (before 0.3.0) are not in them, and a status change of such a user can take a count below zero, where it stays; count_by_status reads it as 0. Nothing recomputes the counts.",
+      "description": "How many users have each status. Every create_user and every status change moves it with an ADD in the same TransactWriteItems call as the user write, so it never counts a write that did not commit. The first write creates it. No GSI keys and no TTL. Users written before the counters existed (before 0.3.0) are not in them, and on a table never recounted a status change of such a user can take a count below zero; count_by_status reads it as 0. Invariant: each count is the number of users with that status whose counted_in is the item's epoch; every write that moves a count is conditioned on the epoch, and every User write on its counted_in. recount_users starts a fresh epoch with every count at 0 and counts each user not yet counted in it, while the service keeps running.",
       "attributes": {
         "active": "N",
         "suspended": "N",
-        "deleted": "N"
+        "deleted": "N",
+        "epoch": "S (optional: the counting epoch, a ULID that a recount writes; absent on a counter never recounted)",
+        "recount": "S (optional: running or complete)",
+        "recount_cursor": "S (optional: encoded LastEvaluatedKey up to which a running recount has counted every user)",
+        "recount_started_at": "S (optional, ISO 8601)",
+        "recount_completed_at": "S (optional, ISO 8601)"
       }
     },
     "SessionRoster": {

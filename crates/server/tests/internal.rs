@@ -1102,6 +1102,72 @@ async fn cleanup_endpoint_sweeps_expired_rows_and_reports_the_combined_count() {
 // GET /internal/users/{id}/sessions
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// POST /internal/stats/recount
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn recount_requires_internal_auth() {
+    let (app, _sessions) = build_test_app_with_shared_session_store();
+    for authorization in [None, Some("Bearer not-the-secret")] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/internal/stats/recount");
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+/// A store that counts its users on every read has nothing to recount: one
+/// call reports the recount complete, and the stats carry no `recount`.
+#[tokio::test]
+async fn recount_of_a_store_that_counts_by_query_is_complete_at_once() {
+    let (app, _sessions) = build_test_app_with_shared_session_store();
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/internal/stats/recount")
+                .header("authorization", format!("Bearer {}", TEST_SECRET))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_to_json(response.into_body()).await;
+    assert_eq!(
+        json,
+        serde_json::json!({ "state": "complete", "examined": 0, "counted": 0 })
+    );
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/internal/stats")
+                .header("authorization", format!("Bearer {}", TEST_SECRET))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_to_json(response.into_body()).await;
+    assert!(
+        json["users"].get("recount").is_none(),
+        "nothing is known to be wrong: {json}"
+    );
+}
+
 /// The admin plane over one shared mock store (users and sessions together),
 /// returned alongside the store so tests can seed it.
 fn build_admin_plane_with_store() -> (Router, MockRepository) {

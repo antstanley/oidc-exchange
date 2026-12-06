@@ -17,8 +17,8 @@ use aws_sdk_dynamodb::types::{
 use oidc_exchange_core::domain::{
     is_valid_family_id, AuthCodeConsumeResult, AuthTransaction, AuthTransactionState,
     AuthTxDecisionResult, AuthorizationCode, NewUser, RefreshResolution, RetiredRefreshToken,
-    Session, SessionKind, User, UserPage, UserPatch, UserStatus, INITIAL_USER_VERSION,
-    MAX_ADMIN_PAGE_SIZE,
+    Session, SessionKind, User, UserCounts, UserCountsRecount, UserPage, UserPatch, UserRecount,
+    UserRecountState, UserStatus, INITIAL_USER_VERSION, MAX_ADMIN_PAGE_SIZE,
 };
 use oidc_exchange_core::time::{saturating_add, Rfc3339, SignedDuration, Timestamp};
 use tracing::{instrument, warn};
@@ -187,10 +187,135 @@ impl ScanCursor {
 // STATS#USERS/COUNTS counter maintenance
 // ---------------------------------------------------------------------------
 
+/// Attribute of a user's `PROFILE` item that names the counting epoch the
+/// user is counted in (see [`CountEpoch`]).
+const COUNTED_IN_ATTR: &str = "counted_in";
+
+/// Attribute of the counter item that names its counting epoch.
+const COUNTER_EPOCH_ATTR: &str = "epoch";
+
+/// Attribute of the counter item that says whether a recount of the current
+/// epoch is `running` or `complete`. Absent on a counter that was never
+/// recounted.
+const RECOUNT_STATE_ATTR: &str = "recount";
+
+/// Attribute of the counter item that holds the scan position up to which a
+/// running recount has counted every user, as an encoded [`ScanCursor`].
+/// Absent while the recount has not finished its first page.
+const RECOUNT_CURSOR_ATTR: &str = "recount_cursor";
+
+const RECOUNT_RUNNING: &str = "running";
+const RECOUNT_COMPLETE: &str = "complete";
+
+/// The three buckets of the counter item, one for each user status.
+const COUNTER_BUCKETS: [&str; 3] = ["active", "suspended", "deleted"];
+
+/// Most users one recount transaction counts: a transaction holds at most
+/// 100 statements, and one of them is the counter `Update`.
+const RECOUNT_BATCH_USERS: usize = 99;
+
+/// Most times a recount transaction is sent again, after a collision with a
+/// writer, before the step fails (and can be called again).
+const RECOUNT_MAX_ATTEMPTS: u32 = 8;
+
+/// Most times a recount step tries to start a new epoch while other steps
+/// keep starting one.
+const RECOUNT_START_ATTEMPTS: u32 = 3;
+
+/// How one recount step paces itself. Fields, not constants, so that tests
+/// can make a step small.
+#[derive(Debug, Clone, Copy)]
+struct RecountTuning {
+    /// `Limit` of each scan page: items read, of every kind, before the
+    /// `PROFILE` filter.
+    scan_limit: i32,
+    /// After this long a step returns `running` at the end of its current
+    /// page. Well inside an API Gateway or load balancer timeout.
+    step_budget: Duration,
+    /// Pause after each recount transaction, so that sign-ups and status
+    /// changes, which write the same counter item, are not refused one
+    /// `TransactionConflict` after another while a recount runs.
+    batch_pause: Duration,
+}
+
+const DEFAULT_RECOUNT_TUNING: RecountTuning = RecountTuning {
+    scan_limit: 500,
+    step_budget: Duration::from_secs(10),
+    batch_pause: Duration::from_millis(100),
+};
+
+/// A counting epoch of the user counters.
+///
+/// The counter item names its epoch in `epoch`, and each user's `PROFILE`
+/// item names, in `counted_in`, the epoch in which that user is counted. The
+/// writers keep one invariant: in the counter's current epoch `E`, each
+/// bucket holds exactly the number of users with that status whose
+/// `counted_in` is `E`. Every write that moves a bucket is conditioned on the
+/// counter still being in the epoch it was computed for, and every write of
+/// a `PROFILE` item on the `counted_in` it read, so the invariant holds under
+/// any interleaving. A recount starts a fresh epoch, which no user is counted
+/// in yet, with every bucket at zero, then counts each user not yet counted
+/// in it (`recount_users`).
+///
+/// `None` (no attribute) is the epoch of a counter that was never recounted,
+/// and of the users in it: every table before the first recount. Such a
+/// counter is only as right as it was before epochs existed: users from
+/// before 0.3.0 have no `counted_in` either but were never counted. The
+/// value is kept as it is stored, so that a hand-written one is compared and
+/// written back unchanged.
+#[derive(Debug, Clone, PartialEq)]
+struct CountEpoch(Option<AttributeValue>);
+
+impl CountEpoch {
+    /// The epoch that `item` names in `attr`.
+    fn of(item: Option<&HashMap<String, AttributeValue>>, attr: &str) -> Self {
+        Self(item.and_then(|item| item.get(attr)).cloned())
+    }
+
+    /// A new epoch, which no user is counted in.
+    fn fresh() -> Self {
+        Self(Some(AttributeValue::S(
+            ulid::Ulid::generate().to_string().to_lowercase(),
+        )))
+    }
+
+    /// The condition that the attribute behind `name` holds this epoch, and
+    /// the value to bind to `value` for it, if any.
+    fn condition(&self, name: &str, value: &str) -> (String, Option<AttributeValue>) {
+        match &self.0 {
+            None => (format!("attribute_not_exists({name})"), None),
+            Some(epoch) => (format!("{name} = {value}"), Some(epoch.clone())),
+        }
+    }
+
+    /// Write this epoch into `item` as the epoch its user is counted in.
+    fn mark(&self, item: &mut HashMap<String, AttributeValue>) {
+        match &self.0 {
+            Some(epoch) => {
+                item.insert(COUNTED_IN_ATTR.to_string(), epoch.clone());
+            }
+            None => {
+                item.remove(COUNTED_IN_ATTR);
+            }
+        }
+    }
+}
+
+/// The name of the counter bucket for `status`.
+fn status_bucket(status: &UserStatus) -> &'static str {
+    match status {
+        UserStatus::Active => "active",
+        UserStatus::Suspended => "suspended",
+        UserStatus::Deleted => "deleted",
+    }
+}
+
 /// Builds the transactional `Update` that moves this table's user-status
 /// counter item by one row: decrementing the status the row is leaving (when
 /// `from` is `Some`) and incrementing the one it is entering, in a single
-/// atomic item update.
+/// atomic item update. `from` is `None` for a new user, and for a user who is
+/// not counted in `epoch` yet, whose status change counts them in the status
+/// they enter.
 ///
 /// `ADD` treats missing attributes — and a wholly missing counter item — as
 /// zero and creates what it touches, so the very first user write on a table
@@ -201,30 +326,33 @@ impl ScanCursor {
 /// write produced (08-persistence.md): a cancelled transaction rolls its
 /// counter adjustment back together with everything else.
 ///
+/// The update is conditioned on the counter still being in `epoch`. If a
+/// recount started a new epoch since the writer learnt it, the condition
+/// fails and the writer starts again with the new one (see [`CountEpoch`]).
+///
 /// The status names go through expression-attribute-name placeholders because
 /// several appear in DynamoDB's reserved-word list.
 fn counter_adjustment(
     table_name: &str,
+    epoch: &CountEpoch,
     from: Option<&UserStatus>,
     to: &UserStatus,
 ) -> Result<TransactWriteItem> {
-    fn status_attr(status: &UserStatus) -> &'static str {
-        match status {
-            UserStatus::Active => "active",
-            UserStatus::Suspended => "suspended",
-            UserStatus::Deleted => "deleted",
-        }
-    }
-
-    let to_name = status_attr(to);
+    let to_name = status_bucket(to);
+    let (condition, epoch_value) = epoch.condition("#epoch", ":epoch");
     let mut update = Update::builder()
         .table_name(table_name)
         .key("pk", AttributeValue::S(STATS_COUNTER_PK.to_string()))
-        .key("sk", AttributeValue::S(STATS_COUNTER_SK.to_string()));
+        .key("sk", AttributeValue::S(STATS_COUNTER_SK.to_string()))
+        .condition_expression(condition)
+        .expression_attribute_names("#epoch", COUNTER_EPOCH_ATTR);
+    if let Some(epoch_value) = epoch_value {
+        update = update.expression_attribute_values(":epoch", epoch_value);
+    }
 
     match from {
         Some(from_status) => {
-            let from_name = status_attr(from_status);
+            let from_name = status_bucket(from_status);
             assert_ne!(
                 from_name, to_name,
                 "a counter adjustment moves between two different statuses, got {from_name} -> {to_name}"
@@ -248,6 +376,74 @@ fn counter_adjustment(
         detail: e.to_string(),
     })?;
     Ok(TransactWriteItem::builder().update(built).build())
+}
+
+/// The condition of a write of a user's `PROFILE` item: it is still at
+/// `read_version` (or has no `version`, as before versioning), and still
+/// counted in `counted_in`. Without the second half, a write prepared before
+/// a recount counted the user would put back the old `counted_in`, and the
+/// user would later be counted twice.
+fn profile_write_condition(
+    read_version: u64,
+    counted_in: &CountEpoch,
+) -> (String, HashMap<String, AttributeValue>) {
+    let (counted, counted_value) = counted_in.condition("#counted_in", ":counted_in");
+    let mut values = HashMap::from([(
+        ":read_version".to_string(),
+        AttributeValue::N(read_version.to_string()),
+    )]);
+    if let Some(counted_value) = counted_value {
+        values.insert(":counted_in".to_string(), counted_value);
+    }
+    (
+        format!("(version = :read_version OR attribute_not_exists(version)) AND {counted}"),
+        values,
+    )
+}
+
+/// A user that a recount step found not yet counted in its epoch.
+#[derive(Debug, Clone)]
+struct RecountCandidate {
+    pk: String,
+    /// The counter bucket of the status the user had when read.
+    bucket: &'static str,
+}
+
+impl RecountCandidate {
+    /// The candidate for a `PROFILE` item (all of it, or the `pk`, `status`
+    /// and `counted_in` of it).
+    fn from_item(item: &HashMap<String, AttributeValue>) -> Result<Self> {
+        let pk = item
+            .get("pk")
+            .and_then(|pk| pk.as_s().ok())
+            .filter(|pk| pk.starts_with("USER#"))
+            .ok_or_else(|| Error::StoreError {
+                detail: "a PROFILE item without a USER# pk".to_string(),
+            })?;
+        let status = item
+            .get("status")
+            .and_then(|status| status.as_s().ok())
+            .map(String::as_str);
+        let bucket = COUNTER_BUCKETS
+            .into_iter()
+            .find(|bucket| Some(*bucket) == status)
+            .ok_or_else(|| Error::StoreError {
+                detail: format!("{pk} has no status that the counters know"),
+            })?;
+        Ok(Self {
+            pk: pk.clone(),
+            bucket,
+        })
+    }
+}
+
+/// Where the shared recount position stands after a step tried to move it.
+enum RecountPosition {
+    /// The recount has gone through the whole table.
+    Complete,
+    /// The recount has counted every user up to this cursor (`None`: the
+    /// start of the table).
+    At(Option<String>),
 }
 
 /// Why [`counter_bucket`] read a bucket of the user-status counter item as 0
@@ -637,6 +833,12 @@ pub struct DynamoRepository {
     /// Which unusable user-counter buckets `count_by_status` has already
     /// warned about (see [`ClampWarnings`]).
     counter_clamp_warnings: Arc<ClampWarnings>,
+    /// The counting epoch this process last read from the counter item, if
+    /// any. Sign-ups need it and would otherwise read it every time. When a
+    /// recount has started a new one since, the writer's condition on the
+    /// counter fails and the writer reads it again (see [`CountEpoch`]).
+    counter_epoch: Arc<std::sync::Mutex<Option<CountEpoch>>>,
+    recount_tuning: RecountTuning,
 }
 
 /// Lower bound on the usable stats-cache TTL. A zero (or sub-millisecond) TTL
@@ -662,6 +864,8 @@ impl DynamoRepository {
             stats_cache_ttl: DEFAULT_STATS_CACHE_TTL,
             session_count_cache: Arc::new(TokioMutex::new(None)),
             counter_clamp_warnings: Arc::new(ClampWarnings::default()),
+            counter_epoch: Arc::new(std::sync::Mutex::new(None)),
+            recount_tuning: DEFAULT_RECOUNT_TUNING,
         }
     }
 
@@ -1789,10 +1993,16 @@ impl DynamoRepository {
     }
 }
 
-#[async_trait]
-impl UserRepository for DynamoRepository {
-    #[instrument(skip(self), fields(user_id))]
-    async fn get_user_by_id(&self, user_id: &str) -> Result<Option<User>> {
+// ---------------------------------------------------------------------------
+// User counters: epochs and the recount
+// ---------------------------------------------------------------------------
+
+impl DynamoRepository {
+    /// Strongly consistent read of a user's whole `PROFILE` item.
+    async fn get_profile_item(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<HashMap<String, AttributeValue>>> {
         let result = self
             .client
             .get_item()
@@ -1803,8 +2013,448 @@ impl UserRepository for DynamoRepository {
             .send()
             .await
             .map_err(Self::store_err)?;
+        Ok(result.item)
+    }
 
-        match result.item {
+    /// Strongly consistent read of the whole counter item.
+    async fn read_counter_item(&self) -> Result<Option<HashMap<String, AttributeValue>>> {
+        let result = self
+            .client
+            .get_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(STATS_COUNTER_PK.to_string()))
+            .key("sk", AttributeValue::S(STATS_COUNTER_SK.to_string()))
+            .consistent_read(true)
+            // Report the single-item read's capacity so callers and tests can
+            // verify the stats path costs one GetItem, not a table scan.
+            .return_consumed_capacity(ReturnConsumedCapacity::Total)
+            .send()
+            .await
+            .map_err(Self::store_err)?;
+        Ok(result.item)
+    }
+
+    fn cached_counter_epoch(&self) -> Option<CountEpoch> {
+        self.counter_epoch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn remember_counter_epoch(&self, epoch: &CountEpoch) {
+        *self
+            .counter_epoch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(epoch.clone());
+    }
+
+    /// The counter's epoch as stored now, which this process then remembers.
+    async fn read_counter_epoch(&self) -> Result<CountEpoch> {
+        let item = self.read_counter_item().await?;
+        let epoch = CountEpoch::of(item.as_ref(), COUNTER_EPOCH_ATTR);
+        self.remember_counter_epoch(&epoch);
+        Ok(epoch)
+    }
+
+    /// The counter's epoch as this process last saw it, read if it has not
+    /// seen it yet. It may be out of date; the writers' conditions catch that.
+    async fn known_counter_epoch(&self) -> Result<CountEpoch> {
+        match self.cached_counter_epoch() {
+            Some(epoch) => Ok(epoch),
+            None => self.read_counter_epoch().await,
+        }
+    }
+
+    /// The counts and what is known to be wrong with them, or `None` when
+    /// there is no counter item.
+    async fn read_user_counts(&self) -> Result<Option<UserCounts>> {
+        let Some(item) = self.read_counter_item().await? else {
+            return Ok(None);
+        };
+        let mut clamped_any = false;
+        let mut counts = [0u64; 3];
+        for (slot, status) in counts.iter_mut().zip(COUNTER_BUCKETS) {
+            *slot = match counter_bucket(item.get(status)) {
+                Ok(count) => {
+                    self.counter_clamp_warnings.usable(status);
+                    count
+                }
+                Err(clamped) => {
+                    clamped_any = true;
+                    if self
+                        .counter_clamp_warnings
+                        .due(status, &clamped.observed, Instant::now())
+                    {
+                        tracing::warn!(
+                            counter_clamped = true,
+                            bucket = status,
+                            observed = %clamped.observed,
+                            "user-status counter bucket {}; read as 0",
+                            clamped.reason
+                        );
+                    } else {
+                        tracing::debug!(
+                            counter_clamped = true,
+                            bucket = status,
+                            observed = %clamped.observed,
+                            "user-status counter bucket {}; read as 0",
+                            clamped.reason
+                        );
+                    }
+                    0
+                }
+            };
+        }
+        let running = item
+            .get(RECOUNT_STATE_ATTR)
+            .and_then(|state| state.as_s().ok())
+            .is_some_and(|state| state == RECOUNT_RUNNING);
+        let recount = if running {
+            Some(UserCountsRecount::Running)
+        } else if clamped_any {
+            Some(UserCountsRecount::Needed)
+        } else {
+            None
+        };
+        let [active, suspended, deleted] = counts;
+        Ok(Some(UserCounts {
+            active,
+            suspended,
+            deleted,
+            recount,
+        }))
+    }
+
+    /// The epoch and position of the recount that the next step works on:
+    /// the running one, or else a new one, started here.
+    ///
+    /// Starting one is a single `UpdateItem` that names a fresh epoch, sets
+    /// every bucket to zero and marks the recount running. That keeps the
+    /// invariant of [`CountEpoch`]: no user is counted in a fresh epoch. It is
+    /// conditioned on the counter being as read, so that two steps that start
+    /// at once start one recount, and both then work on it.
+    async fn begin_or_resume_recount(&self) -> Result<(CountEpoch, Option<String>)> {
+        for _ in 0..RECOUNT_START_ATTEMPTS {
+            let item = self.read_counter_item().await?;
+            let current = CountEpoch::of(item.as_ref(), COUNTER_EPOCH_ATTR);
+            let running = item
+                .as_ref()
+                .and_then(|item| item.get(RECOUNT_STATE_ATTR))
+                .and_then(|state| state.as_s().ok())
+                .is_some_and(|state| state == RECOUNT_RUNNING);
+            if running && current.0.is_some() {
+                self.remember_counter_epoch(&current);
+                let cursor = item
+                    .as_ref()
+                    .and_then(|item| item.get(RECOUNT_CURSOR_ATTR))
+                    .and_then(|cursor| cursor.as_s().ok())
+                    .cloned();
+                return Ok((current, cursor));
+            }
+
+            let fresh = CountEpoch::fresh();
+            let (as_read, as_read_value) = current.condition("#epoch", ":as_read");
+            let mut start = self
+                .client
+                .update_item()
+                .table_name(&self.table_name)
+                .key("pk", AttributeValue::S(STATS_COUNTER_PK.to_string()))
+                .key("sk", AttributeValue::S(STATS_COUNTER_SK.to_string()))
+                .update_expression(
+                    "SET #epoch = :fresh, #active = :zero, #suspended = :zero, \
+                     #deleted = :zero, #recount = :running, recount_started_at = :now \
+                     REMOVE #cursor, recount_completed_at",
+                )
+                .condition_expression(format!(
+                    "{as_read} AND (attribute_not_exists(#recount) OR #recount <> :running)"
+                ))
+                .expression_attribute_names("#epoch", COUNTER_EPOCH_ATTR)
+                .expression_attribute_names("#active", "active")
+                .expression_attribute_names("#suspended", "suspended")
+                .expression_attribute_names("#deleted", "deleted")
+                .expression_attribute_names("#recount", RECOUNT_STATE_ATTR)
+                .expression_attribute_names("#cursor", RECOUNT_CURSOR_ATTR)
+                .expression_attribute_values(
+                    ":fresh",
+                    fresh.0.clone().expect("a fresh epoch has a value"),
+                )
+                .expression_attribute_values(":zero", AttributeValue::N("0".to_string()))
+                .expression_attribute_values(
+                    ":running",
+                    AttributeValue::S(RECOUNT_RUNNING.to_string()),
+                )
+                .expression_attribute_values(
+                    ":now",
+                    AttributeValue::S(Timestamp::now().to_rfc3339()),
+                );
+            if let Some(as_read_value) = as_read_value {
+                start = start.expression_attribute_values(":as_read", as_read_value);
+            }
+            match start.send().await {
+                Ok(_) => {
+                    self.remember_counter_epoch(&fresh);
+                    tracing::info!("user recount started a new counting epoch");
+                    return Ok((fresh, None));
+                }
+                Err(err) => {
+                    let lost = matches!(
+                        err.as_service_error(),
+                        Some(UpdateItemError::ConditionalCheckFailedException(_))
+                    );
+                    if !lost {
+                        return Err(Self::store_err(err));
+                    }
+                    // Another step started a recount, or a writer created
+                    // the counter item: read it again.
+                }
+            }
+        }
+        Err(Error::Conflict {
+            detail: "the user counter kept changing while a recount tried to start".to_string(),
+        })
+    }
+
+    /// Count `pending` in `epoch`, in one transaction: set each user's
+    /// `counted_in` to `epoch`, conditioned on the user still having the
+    /// status read and not yet being counted in `epoch`, and add them to the
+    /// buckets of those statuses, conditioned on the counter still being in
+    /// `epoch`. A user whose condition fails (a writer changed or counted
+    /// them meanwhile) is read again and dropped or kept with the new status.
+    /// Returns how many users were counted.
+    async fn count_in_epoch(
+        &self,
+        epoch: &CountEpoch,
+        mut pending: Vec<RecountCandidate>,
+    ) -> Result<u64> {
+        assert!(pending.len() <= RECOUNT_BATCH_USERS);
+        let epoch_value = epoch
+            .0
+            .clone()
+            .expect("a recount always works in an epoch that it named");
+        for attempt in 1..=RECOUNT_MAX_ATTEMPTS {
+            if pending.is_empty() {
+                return Ok(0);
+            }
+            let mut transaction = self.client.transact_write_items();
+            let mut adds: HashMap<&'static str, u64> = HashMap::new();
+            for candidate in &pending {
+                *adds.entry(candidate.bucket).or_default() += 1;
+                // The condition on `counted_in` is what makes this right: a
+                // writer that changes the user's status after the epoch
+                // started also counts them in it. The one on the status is a
+                // check on top, which costs nothing, that the bucket added to
+                // is the user's.
+                let mark = Update::builder()
+                    .table_name(&self.table_name)
+                    .key("pk", AttributeValue::S(candidate.pk.clone()))
+                    .key("sk", AttributeValue::S("PROFILE".to_string()))
+                    .update_expression("SET #counted_in = :epoch")
+                    .condition_expression(
+                        "#status = :status AND \
+                         (attribute_not_exists(#counted_in) OR #counted_in <> :epoch)",
+                    )
+                    .expression_attribute_names("#counted_in", COUNTED_IN_ATTR)
+                    .expression_attribute_names("#status", "status")
+                    .expression_attribute_values(":epoch", epoch_value.clone())
+                    .expression_attribute_values(
+                        ":status",
+                        AttributeValue::S(candidate.bucket.to_string()),
+                    )
+                    .build()
+                    .map_err(Self::store_err)?;
+                transaction =
+                    transaction.transact_items(TransactWriteItem::builder().update(mark).build());
+            }
+            let mut add_expression = Vec::new();
+            let mut counter = Update::builder()
+                .table_name(&self.table_name)
+                .key("pk", AttributeValue::S(STATS_COUNTER_PK.to_string()))
+                .key("sk", AttributeValue::S(STATS_COUNTER_SK.to_string()))
+                .condition_expression("#epoch = :epoch")
+                .expression_attribute_names("#epoch", COUNTER_EPOCH_ATTR)
+                .expression_attribute_values(":epoch", epoch_value.clone());
+            for (bucket, count) in &adds {
+                add_expression.push(format!("#{bucket} :{bucket}"));
+                counter = counter
+                    .expression_attribute_names(format!("#{bucket}"), *bucket)
+                    .expression_attribute_values(
+                        format!(":{bucket}"),
+                        AttributeValue::N(count.to_string()),
+                    );
+            }
+            let counter = counter
+                .update_expression(format!("ADD {}", add_expression.join(", ")))
+                .build()
+                .map_err(Self::store_err)?;
+            transaction =
+                transaction.transact_items(TransactWriteItem::builder().update(counter).build());
+
+            let err = match transaction.send().await {
+                Ok(_) => {
+                    if !self.recount_tuning.batch_pause.is_zero() {
+                        tokio::time::sleep(self.recount_tuning.batch_pause).await;
+                    }
+                    return Ok(pending.len() as u64);
+                }
+                Err(err) => err,
+            };
+            if Self::cancellation_code(&err, pending.len()) == Some(CONDITIONAL_CHECK_FAILED_CODE) {
+                return Err(Error::Conflict {
+                    detail: "another recount of the user counts started while this one ran; \
+                             call again to carry on with it"
+                        .to_string(),
+                });
+            }
+            let refused: Vec<usize> = (0..pending.len())
+                .filter(|&index| {
+                    Self::cancellation_code(&err, index) == Some(CONDITIONAL_CHECK_FAILED_CODE)
+                })
+                .collect();
+            if !refused.is_empty() {
+                // Writers changed these users since the scan read them. Read
+                // them again; the others go in the next attempt unchanged.
+                let mut kept = Vec::with_capacity(pending.len());
+                for (index, candidate) in pending.into_iter().enumerate() {
+                    if !refused.contains(&index) {
+                        kept.push(candidate);
+                        continue;
+                    }
+                    let user_id = candidate.pk.trim_start_matches("USER#");
+                    let Some(item) = self.get_profile_item(user_id).await? else {
+                        continue;
+                    };
+                    if CountEpoch::of(Some(&item), COUNTED_IN_ATTR) == *epoch {
+                        continue;
+                    }
+                    kept.push(RecountCandidate::from_item(&item)?);
+                }
+                pending = kept;
+                continue;
+            }
+            let throttled = match err.as_service_error() {
+                Some(TransactWriteItemsError::TransactionCanceledException(tce)) => tce
+                    .cancellation_reasons()
+                    .iter()
+                    .filter_map(|reason| reason.code())
+                    .any(|code| THROTTLED_CODES.contains(&code)),
+                _ => false,
+            };
+            if Self::transaction_contended(&err) || throttled {
+                // A sign-up or status change is writing the counter (or one
+                // of these users) at this moment. Give it time to commit.
+                Self::oauth21_backoff(attempt + 1).await;
+                continue;
+            }
+            return Err(Self::store_err(err));
+        }
+        Err(Error::Conflict {
+            detail: format!(
+                "a recount transaction collided with other writes {RECOUNT_MAX_ATTEMPTS} times; \
+                 the counts hold the work done so far, so call again"
+            ),
+        })
+    }
+
+    /// Move the shared position of the recount in `epoch` from `from` to
+    /// `to` (`None`: the end of the table, which completes the recount),
+    /// once every user before `to` is counted. Conditioned on the position
+    /// still being `from`: if another step moved it first, the step carries
+    /// on from where that one left it.
+    async fn advance_recount(
+        &self,
+        epoch: &CountEpoch,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<RecountPosition> {
+        let epoch_value = epoch
+            .0
+            .clone()
+            .expect("a recount always works in an epoch that it named");
+        let from_condition = match from {
+            Some(_) => "#cursor = :from",
+            None => "attribute_not_exists(#cursor)",
+        };
+        let mut advance = self
+            .client
+            .update_item()
+            .table_name(&self.table_name)
+            .key("pk", AttributeValue::S(STATS_COUNTER_PK.to_string()))
+            .key("sk", AttributeValue::S(STATS_COUNTER_SK.to_string()))
+            .condition_expression(format!(
+                "#epoch = :epoch AND #recount = :running AND {from_condition}"
+            ))
+            .expression_attribute_names("#epoch", COUNTER_EPOCH_ATTR)
+            .expression_attribute_names("#recount", RECOUNT_STATE_ATTR)
+            .expression_attribute_names("#cursor", RECOUNT_CURSOR_ATTR)
+            .expression_attribute_values(":epoch", epoch_value)
+            .expression_attribute_values(
+                ":running",
+                AttributeValue::S(RECOUNT_RUNNING.to_string()),
+            );
+        if let Some(from) = from {
+            advance =
+                advance.expression_attribute_values(":from", AttributeValue::S(from.to_string()));
+        }
+        advance = match to {
+            Some(to) => advance
+                .update_expression("SET #cursor = :to")
+                .expression_attribute_values(":to", AttributeValue::S(to.to_string())),
+            None => advance
+                .update_expression(
+                    "SET #recount = :complete, recount_completed_at = :now REMOVE #cursor",
+                )
+                .expression_attribute_values(
+                    ":complete",
+                    AttributeValue::S(RECOUNT_COMPLETE.to_string()),
+                )
+                .expression_attribute_values(
+                    ":now",
+                    AttributeValue::S(Timestamp::now().to_rfc3339()),
+                ),
+        };
+        match advance.send().await {
+            Ok(_) => Ok(match to {
+                Some(to) => RecountPosition::At(Some(to.to_string())),
+                None => RecountPosition::Complete,
+            }),
+            Err(err) => {
+                if !matches!(
+                    err.as_service_error(),
+                    Some(UpdateItemError::ConditionalCheckFailedException(_))
+                ) {
+                    return Err(Self::store_err(err));
+                }
+                let item = self.read_counter_item().await?;
+                if CountEpoch::of(item.as_ref(), COUNTER_EPOCH_ATTR) != *epoch {
+                    return Err(Error::Conflict {
+                        detail: "another recount of the user counts started while this one \
+                                 ran; call again to carry on with it"
+                            .to_string(),
+                    });
+                }
+                let item = item.expect("an item that names the epoch exists");
+                let running = item
+                    .get(RECOUNT_STATE_ATTR)
+                    .and_then(|state| state.as_s().ok())
+                    .is_some_and(|state| state == RECOUNT_RUNNING);
+                if !running {
+                    return Ok(RecountPosition::Complete);
+                }
+                Ok(RecountPosition::At(
+                    item.get(RECOUNT_CURSOR_ATTR)
+                        .and_then(|cursor| cursor.as_s().ok())
+                        .cloned(),
+                ))
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl UserRepository for DynamoRepository {
+    #[instrument(skip(self), fields(user_id))]
+    async fn get_user_by_id(&self, user_id: &str) -> Result<Option<User>> {
+        match self.get_profile_item(user_id).await? {
             Some(item) => Ok(Some(item_to_user(&item)?)),
             None => Ok(None),
         }
@@ -1886,73 +2536,82 @@ impl UserRepository for DynamoRepository {
             updated_at: now,
         };
 
-        let user_item = user_to_item(&full_user);
-        let guard_item = guard_to_item(&full_user.provider, &full_user.external_id, &full_user.id);
-        // The authoritative session roster lives on a dedicated item
-        // (`pk = USER#<id>`, `sk = USER`), distinct from the `PROFILE` item.
-        // Creating it here — in the same transaction as the profile and the
-        // uniqueness guard, with an empty `families` map — is what lets every
-        // later roster write succeed: `store_refresh_token` files a family
-        // entry at the nested path `families.#fid`, and DynamoDB refuses a
-        // nested SET whose root attribute is absent. Users predating rosters
-        // are covered by `backfill_session_rosters`.
-        let roster_seed = Put::builder()
-            .table_name(&self.table_name)
-            .set_item(Some(HashMap::from([
-                (
-                    "pk".to_string(),
-                    AttributeValue::S(format!("USER#{}", full_user.id)),
-                ),
-                ("sk".to_string(), Self::user_sk()),
-                ("families".to_string(), AttributeValue::M(HashMap::new())),
-            ])))
-            .condition_expression("attribute_not_exists(pk)")
-            .build()
-            .map_err(Self::store_err)?;
-
-        let user_put = Put::builder()
-            .table_name(&self.table_name)
-            .set_item(Some(user_item))
-            .condition_expression("attribute_not_exists(pk)")
-            .build()
-            .map_err(Self::store_err)?;
-
-        let guard_put = Put::builder()
-            .table_name(&self.table_name)
-            .set_item(Some(guard_item))
-            .condition_expression("attribute_not_exists(pk)")
-            .build()
-            .map_err(Self::store_err)?;
-
-        // Every user create also moves the STATS#USERS/COUNTS counter: the
-        // adjustment is transactional with the profile+guard writes, so a
-        // lost uniqueness race cancels the counter increment along with the
-        // rest of the aborted transaction.
-        let counter_adjust = counter_adjustment(&self.table_name, None, &UserStatus::Active)?;
-
-        let create = self
-            .client
-            .transact_write_items()
-            .transact_items(TransactWriteItem::builder().put(user_put).build())
-            .transact_items(TransactWriteItem::builder().put(guard_put).build())
-            .transact_items(TransactWriteItem::builder().put(roster_seed).build())
-            .transact_items(counter_adjust);
-        // Every sign-up and status change writes the user counters, so two at
-        // the same moment collide there, and DynamoDB refuses one with nothing
-        // written. Wait and try again.
+        // The epoch the new user is counted in (see `CountEpoch`). If a
+        // recount has started a new one since this process read it, the
+        // counter's condition fails and the sign-up is sent again with the
+        // new one.
+        let mut epoch = self.known_counter_epoch().await?;
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let Err(err) = create.clone().send().await else {
+            let mut user_item = user_to_item(&full_user);
+            epoch.mark(&mut user_item);
+            let guard_item =
+                guard_to_item(&full_user.provider, &full_user.external_id, &full_user.id);
+            // The authoritative session roster lives on a dedicated item
+            // (`pk = USER#<id>`, `sk = USER`), distinct from the `PROFILE` item.
+            // Creating it here — in the same transaction as the profile and the
+            // uniqueness guard, with an empty `families` map — is what lets every
+            // later roster write succeed: `store_refresh_token` files a family
+            // entry at the nested path `families.#fid`, and DynamoDB refuses a
+            // nested SET whose root attribute is absent. Users predating rosters
+            // are covered by `backfill_session_rosters`.
+            let roster_seed = Put::builder()
+                .table_name(&self.table_name)
+                .set_item(Some(HashMap::from([
+                    (
+                        "pk".to_string(),
+                        AttributeValue::S(format!("USER#{}", full_user.id)),
+                    ),
+                    ("sk".to_string(), Self::user_sk()),
+                    ("families".to_string(), AttributeValue::M(HashMap::new())),
+                ])))
+                .condition_expression("attribute_not_exists(pk)")
+                .build()
+                .map_err(Self::store_err)?;
+
+            let user_put = Put::builder()
+                .table_name(&self.table_name)
+                .set_item(Some(user_item))
+                .condition_expression("attribute_not_exists(pk)")
+                .build()
+                .map_err(Self::store_err)?;
+
+            let guard_put = Put::builder()
+                .table_name(&self.table_name)
+                .set_item(Some(guard_item))
+                .condition_expression("attribute_not_exists(pk)")
+                .build()
+                .map_err(Self::store_err)?;
+
+            // Every user create also moves the STATS#USERS/COUNTS counter: the
+            // adjustment is transactional with the profile+guard writes, so a
+            // lost uniqueness race cancels the counter increment along with the
+            // rest of the aborted transaction.
+            let counter_adjust =
+                counter_adjustment(&self.table_name, &epoch, None, &UserStatus::Active)?;
+
+            // Every sign-up and status change writes the user counters, so two at
+            // the same moment collide there, and DynamoDB refuses one with nothing
+            // written. Wait and try again.
+            let Err(err) = self
+                .client
+                .transact_write_items()
+                .transact_items(TransactWriteItem::builder().put(user_put).build())
+                .transact_items(TransactWriteItem::builder().put(guard_put).build())
+                .transact_items(TransactWriteItem::builder().put(roster_seed).build())
+                .transact_items(counter_adjust)
+                .send()
+                .await
+            else {
                 return Ok(full_user);
             };
-            let is_uniqueness_conflict = match err.as_service_error() {
-                Some(TransactWriteItemsError::TransactionCanceledException(tce)) => tce
-                    .cancellation_reasons()
-                    .iter()
-                    .any(|reason| reason.code() == Some(CONDITIONAL_CHECK_FAILED_CODE)),
-                _ => false,
-            };
+            // Statement 3 is the counter: its epoch is not the one used.
+            let epoch_moved =
+                Self::cancellation_code(&err, 3) == Some(CONDITIONAL_CHECK_FAILED_CODE);
+            let is_uniqueness_conflict = (0..3).any(|index| {
+                Self::cancellation_code(&err, index) == Some(CONDITIONAL_CHECK_FAILED_CODE)
+            });
             if is_uniqueness_conflict {
                 return Err(Error::Conflict {
                     detail: format!(
@@ -1960,6 +2619,10 @@ impl UserRepository for DynamoRepository {
                         user.external_id, user.provider
                     ),
                 });
+            }
+            if attempt < UPDATE_MAX_ATTEMPTS && epoch_moved {
+                epoch = self.read_counter_epoch().await?;
+                continue;
             }
             if attempt < UPDATE_MAX_ATTEMPTS && Self::transaction_contended(&err) {
                 Self::oauth21_backoff(attempt + 1).await;
@@ -1978,12 +2641,17 @@ impl UserRepository for DynamoRepository {
         // of letting this write silently clobber the other writer's change; the loop
         // re-reads and retries against the new version, up to `UPDATE_MAX_ATTEMPTS`.
         retry_on_version_conflict(user_id, |attempt_number| async move {
-            let mut user =
-                self.get_user_by_id(user_id)
-                    .await?
-                    .ok_or_else(|| Error::StoreError {
-                        detail: format!("user not found: {user_id}"),
-                    })?;
+            let item = self
+                .get_profile_item(user_id)
+                .await?
+                .ok_or_else(|| Error::StoreError {
+                    detail: format!("user not found: {user_id}"),
+                })?;
+            let mut user = item_to_user(&item)?;
+            // The epoch the user is counted in, as read. Every write below is
+            // conditioned on it, so that a recount that counts the user in
+            // between makes it start again (see `CountEpoch`).
+            let counted_in = CountEpoch::of(Some(&item), COUNTED_IN_ATTR);
             let read_version = user.version;
             // The pre-patch status, for the counter adjustment below.
             let status_before = user.status.clone();
@@ -2018,7 +2686,7 @@ impl UserRepository for DynamoRepository {
                 _ => None,
             };
 
-            let item = user_to_item(&user);
+            let mut item = user_to_item(&user);
             // A transition to `Deleted` frees `(provider, external_id)` for
             // re-registration (see 01-domain-model.md §Lifecycles): the guard item
             // that enforces uniqueness must be removed in the same atomic write as
@@ -2036,17 +2704,33 @@ impl UserRepository for DynamoRepository {
             // carries the counter adjustment atomically (08-persistence.md).
             let needs_transaction = is_delete_transition || status_transition.is_some();
 
+            let (condition, condition_values) = profile_write_condition(read_version, &counted_in);
+
             if needs_transaction {
+                // The counters' epoch: the one this process last saw, or else
+                // the user's own, which it nearly always is. A user counted in
+                // it moves between buckets; one who is not (from before 0.3.0,
+                // or not yet reached by a running recount) is counted now, in
+                // the status they enter. If the epoch is out of date, the
+                // counter's condition fails and the change starts again.
+                let epoch = self
+                    .cached_counter_epoch()
+                    .unwrap_or_else(|| counted_in.clone());
+                let counted = epoch == counted_in;
+                if status_transition.is_some() {
+                    epoch.mark(&mut item);
+                } else {
+                    counted_in.mark(&mut item);
+                }
                 let user_put = Put::builder()
                     .table_name(&self.table_name)
                     .set_item(Some(item))
-                    .condition_expression(
-                        "version = :read_version OR attribute_not_exists(version)",
-                    )
-                    .expression_attribute_values(
-                        ":read_version",
-                        AttributeValue::N(read_version.to_string()),
-                    )
+                    .condition_expression(condition)
+                    .set_expression_attribute_names(Some(HashMap::from([(
+                        "#counted_in".to_string(),
+                        COUNTED_IN_ATTR.to_string(),
+                    )])))
+                    .set_expression_attribute_values(Some(condition_values))
                     .build()
                     .map_err(Self::store_err)?;
 
@@ -2058,7 +2742,8 @@ impl UserRepository for DynamoRepository {
                 if let Some((from, to)) = &status_transition {
                     transaction = transaction.transact_items(counter_adjustment(
                         &self.table_name,
-                        Some(from),
+                        &epoch,
+                        counted.then_some(from),
                         to,
                     )?);
                 }
@@ -2089,6 +2774,19 @@ impl UserRepository for DynamoRepository {
                 match outcome {
                     Ok(_) => Ok(Some(user)),
                     Err(err) => {
+                        // Statement 1 is the counter: its epoch is not the one
+                        // used. Learn the new one and start again.
+                        if status_transition.is_some()
+                            && Self::cancellation_code(&err, 1)
+                                == Some(CONDITIONAL_CHECK_FAILED_CODE)
+                        {
+                            self.read_counter_epoch().await?;
+                            tracing::debug!(
+                                attempt = attempt_number,
+                                "update_user found a new counting epoch, retrying"
+                            );
+                            return Ok(None);
+                        }
                         let is_version_conflict = match err.as_service_error() {
                             Some(TransactWriteItemsError::TransactionCanceledException(tce)) => tce
                                 .cancellation_reasons()
@@ -2116,18 +2814,16 @@ impl UserRepository for DynamoRepository {
                     }
                 }
             } else {
+                // No status change: the user stays counted as they were.
+                counted_in.mark(&mut item);
                 let outcome = self
                     .client
                     .put_item()
                     .table_name(&self.table_name)
                     .set_item(Some(item))
-                    .condition_expression(
-                        "version = :read_version OR attribute_not_exists(version)",
-                    )
-                    .expression_attribute_values(
-                        ":read_version",
-                        AttributeValue::N(read_version.to_string()),
-                    )
+                    .condition_expression(condition)
+                    .expression_attribute_names("#counted_in", COUNTED_IN_ATTR)
+                    .set_expression_attribute_values(Some(condition_values))
                     .send()
                     .await;
 
@@ -2183,77 +2879,143 @@ impl UserRepository for DynamoRepository {
     /// fallback would reintroduce exactly the unbounded admin read this
     /// adapter removed, and the counters are maintained transactionally with
     /// every write that changes a status going forward. Users written before
-    /// the counter item existed (before 0.3.0) are never counted, not even
-    /// after a later write; correcting that needs a one-off recount out of
-    /// band, which this adapter does not provide.
+    /// the counter item existed (before 0.3.0) are not counted until an
+    /// operator runs a recount (`recount_users`, `POST /internal/stats/recount`).
     ///
     /// A bucket can be below zero: a status change of a user who was never
-    /// counted takes one from a bucket that never held them. Such a bucket,
-    /// or one that is not a whole number, reads as 0 (see [`counter_bucket`])
-    /// instead of failing the read, which would fail every stats request
-    /// from then on. The warning for it is logged when the bucket is first
-    /// read that way, when its stored value changes, and once every
-    /// [`COUNTER_CLAMP_WARNING_INTERVAL`] after that; the reads in between
-    /// log at debug level.
+    /// counted, on a table that was never recounted, takes one from a bucket
+    /// that never held them. Such a bucket, or one that is not a whole
+    /// number, reads as 0 (see [`counter_bucket`]) instead of failing the
+    /// read, which would fail every stats request from then on. The warning
+    /// for it is logged when the bucket is first read that way, when its
+    /// stored value changes, and once every [`COUNTER_CLAMP_WARNING_INTERVAL`]
+    /// after that; the reads in between log at debug level.
     #[instrument(skip(self))]
     async fn count_by_status(&self) -> Result<HashMap<String, u64>> {
-        let result = self
-            .client
-            .get_item()
-            .table_name(&self.table_name)
-            .key("pk", AttributeValue::S(STATS_COUNTER_PK.to_string()))
-            .key("sk", AttributeValue::S(STATS_COUNTER_SK.to_string()))
-            .consistent_read(true)
-            // Report the single-item read's capacity so callers and tests can
-            // verify the stats path costs one GetItem, not a table scan.
-            .return_consumed_capacity(ReturnConsumedCapacity::Total)
-            .send()
-            .await
-            .map_err(Self::store_err)?;
-
-        let mut counts: HashMap<String, u64> = HashMap::new();
-        if let Some(item) = result.item {
-            for status in ["active", "suspended", "deleted"] {
-                let count = match counter_bucket(item.get(status)) {
-                    Ok(count) => {
-                        self.counter_clamp_warnings.usable(status);
-                        count
-                    }
-                    Err(clamped) => {
-                        if self.counter_clamp_warnings.due(
-                            status,
-                            &clamped.observed,
-                            Instant::now(),
-                        ) {
-                            tracing::warn!(
-                                counter_clamped = true,
-                                bucket = status,
-                                observed = %clamped.observed,
-                                "user-status counter bucket {}; read as 0",
-                                clamped.reason
-                            );
-                        } else {
-                            tracing::debug!(
-                                counter_clamped = true,
-                                bucket = status,
-                                observed = %clamped.observed,
-                                "user-status counter bucket {}; read as 0",
-                                clamped.reason
-                            );
-                        }
-                        0
-                    }
-                };
-                counts.insert(status.to_string(), count);
-            }
-            assert_eq!(
-                counts.len(),
-                3,
-                "the counter item must report exactly the three UserStatus buckets"
-            );
-        }
-
+        let Some(counts) = self.read_user_counts().await? else {
+            return Ok(HashMap::new());
+        };
+        let counts = HashMap::from([
+            ("active".to_string(), counts.active),
+            ("suspended".to_string(), counts.suspended),
+            ("deleted".to_string(), counts.deleted),
+        ]);
+        assert_eq!(
+            counts.len(),
+            3,
+            "the counter item must report exactly the three UserStatus buckets"
+        );
         Ok(counts)
+    }
+
+    /// [`Self::count_by_status`], with `recount` set to `running` while a
+    /// recount has not finished (the counts are partial) and to `needed` when
+    /// a bucket was read as 0 because its stored value was unusable. The same
+    /// single `GetItem`.
+    #[instrument(skip(self))]
+    async fn count_users(&self) -> Result<UserCounts> {
+        Ok(self.read_user_counts().await?.unwrap_or(UserCounts {
+            active: 0,
+            suspended: 0,
+            deleted: 0,
+            recount: None,
+        }))
+    }
+
+    /// One step of a recount of the user counters, safe while the service
+    /// keeps creating users and changing their statuses.
+    ///
+    /// The first step starts a new counting epoch (see [`CountEpoch`]): one
+    /// `UpdateItem` names it on the counter item, sets every bucket to zero
+    /// and marks the recount `running`. Each step then reads the table with
+    /// strongly consistent `Scan` pages (`Limit` 500, filtered on
+    /// `sk = PROFILE`) from the position the last step reached, which is
+    /// kept on the counter item. It counts every user on the page who is not
+    /// counted in the epoch yet, up to 99 in one `TransactWriteItems`
+    /// (`counted_in` on each `PROFILE` item, conditioned on the status read,
+    /// and an `ADD` to the buckets, conditioned on the epoch), and then
+    /// moves the position past the page. After about ten seconds it returns
+    /// `running` at the end of its page; the step that reaches the end of
+    /// the table marks the recount `complete`.
+    ///
+    /// Why the result is right: no user is counted in a fresh epoch, and
+    /// every write that counts or moves a user is conditioned on the epoch
+    /// and on the user's `counted_in`, so each bucket always holds exactly
+    /// the users with that status counted in the epoch. Writers count a user
+    /// that a recount has not reached yet when they change the user's
+    /// status, and sign-ups are counted in the epoch from the start. Profile
+    /// items are never deleted and keep their keys, so the scan, which
+    /// starts after the epoch did, reaches every user who existed when it
+    /// started, and the position only moves past a page once every user on
+    /// it is counted. When the recount is complete, every user is counted
+    /// in the epoch, once.
+    ///
+    /// Steps may run at once, from several processes: they share the
+    /// position and the epoch, and each user is counted by one conditional
+    /// write. A step that fails leaves everything consistent, so it can be
+    /// called again. Calling it after the recount is complete starts a new
+    /// one.
+    #[instrument(skip(self))]
+    async fn recount_users(&self) -> Result<UserRecount> {
+        let deadline = Instant::now() + self.recount_tuning.step_budget;
+        let (epoch, mut cursor) = self.begin_or_resume_recount().await?;
+        let mut examined: u64 = 0;
+        let mut counted: u64 = 0;
+        loop {
+            let mut scan = self
+                .client
+                .scan()
+                .table_name(&self.table_name)
+                // A user created just before the epoch started must be seen.
+                .consistent_read(true)
+                .filter_expression("sk = :profile")
+                .projection_expression("pk, #status, #counted_in")
+                .expression_attribute_names("#status", "status")
+                .expression_attribute_names("#counted_in", COUNTED_IN_ATTR)
+                .expression_attribute_values(":profile", AttributeValue::S("PROFILE".to_string()))
+                .limit(self.recount_tuning.scan_limit);
+            if let Some(position) = &cursor {
+                scan =
+                    scan.set_exclusive_start_key(Some(ScanCursor::decode(position)?.to_key_map()));
+            }
+            let page = scan.send().await.map_err(Self::store_err)?;
+            let items = page.items.unwrap_or_default();
+            examined += items.len() as u64;
+
+            let mut uncounted = Vec::new();
+            for item in &items {
+                if CountEpoch::of(Some(item), COUNTED_IN_ATTR) != epoch {
+                    uncounted.push(RecountCandidate::from_item(item)?);
+                }
+            }
+            for batch in uncounted.chunks(RECOUNT_BATCH_USERS) {
+                counted += self.count_in_epoch(&epoch, batch.to_vec()).await?;
+            }
+
+            let next = page
+                .last_evaluated_key
+                .map(|key| ScanCursor::from_key_map(&key).encode());
+            match self
+                .advance_recount(&epoch, cursor.as_deref(), next.as_deref())
+                .await?
+            {
+                RecountPosition::Complete => {
+                    return Ok(UserRecount {
+                        state: UserRecountState::Complete,
+                        examined,
+                        counted,
+                    });
+                }
+                RecountPosition::At(position) => cursor = position,
+            }
+            if Instant::now() >= deadline {
+                return Ok(UserRecount {
+                    state: UserRecountState::Running,
+                    examined,
+                    counted,
+                });
+            }
+        }
     }
 
     /// One bounded `Scan` per page — never a full-table materialization.
@@ -6655,6 +7417,590 @@ mod tests {
         let _ = client.delete_table().table_name(table_name).send().await;
     }
 
+    // -----------------------------------------------------------------
+    // Recount of the user counters
+    // -----------------------------------------------------------------
+
+    /// A recount step small enough that a few users take several steps and
+    /// several transactions.
+    const SMALL_STEPS: RecountTuning = RecountTuning {
+        scan_limit: 7,
+        step_budget: Duration::ZERO,
+        batch_pause: Duration::ZERO,
+    };
+
+    fn status_patch(status: UserStatus) -> UserPatch {
+        UserPatch {
+            email: None,
+            display_name: None,
+            metadata: None,
+            claims: None,
+            status: Some(status),
+        }
+    }
+
+    fn claims_patch(n: u64) -> UserPatch {
+        UserPatch {
+            email: None,
+            display_name: None,
+            metadata: None,
+            claims: Some(HashMap::from([(
+                "n".to_string(),
+                serde_json::Value::from(n),
+            )])),
+            status: None,
+        }
+    }
+
+    /// `count` users written the way a table from before 0.3.0 holds them:
+    /// a profile and its guard, and nothing in the counters.
+    async fn seed_uncounted_users(
+        client: &aws_sdk_dynamodb::Client,
+        table: &str,
+        count: usize,
+        tag: &str,
+    ) -> Vec<String> {
+        let now = Timestamp::now();
+        let mut ids = Vec::with_capacity(count);
+        for n in 0..count {
+            let user = User {
+                id: format!("usr_{tag}_{n}"),
+                external_id: format!("google|{tag}_{n}"),
+                provider: "google".to_string(),
+                email: None,
+                display_name: None,
+                metadata: HashMap::new(),
+                claims: HashMap::new(),
+                status: UserStatus::Active,
+                version: INITIAL_USER_VERSION,
+                created_at: now,
+                updated_at: now,
+            };
+            for item in [
+                user_to_item(&user),
+                guard_to_item(&user.provider, &user.external_id, &user.id),
+            ] {
+                client
+                    .put_item()
+                    .table_name(table)
+                    .set_item(Some(item))
+                    .send()
+                    .await
+                    .expect("write a user from before the counters");
+            }
+            ids.push(user.id);
+        }
+        ids
+    }
+
+    /// The users' statuses, counted afresh from the `PROFILE` items with a
+    /// strongly consistent scan, and the epochs they are counted in.
+    async fn fresh_count(
+        client: &aws_sdk_dynamodb::Client,
+        table: &str,
+    ) -> (HashMap<String, u64>, HashSet<Option<String>>) {
+        let mut counts: HashMap<String, u64> = COUNTER_BUCKETS
+            .iter()
+            .map(|bucket| (bucket.to_string(), 0))
+            .collect();
+        let mut epochs = HashSet::new();
+        let mut start_key = None;
+        loop {
+            let page = client
+                .scan()
+                .table_name(table)
+                .consistent_read(true)
+                .filter_expression("sk = :profile")
+                .expression_attribute_values(":profile", AttributeValue::S("PROFILE".to_string()))
+                .set_exclusive_start_key(start_key)
+                .send()
+                .await
+                .expect("scan the profiles");
+            for item in page.items() {
+                let status = item["status"].as_s().expect("status").clone();
+                *counts.get_mut(&status).expect("a known status") += 1;
+                epochs.insert(
+                    item.get(COUNTED_IN_ATTR)
+                        .map(|epoch| epoch.as_s().expect("an S epoch").clone()),
+                );
+            }
+            start_key = page.last_evaluated_key().cloned();
+            if start_key.is_none() {
+                break;
+            }
+        }
+        (counts, epochs)
+    }
+
+    /// The counter item's `epoch`.
+    async fn counter_epoch(client: &aws_sdk_dynamodb::Client, table: &str) -> Option<String> {
+        client
+            .get_item()
+            .table_name(table)
+            .key("pk", AttributeValue::S(STATS_COUNTER_PK.to_string()))
+            .key("sk", AttributeValue::S(STATS_COUNTER_SK.to_string()))
+            .consistent_read(true)
+            .send()
+            .await
+            .expect("read the counter")
+            .item
+            .and_then(|item| item.get(COUNTER_EPOCH_ATTR).cloned())
+            .map(|epoch| epoch.as_s().expect("an S epoch").clone())
+    }
+
+    /// The counters equal a fresh count, and every user is counted in the
+    /// counter's epoch.
+    async fn assert_counts_are_right(
+        repo: &DynamoRepository,
+        client: &aws_sdk_dynamodb::Client,
+        table: &str,
+    ) {
+        let (expected, epochs) = fresh_count(client, table).await;
+        let counts = repo.count_by_status().await.expect("count_by_status");
+        assert_eq!(counts, expected, "the counters against a fresh count");
+        let epoch = counter_epoch(client, table).await;
+        assert!(epoch.is_some(), "a recounted counter names its epoch");
+        assert_eq!(
+            epochs,
+            HashSet::from([epoch]),
+            "every user is counted in the counter's epoch"
+        );
+        let users = repo.count_users().await.expect("count_users");
+        assert_eq!(users.recount, None, "nothing is known to be wrong");
+    }
+
+    /// Recount steps until one reports the recount complete. Returns the
+    /// steps and the users they counted.
+    async fn recount_to_completion(repo: &DynamoRepository) -> (u32, u64) {
+        let mut counted = 0;
+        for steps in 1..=500 {
+            let step = repo.recount_users().await.expect("a recount step");
+            counted += step.counted;
+            if step.state == UserRecountState::Complete {
+                return (steps, counted);
+            }
+        }
+        panic!("the recount did not complete in 500 steps");
+    }
+
+    #[test]
+    fn epochs_compare_and_condition_as_stored() {
+        let legacy = CountEpoch(None);
+        let fresh = CountEpoch::fresh();
+        assert_ne!(
+            fresh,
+            CountEpoch::fresh(),
+            "a fresh epoch is new every time"
+        );
+        assert_ne!(legacy, fresh);
+
+        assert_eq!(
+            legacy.condition("#e", ":e"),
+            ("attribute_not_exists(#e)".to_string(), None)
+        );
+        let (condition, value) = fresh.condition("#e", ":e");
+        assert_eq!(condition, "#e = :e");
+        assert_eq!(value, fresh.0);
+
+        let mut item = HashMap::new();
+        fresh.mark(&mut item);
+        assert_eq!(CountEpoch::of(Some(&item), COUNTED_IN_ATTR), fresh);
+        legacy.mark(&mut item);
+        assert_eq!(CountEpoch::of(Some(&item), COUNTED_IN_ATTR), legacy);
+        assert!(!item.contains_key(COUNTED_IN_ATTR));
+
+        let (condition, values) = profile_write_condition(4, &fresh);
+        assert_eq!(
+            condition,
+            "(version = :read_version OR attribute_not_exists(version)) \
+             AND #counted_in = :counted_in"
+        );
+        assert_eq!(values.len(), 2);
+        let (condition, values) = profile_write_condition(4, &legacy);
+        assert!(condition.ends_with("AND attribute_not_exists(#counted_in)"));
+        assert_eq!(values.len(), 1);
+    }
+
+    /// On a table from before 0.3.0 the stats are wrong in the three ways a
+    /// legacy table can make them: users never counted, a bucket below zero
+    /// and a lost counter item. A recount makes them right, the writers carry
+    /// on from it, and a second recount gets the same answer.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_recount_corrects_the_counts_of_a_table_from_before_the_counters() {
+        let table_name = "oidc-exchange-test-recount-legacy";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let mut repo = DynamoRepository::new(
+            client.clone(),
+            table_name.to_string(),
+            TEST_REUSE_RETENTION_SECS,
+        );
+        repo.recount_tuning = SMALL_STEPS;
+
+        let legacy = seed_uncounted_users(&client, table_name, 12, "recount_legacy").await;
+        let counts = repo.count_users().await.expect("count_users");
+        assert_eq!(
+            (counts.active, counts.recount),
+            (0, None),
+            "12 users, none of them counted, and nothing known to be wrong"
+        );
+        let created = repo
+            .create_user(&NewUser {
+                external_id: "google|recount_legacy_new".to_string(),
+                provider: "google".to_string(),
+                email: None,
+                display_name: None,
+            })
+            .await
+            .expect("create a counted user");
+        for id in &legacy[..3] {
+            repo.update_user(id, &status_patch(UserStatus::Suspended))
+                .await
+                .expect("suspend an uncounted user");
+        }
+        let counts = repo.count_users().await.expect("count_users");
+        assert_eq!(
+            (counts.active, counts.suspended, counts.recount),
+            (0, 3, Some(UserCountsRecount::Needed)),
+            "active went to 1 - 3 = -2, read as 0, and that is known"
+        );
+
+        // Steps of a few users each: running until the last one.
+        let first = repo.recount_users().await.expect("first step");
+        assert_eq!(first.state, UserRecountState::Running);
+        assert_eq!(
+            repo.count_users().await.expect("count_users").recount,
+            Some(UserCountsRecount::Running),
+            "the stats say the counts are partial"
+        );
+        let (steps, counted) = recount_to_completion(&repo).await;
+        assert!(steps > 1, "the table takes several steps");
+        assert_eq!(counted + first.counted, 13, "every user is counted once");
+        assert_counts_are_right(&repo, &client, table_name).await;
+        assert_eq!(
+            repo.count_by_status().await.expect("counts"),
+            HashMap::from([
+                ("active".to_string(), 10),
+                ("suspended".to_string(), 3),
+                ("deleted".to_string(), 0),
+            ])
+        );
+
+        // The writers carry on from the recount.
+        repo.delete_user(&legacy[0]).await.expect("delete");
+        repo.update_user(&legacy[5], &status_patch(UserStatus::Suspended))
+            .await
+            .expect("suspend");
+        repo.update_user(&created.id, &claims_patch(1))
+            .await
+            .expect("claims");
+        assert_counts_are_right(&repo, &client, table_name).await;
+
+        // A new recount starts a new epoch and comes to the same counts.
+        let before = counter_epoch(&client, table_name).await;
+        recount_to_completion(&repo).await;
+        assert_ne!(counter_epoch(&client, table_name).await, before);
+        assert_counts_are_right(&repo, &client, table_name).await;
+
+        // A lost counter item: the next status changes count the users they
+        // change, and a recount makes the counts whole again.
+        client
+            .delete_item()
+            .table_name(table_name)
+            .key("pk", AttributeValue::S(STATS_COUNTER_PK.to_string()))
+            .key("sk", AttributeValue::S(STATS_COUNTER_SK.to_string()))
+            .send()
+            .await
+            .expect("lose the counter item");
+        let other = DynamoRepository::new(
+            client.clone(),
+            table_name.to_string(),
+            TEST_REUSE_RETENTION_SECS,
+        );
+        other
+            .update_user(&legacy[1], &status_patch(UserStatus::Active))
+            .await
+            .expect("reactivate after the loss");
+        repo.update_user(&legacy[6], &status_patch(UserStatus::Suspended))
+            .await
+            .expect("suspend after the loss, with the old epoch in mind");
+        let counts = repo.count_users().await.expect("count_users");
+        assert_eq!(
+            (counts.active, counts.suspended, counts.recount),
+            (1, 1, None),
+            "each change counted its user once, in the status entered"
+        );
+        recount_to_completion(&repo).await;
+        assert_counts_are_right(&repo, &client, table_name).await;
+
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    /// While a recount runs, from two processes at once, other processes
+    /// keep signing users up, changing their statuses and their claims. Some
+    /// of them learnt the counters' epoch before the recount started. When
+    /// the recount is complete, and once the writers stop, the counters
+    /// equal a fresh count.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_recount_is_right_while_users_are_written() {
+        let table_name = "oidc-exchange-test-recount-concurrent";
+        let client = create_test_client().await;
+        create_test_table(&client, table_name).await;
+        let new_repo = || {
+            DynamoRepository::new(
+                client.clone(),
+                table_name.to_string(),
+                TEST_REUSE_RETENTION_SECS,
+            )
+        };
+
+        let mut ids = seed_uncounted_users(&client, table_name, 60, "recount_busy").await;
+        let writers: Vec<DynamoRepository> = (0..4).map(|_| new_repo()).collect();
+        for (n, writer) in writers.iter().enumerate() {
+            // Each writer learns the epoch from before the recount.
+            let user = writer
+                .create_user(&NewUser {
+                    external_id: format!("google|recount_busy_seed_{n}"),
+                    provider: "google".to_string(),
+                    email: None,
+                    display_name: None,
+                })
+                .await
+                .expect("a counted user");
+            ids.push(user.id);
+        }
+        let ids = Arc::new(std::sync::Mutex::new(ids));
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writes_during = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut writer_tasks = Vec::new();
+        for (n, writer) in writers.into_iter().enumerate() {
+            let ids = ids.clone();
+            let done = done.clone();
+            let writes_during = writes_during.clone();
+            writer_tasks.push(tokio::spawn(async move {
+                // A small xorshift, so that each writer does its own mix.
+                let mut state = 0x9E37_79B9_7F4A_7C15_u64 ^ (n as u64 + 1);
+                let mut next = move || {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state
+                };
+                let mut created = 0;
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    let pick = next();
+                    let id = {
+                        let ids = ids.lock().expect("ids");
+                        ids[(pick % ids.len() as u64) as usize].clone()
+                    };
+                    let outcome = match pick % 10 {
+                        0 | 1 => {
+                            created += 1;
+                            writer
+                                .create_user(&NewUser {
+                                    external_id: format!("google|recount_busy_{n}_{created}"),
+                                    provider: "google".to_string(),
+                                    email: None,
+                                    display_name: None,
+                                })
+                                .await
+                                .map(|user| ids.lock().expect("ids").push(user.id))
+                        }
+                        2 => writer.delete_user(&id).await,
+                        3..=5 => writer
+                            .update_user(&id, &status_patch(UserStatus::Suspended))
+                            .await
+                            .map(drop),
+                        6 | 7 => writer
+                            .update_user(&id, &status_patch(UserStatus::Active))
+                            .await
+                            .map(drop),
+                        _ => writer.update_user(&id, &claims_patch(pick)).await.map(drop),
+                    };
+                    match outcome {
+                        Ok(()) => {
+                            writes_during.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        // A deleted user can change no more, and a write that
+                        // loses every attempt to the others gives up. Neither
+                        // wrote anything; only what committed is checked.
+                        Err(Error::InvalidRequest { .. } | Error::Conflict { .. }) => {}
+                        Err(other) => panic!("writer {n}: {other:?}"),
+                    }
+                }
+            }));
+        }
+
+        // Let the writers get going, then recount from two processes.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let before = writes_during.load(std::sync::atomic::Ordering::SeqCst);
+        let mut recounters = Vec::new();
+        for _ in 0..2 {
+            let mut recounter = new_repo();
+            recounter.recount_tuning = SMALL_STEPS;
+            recounters.push(tokio::spawn(async move {
+                let mut steps = 0;
+                loop {
+                    steps += 1;
+                    assert!(steps < 1000, "the recount did not complete");
+                    match recounter.recount_users().await {
+                        Ok(step) if step.state == UserRecountState::Complete => break,
+                        Ok(_) => {}
+                        // A step that collided too often with the writers.
+                        Err(Error::Conflict { .. }) => {}
+                        Err(other) => panic!("recount step: {other:?}"),
+                    }
+                }
+            }));
+        }
+        for recounter in recounters {
+            recounter.await.expect("recounter");
+        }
+        let during = writes_during.load(std::sync::atomic::Ordering::SeqCst) - before;
+        assert!(during > 20, "only {during} writes ran during the recount");
+
+        // The writers carry on a little after the recount, then stop.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        for task in writer_tasks {
+            task.await.expect("writer");
+        }
+
+        let repo = new_repo();
+        assert_counts_are_right(&repo, &client, table_name).await;
+
+        let _ = client.delete_table().table_name(table_name).send().await;
+    }
+
+    /// A claims update read the user before a recount counted them, and is
+    /// written after. Its condition on `counted_in` makes it read again, so
+    /// it does not put back the user's old `counted_in`, which would have the
+    /// user counted twice by the next status change.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn an_update_prepared_before_a_recount_does_not_uncount_the_user() {
+        const TABLE: &str = "oidc-exchange-test-recount-stale-update";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let ids = seed_uncounted_users(&client, TABLE, 3, "recount_stale").await;
+
+        let recounted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_recounted = recounted.clone();
+        let writer = repo_with_hook(TABLE, move |operation, earlier| {
+            if operation == "PutItem" && earlier == 0 {
+                run_on_table(TABLE, |repo| async move {
+                    recount_to_completion(&repo).await;
+                });
+                hook_recounted.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+        .await;
+        writer
+            .update_user(&ids[0], &claims_patch(7))
+            .await
+            .expect("the update is read again and written");
+        assert!(recounted.load(std::sync::atomic::Ordering::SeqCst));
+        let user = writer
+            .get_user_by_id(&ids[0])
+            .await
+            .expect("read")
+            .expect("user");
+        assert_eq!(user.claims.get("n"), Some(&serde_json::Value::from(7)));
+        assert_eq!(user.version, INITIAL_USER_VERSION + 1, "written once");
+
+        writer
+            .update_user(&ids[0], &status_patch(UserStatus::Suspended))
+            .await
+            .expect("suspend");
+        assert_counts_are_right(&writer, &client, TABLE).await;
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
+    /// A status change prepared in the counters' old epoch is written after a
+    /// recount started a new one, before the recount reached the user. Only
+    /// the counter's condition on the epoch can tell: it sends the change
+    /// back, and the change is written again in the new epoch, where it
+    /// counts the user in the status entered.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_status_change_prepared_before_a_recount_is_redone_in_its_epoch() {
+        const TABLE: &str = "oidc-exchange-test-recount-stale-status";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let ids = seed_uncounted_users(&client, TABLE, 3, "recount_status").await;
+
+        let writer = repo_with_hook(TABLE, move |operation, earlier| {
+            if operation == "TransactWriteItems" && earlier == 0 {
+                run_on_table(TABLE, |repo| async move {
+                    repo.begin_or_resume_recount()
+                        .await
+                        .expect("start a recount, and count no one yet");
+                });
+            }
+        })
+        .await;
+        writer
+            .update_user(&ids[0], &status_patch(UserStatus::Suspended))
+            .await
+            .expect("the status change is redone");
+        let counts = writer.count_users().await.expect("counts");
+        assert_eq!(
+            (counts.active, counts.suspended),
+            (0, 1),
+            "the change counted its user, and no one else is counted yet"
+        );
+        recount_to_completion(&writer).await;
+        assert_counts_are_right(&writer, &client, TABLE).await;
+        let counts = writer.count_by_status().await.expect("counts");
+        assert_eq!(counts["suspended"], 1);
+        assert_eq!(counts["active"], 2);
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
+    /// A status change commits between the recount's scan and its
+    /// transaction. The recount's condition on the user fails; it reads the
+    /// user again, finds them counted by the status change, and counts the
+    /// others.
+    #[tokio::test]
+    #[ignore] // Requires an AWS emulator: docker run -p 4566:4566 floci/floci
+    async fn a_user_changed_under_a_recount_is_read_again() {
+        const TABLE: &str = "oidc-exchange-test-recount-changed-under";
+        let client = create_test_client().await;
+        create_test_table(&client, TABLE).await;
+        let ids = seed_uncounted_users(&client, TABLE, 5, "recount_under").await;
+
+        let changed = ids[2].clone();
+        let mut recounter = repo_with_hook(TABLE, move |operation, earlier| {
+            if operation == "TransactWriteItems" && earlier == 0 {
+                let changed = changed.clone();
+                run_on_table(TABLE, |repo| async move {
+                    repo.update_user(&changed, &status_patch(UserStatus::Suspended))
+                        .await
+                        .expect("change a user the recount has read");
+                });
+            }
+        })
+        .await;
+        recounter.recount_tuning = RecountTuning {
+            scan_limit: 100,
+            ..SMALL_STEPS
+        };
+        let step = recounter.recount_users().await.expect("one step");
+        assert_eq!(step.state, UserRecountState::Complete);
+        assert_eq!(
+            step.counted, 4,
+            "the changed user was counted by its change"
+        );
+        assert_counts_are_right(&recounter, &client, TABLE).await;
+
+        let _ = client.delete_table().table_name(TABLE).send().await;
+    }
+
     /// The active-session count obeys its named TTL: one walk populates the
     /// cache, calls inside the window are served without touching DynamoDB,
     /// and expiry forces exactly one refresh that sees newer sessions.
@@ -10357,6 +11703,12 @@ mod tests {
             (u64::from(UPDATE_MAX_ATTEMPTS), false),
         ] {
             let server = MockServer::start().await;
+            // The counter's epoch, read once: there is no counter item yet.
+            calls("GetItem")
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+                .expect(1)
+                .mount(&server)
+                .await;
             calls("TransactWriteItems")
                 .respond_with(collided(4, 3))
                 .up_to_n_times(collisions)
@@ -10387,6 +11739,10 @@ mod tests {
                 { "Code": "None" },
             ],
         });
+        calls("GetItem")
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
         calls("TransactWriteItems")
             .respond_with(ResponseTemplate::new(400).set_body_json(taken))
             .expect(1)
@@ -10397,6 +11753,69 @@ mod tests {
             matches!(created, Err(Error::Conflict { .. })),
             "{created:?}"
         );
+    }
+
+    /// A sign-up whose condition on the counter fails was prepared for a
+    /// counting epoch that a recount has replaced. It is not a taken
+    /// identity: it reads the epoch again and is sent again in the new one.
+    #[tokio::test]
+    async fn a_sign_up_in_a_replaced_epoch_is_sent_again_in_the_new_one() {
+        use wiremock::{MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let counter = |epoch: Option<&str>| {
+            let mut item = serde_json::json!({
+                "pk": { "S": STATS_COUNTER_PK },
+                "sk": { "S": STATS_COUNTER_SK },
+            });
+            if let Some(epoch) = epoch {
+                item["epoch"] = serde_json::json!({ "S": epoch });
+            }
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "Item": item }))
+        };
+        calls("GetItem")
+            .respond_with(counter(None))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        calls("GetItem")
+            .respond_with(counter(Some("epoch-2")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let epoch_moved = serde_json::json!({
+            "__type": "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+            "message": "Transaction cancelled",
+            "CancellationReasons": [
+                { "Code": "None" },
+                { "Code": "None" },
+                { "Code": "None" },
+                { "Code": "ConditionalCheckFailed" },
+            ],
+        });
+        calls("TransactWriteItems")
+            .respond_with(ResponseTemplate::new(400).set_body_json(epoch_moved))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        calls("TransactWriteItems")
+            .and(wiremock::matchers::body_string_contains("epoch-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let created = repo_at(&server)
+            .create_user(&NewUser {
+                external_id: "ext-new-epoch".to_string(),
+                provider: "google".to_string(),
+                email: None,
+                display_name: None,
+            })
+            .await;
+        assert!(created.is_ok(), "{created:?}");
     }
 
     /// A status change that collides with another write to the user or the
