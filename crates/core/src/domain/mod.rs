@@ -44,6 +44,6 @@ pub use single_use::SingleUseRecord;
 pub use token::{AccessTokenClaims, IdentityClaims, ProviderTokens, TokenResponse};
 pub use user::{
     clamp_admin_page_limit, NewUser, User, UserCounts, UserCountsRecount, UserPage, UserPatch,
-    UserRecount, UserRecountState, UserStatus, DEFAULT_ADMIN_PAGE_SIZE, INITIAL_USER_VERSION,
-    MAX_ADMIN_PAGE_SIZE,
+    UserRecount, UserRecountMode, UserRecountState, UserStatus, DEFAULT_ADMIN_PAGE_SIZE,
+    INITIAL_USER_VERSION, MAX_ADMIN_PAGE_SIZE,
 };

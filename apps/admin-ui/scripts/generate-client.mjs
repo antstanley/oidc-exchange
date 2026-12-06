@@ -207,7 +207,8 @@ function targetStatements(path, queryParams) {
     } else {
       // Filters are validated identifiers (see filterParams); string and
       // string-enum values go on the wire as-is, anything else via String().
-      const value = tsType(param.schema ?? {}) === "number" ? `String(${param.name})` : param.name;
+      const type = tsType(param.schema ?? {});
+      const value = type === "number" || type === "boolean" ? `String(${param.name})` : param.name;
       lines.push(`if (${param.name} !== undefined) search.set("${param.name}", ${value});`);
     }
   }

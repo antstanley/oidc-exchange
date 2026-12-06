@@ -261,11 +261,12 @@
     },
     "UserRecountState": {
       "type": "string",
-      "enum": ["running", "complete"]
+      "enum": ["running", "complete", "needed", "idle"],
+      "description": "running: a recount is running; call again without start. complete: no recount is running and the last one completed (or the store counts on every read). needed: no recount is running and a stored count is unusable (as UserCountsRecount needed). idle: no recount is running, none has completed on these counts, and nothing is known to be wrong. Only a call that started nothing and found no recount running answers needed or idle."
     },
     "UserRecount": {
       "type": "object",
-      "description": "One step of a recount of the user counts. Call again until state is complete; the counts are partial until then. A call in the first minute after a recount completed does nothing and answers complete; a later one starts a new recount.",
+      "description": "One step of a recount of the user counts. Start one with start=true, then call again without start until state is no longer running; the counts are partial until it is complete.",
       "additionalProperties": false,
       "required": ["state", "examined", "counted"],
       "properties": {
@@ -300,9 +301,13 @@
     "/internal/stats/recount": {
       "post": {
         "operationId": "recountUsers",
-        "description": "One bounded step (about ten seconds, plus the page it is on) of a recount of the per-status user counts, safe while the service runs. Repeat until state is complete. Only DynamoDB keeps counts that can need it; the other stores answer complete at once. 409 if another recount started while the step ran, or the step collided with other writes too often: call again.",
+        "description": "One bounded step (about ten seconds, plus the page it is on) of the running recount of the per-status user counts, safe while the service runs. start=true starts a recount if none is running; without it the call carries on with a running recount, and with none running changes nothing and reports the state (complete, needed or idle). Neither starts a running recount again. Repeat without start until state is no longer running. Only DynamoDB keeps counts that can need it; the other stores answer complete at once. 400 (invalid_request) for a start that is not true or false, checked before anything is read. 409 if another recount started while the step ran, or the step collided with other writes too often: call again.",
+        "parameters": [
+          { "name": "start", "in": "query", "schema": { "type": "boolean", "default": false }, "description": "true starts a recount if none is running; absent or false only carries on with a running one." }
+        ],
         "responses": {
           "200": { "$ref": "#/$defs/UserRecount" },
+          "400": { "$ref": "#/$defs/ErrorResponse" },
           "401": { "$ref": "#/$defs/ErrorResponse" },
           "409": { "$ref": "#/$defs/ErrorResponse" },
           "429": { "$ref": "#/$defs/ErrorResponse", "x-throttled": true }

@@ -63,14 +63,33 @@ pub enum UserCountsRecount {
     Needed,
 }
 
-/// Whether a recount of the user counts is finished.
+/// Where a recount of the user counts stands after a step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UserRecountState {
-    /// More steps are needed. The counts are partial until the last one.
+    /// A recount is running: more steps are needed, and the counts are
+    /// partial until the last one.
     Running,
-    /// The counts match the users. A later call starts a new recount.
+    /// No recount is running, and the last one completed (or the store
+    /// counts its users on every read): the counts match the users.
     Complete,
+    /// No recount is running, and a stored count is unusable and read as 0
+    /// ([`UserCountsRecount::Needed`]). A recount corrects it.
+    Needed,
+    /// No recount is running, none has completed on these counts, and the
+    /// store knows of nothing wrong with them.
+    Idle,
+}
+
+/// What one step of a recount may do when no recount is running
+/// ([`crate::ports::UserRepository::recount_users`]). Either mode carries on
+/// with a recount that is running, and neither starts it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserRecountMode {
+    /// Change nothing, and report the state of the counts.
+    Continue,
+    /// Start a recount.
+    Start,
 }
 
 /// The outcome of one step of a recount of the user counts
