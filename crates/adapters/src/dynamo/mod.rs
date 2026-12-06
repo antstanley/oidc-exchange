@@ -10413,7 +10413,7 @@ mod tests {
 
         let (removed, sent) = revoke(user, &chain.family_id).await;
         assert_eq!(removed, 2, "the live generation and the retirement record");
-        assert_eq!(sent, ["GetItem", "BatchWriteItem", "UpdateItem"]);
+        assert_eq!(sent, ["GetItem", "DeleteItem", "DeleteItem", "UpdateItem"]);
         for hash in [&chain.gen0, &chain.gen1] {
             assert_eq!(
                 repo.resolve_refresh_token(hash.refresh_token_hash.expose())
@@ -10545,7 +10545,7 @@ mod tests {
         assert_eq!(before.sessions.is_empty(), !sibling);
 
         assert_eq!(
-            repo.revoke_family(&chain.family_id)
+            repo.revoke_family(user, &chain.family_id)
                 .await
                 .expect("revoking a family without a live session"),
             1,
@@ -11058,21 +11058,13 @@ mod tests {
     }
 
     /// Mount on `server` the answers that lead `revoke_family` to the deletes
-    /// of a family of `user` that has no live session and remembers `members`.
+    /// of a family that has no live session and remembers `members`.
     async fn mount_family_without_a_live_session(
         server: &wiremock::MockServer,
         family_id: &str,
-        user: &str,
         members: &[String],
     ) {
         let answer = |body| wiremock::ResponseTemplate::new(200).set_body_json(body);
-        calls("Scan")
-            .respond_with(answer(serde_json::json!({
-                "Items": [{ "user_id": { "S": user } }],
-            })))
-            .expect(1)
-            .mount(server)
-            .await;
         calls("GetItem")
             .respond_with(answer(serde_json::json!({ "Item": { "families": { "M": {
                 family_id: { "M": { "live": { "S": "" }, "members": { "SS": members } } },
@@ -11093,8 +11085,7 @@ mod tests {
         let chain = session_contract::family_chain("dynamo:delete-collision", 0, "usr_collision");
         let server = MockServer::start().await;
         let members = [chain.gen0.refresh_token_hash.expose().clone()];
-        mount_family_without_a_live_session(&server, &chain.family_id, "usr_collision", &members)
-            .await;
+        mount_family_without_a_live_session(&server, &chain.family_id, &members).await;
         let conflict = serde_json::json!({
             "__type": "com.amazonaws.dynamodb.v20120810#TransactionConflictException",
             "message": "Transaction is ongoing for the item",
@@ -11118,7 +11109,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let removed = repo_at(&server).revoke_family(&chain.family_id).await;
+        let removed = repo_at(&server)
+            .revoke_family(&chain.user_id, &chain.family_id)
+            .await;
         assert_eq!(
             removed.expect("the delete is sent again"),
             1,
@@ -11141,7 +11134,7 @@ mod tests {
             .map(|n| session_contract::fixture_hash(&format!("dynamo:delete-failure:{n}")))
             .collect();
         let server = MockServer::start().await;
-        mount_family_without_a_live_session(&server, &family_id, "usr_failure", &members).await;
+        mount_family_without_a_live_session(&server, &family_id, &members).await;
         let failure = serde_json::json!({
             "__type": "com.amazonaws.dynamodb.v20120810#ValidationException",
             "message": "refused",
@@ -11164,7 +11157,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let removed = repo_at(&server).revoke_family(&family_id).await;
+        let removed = repo_at(&server)
+            .revoke_family("usr_failure", &family_id)
+            .await;
         assert!(
             matches!(removed, Err(Error::StoreError { .. })),
             "{removed:?}"

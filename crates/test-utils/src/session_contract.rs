@@ -888,7 +888,7 @@ pub async fn assert_family_revocation_without_a_live_generation_counts_its_recor
     );
 
     assert_eq!(
-        repo.revoke_family(&chain.family_id)
+        repo.revoke_family(&chain.user_id, &chain.family_id)
             .await
             .expect("revoke the family"),
         1,
@@ -902,7 +902,7 @@ pub async fn assert_family_revocation_without_a_live_generation_counts_its_recor
         "the retirement record must be gone"
     );
     assert_eq!(
-        repo.revoke_family(&chain.family_id)
+        repo.revoke_family(&chain.user_id, &chain.family_id)
             .await
             .expect("revoke the family again"),
         0,

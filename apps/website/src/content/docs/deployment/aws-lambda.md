@@ -391,7 +391,7 @@ Step 4 grants the Lambda execution role these Identity and Access Management (IA
 | `sqs:SendMessage` | The audit queue | Audit events, if you use a queue |
 | `secretsmanager:GetSecretValue` | The client secret | Reading the secret at cold start |
 
-Do not leave out `dynamodb:Scan` or `dynamodb:BatchWriteItem`. The service uses `BatchWriteItem` to end a session when an already-used refresh token is presented again; without it, that request fails and the session stays active. It uses `Scan` to list users, to count active sessions and to sweep expired items.
+Do not leave out `dynamodb:Scan` or `dynamodb:BatchWriteItem`. The service uses `BatchWriteItem` to end all of a user's sessions, for example when the user is suspended or deleted; without it, that request fails and the sessions stay active. It uses `Scan` to list users, to count active sessions, to recount the user counts and to sweep expired items.
 
 These are all the DynamoDB actions the service uses. Its transactions need no action of their own: AWS checks each item in a transaction against `GetItem`, `PutItem`, `UpdateItem` or `DeleteItem`. The service makes no `Query` and reads no index, so it needs neither `dynamodb:Query` nor any `index/*` resource. Earlier versions of this guide granted `dynamodb:Query` on the `GSI1` index too. No version since 0.3.0 uses it, so you can remove it from an existing policy.
 

@@ -188,7 +188,7 @@ Terraform creates two Identity and Access Management (IAM) roles:
 - KMS: `Sign`, `GetPublicKey`, on the signing key.
 - SQS: `SendMessage`, on the audit queue.
 
-These are all the DynamoDB actions the service uses. Its transactions need no action of their own: AWS checks each item in a transaction against `GetItem`, `PutItem`, `UpdateItem` or `DeleteItem`. With Valkey storing sessions, the batch actions go unused, but keep them: if you remove `[session_repository]`, sessions move to DynamoDB, and the service then uses `dynamodb:BatchWriteItem` to end a session when an already-used refresh token is presented again. The service makes no `Query` and reads no index. Earlier versions of this example granted `dynamodb:Query` on the table's indexes too. No version since 0.3.0 uses it, so you can remove it from an existing policy.
+These are all the DynamoDB actions the service uses. Its transactions need no action of their own: AWS checks each item in a transaction against `GetItem`, `PutItem`, `UpdateItem` or `DeleteItem`. With Valkey storing sessions, the batch actions go unused, but keep them: if you remove `[session_repository]`, sessions move to DynamoDB, and the service then uses `dynamodb:BatchWriteItem` to end all of a user's sessions, for example when the user is suspended or deleted. The service makes no `Query` and reads no index. Earlier versions of this example granted `dynamodb:Query` on the table's indexes too. No version since 0.3.0 uses it, so you can remove it from an existing policy.
 
 ElastiCache Valkey access is controlled via security groups (VPC networking), not IAM.
 
