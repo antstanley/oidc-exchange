@@ -1,3 +1,4 @@
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use oidc_exchange::bootstrap;
@@ -8,8 +9,22 @@ use oidc_exchange::telemetry;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Print a start-up error as its message on stderr and exit non-zero.
+/// Returning the error from `main` instead would print its `Debug` form
+/// (`ConfigError { detail: "…" }`, quotes escaped), which is not the text the
+/// documentation shows.
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("oidc-exchange {VERSION}");
@@ -69,7 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // telemetry force-flushes synchronously after each invocation's
         // response future resolves. `lambda_http::run` fails with
         // `lambda_http::Error` (`Box<dyn std::error::Error + Send + Sync>`),
-        // which the standard library does not blanket-convert into `main`'s
+        // which the standard library does not blanket-convert into `run`'s
         // `Box<dyn std::error::Error>` (the `Send + Sync` marker traits make
         // the two boxed trait objects distinct types to `?`'s `From`
         // resolution); the error message is preserved and reboxed so the
@@ -217,6 +232,7 @@ fn run_config_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     if let [path] = &args[1..] {
         if !path.starts_with("--") {
             let config = bootstrap::check_config_file(path)?;
+            print_load_warnings(&config);
             bootstrap::check_required_adapters(&config)?;
             println!("{}", bootstrap::render_checked_config(&config));
             return Ok(());
@@ -250,10 +266,20 @@ fn run_config_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         (None, None) => bootstrap::load_config()?,
         (Some(_), Some(_)) => unreachable!("validated mutually exclusive options"),
     };
+    print_load_warnings(&config);
     // A config that resolves can still leave out an adapter the role cannot
-    // start without; the server refuses it in `build_service`, so the check
-    // refuses it here with the same message.
+    // start without, or the table an adapter it selects is configured by; the
+    // server refuses it in `build_service`, so the check refuses it here with
+    // the same message.
     bootstrap::check_required_adapters(&config)?;
     println!("{}", bootstrap::render_checked_config(&config));
     Ok(())
+}
+
+/// Print what the loader noticed on stderr, before the summary or the error,
+/// as the server logs it at start-up.
+fn print_load_warnings(config: &oidc_exchange_core::config::Config) {
+    for warning in &config.load_warnings {
+        eprintln!("warning: {warning}");
+    }
 }

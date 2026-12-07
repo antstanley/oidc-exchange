@@ -26,6 +26,61 @@ fn shown_value(value: &str) -> String {
     }
 }
 
+/// What a `Debug` rendering shows in place of a secret.
+const REDACTED: &str = "<redacted>";
+
+/// A URL as an error may quote it. Credentials written before the host
+/// (`user:password@`) and the query string are replaced, because either can
+/// carry a secret even where the URL itself is not one; the scheme, host and
+/// path are shown so the operator can find the setting.
+///
+/// The value is not known to be a well-formed URL (the error is often that it
+/// is not), so the split is deliberately loose: a scheme is skipped together
+/// with however many slashes follow it, and a value without one is treated as
+/// starting at its authority.
+pub fn shown_url(value: &str) -> String {
+    const CREDENTIALS: &str = "(credentials not shown)@";
+    const QUERY: &str = "?(query not shown)";
+
+    let scheme_len = value
+        .find(':')
+        .filter(|&colon| {
+            let scheme = &value[..colon];
+            scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                && value[colon + 1..].starts_with('/')
+        })
+        .map_or(0, |colon| {
+            let slashes = value[colon + 1..]
+                .bytes()
+                .take_while(|&b| b == b'/')
+                .count();
+            colon + 1 + slashes
+        });
+    let rest = &value[scheme_len..];
+    let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, after) = rest.split_at(authority_len);
+
+    let mut shown = String::from(&value[..scheme_len]);
+    match authority.rfind('@') {
+        Some(at) => {
+            shown.push_str(CREDENTIALS);
+            shown.push_str(&authority[at + 1..]);
+        }
+        None => shown.push_str(authority),
+    }
+    match after.find('?') {
+        Some(query) => {
+            shown.push_str(&after[..query]);
+            shown.push_str(QUERY);
+        }
+        None => shown.push_str(after),
+    }
+    format!("{shown:?}")
+}
+
 /// Render accepted values as `"a", "b", "c"` for error messages.
 fn quoted_list<'a>(values: impl Iterator<Item = &'a str>) -> String {
     values
@@ -107,7 +162,7 @@ pub struct RawConfig {
     pub providers: HashMap<String, RawProviderConfig>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub server: ServerConfig,
     pub registration: RegistrationConfig,
@@ -124,6 +179,95 @@ pub struct Config {
     pub internal_api: InternalApiConfig,
     pub oauth21: OAuth21Config,
     pub providers: HashMap<String, ProviderConfig>,
+    /// What the loader noticed that does not stop the service but is likely
+    /// not what the operator meant. `Config::resolve` leaves it empty; the
+    /// loaders in `crates/server/src/bootstrap.rs` fill it. `config check`
+    /// prints each one and `build_service` logs each one once at start-up.
+    pub load_warnings: Vec<ConfigWarning>,
+}
+
+/// The resolved settings, as `config check` prints them. `load_warnings` is
+/// left out: it describes the sources the config was read from, not a
+/// setting, and is reported on its own.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            server,
+            registration,
+            session,
+            token,
+            grants,
+            audit,
+            key_manager,
+            repository,
+            session_repository,
+            rate_limit,
+            user_sync,
+            telemetry,
+            internal_api,
+            oauth21,
+            providers,
+            load_warnings: _,
+        } = self;
+        f.debug_struct("Config")
+            .field("server", server)
+            .field("registration", registration)
+            .field("session", session)
+            .field("token", token)
+            .field("grants", grants)
+            .field("audit", audit)
+            .field("key_manager", key_manager)
+            .field("repository", repository)
+            .field("session_repository", session_repository)
+            .field("rate_limit", rate_limit)
+            .field("user_sync", user_sync)
+            .field("telemetry", telemetry)
+            .field("internal_api", internal_api)
+            .field("oauth21", oauth21)
+            .field("providers", providers)
+            .finish()
+    }
+}
+
+/// A load-time finding that is reported but does not refuse the config. It
+/// names keys and files, never a configured value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigWarning {
+    /// `OIDC_EXCHANGE_ENV` names an overlay file that does not exist, so no
+    /// overlay was loaded. Not an error: some deployments set the variable
+    /// only as a label and configure through environment variables.
+    MissingOverlay {
+        /// The value of `OIDC_EXCHANGE_ENV`.
+        env: String,
+        /// The file that was looked for.
+        path: String,
+    },
+    /// A key that no setting reads, so it has no effect: usually a misspelt
+    /// key or section.
+    UnknownKey {
+        /// The key's full path, such as `repository.adaptor`.
+        path: String,
+        /// Where it was set: `config file <path>`, `the supplied config TOML`,
+        /// or `the OIDC_EXCHANGE__… environment variable`.
+        source: String,
+    },
+}
+
+impl std::fmt::Display for ConfigWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingOverlay { env, path } => write!(
+                f,
+                "OIDC_EXCHANGE_ENV is {env:?} but the overlay file {path} does not exist, so \
+                 no overlay was loaded"
+            ),
+            Self::UnknownKey { path, source } => write!(
+                f,
+                "{path} is not a setting this version reads, so it has no effect; check its \
+                 spelling and the table it is in (set by {source})"
+            ),
+        }
+    }
 }
 
 impl Config {
@@ -175,6 +319,7 @@ impl Config {
             internal_api,
             oauth21,
             providers,
+            load_warnings: Vec::new(),
         };
         config.validate()?;
         Ok(config)
@@ -1723,7 +1868,10 @@ const DENIED_REDIRECT_URI_SCHEMES: &[&str] = &["javascript", "data", "vbscript",
 /// stored and compared verbatim.
 pub fn validate_redirect_uri(field: &str, value: &str) -> Result<(), Error> {
     let reject = |why: &str| Error::ConfigError {
-        detail: format!("{field}: {value:?} is not an admissible redirect URI ({why})"),
+        detail: format!(
+            "{field}: {} is not an admissible redirect URI ({why})",
+            shown_url(value)
+        ),
     };
     if value.is_empty() {
         return Err(reject("empty"));
@@ -1826,7 +1974,7 @@ fn parse_oauth21_https_url(
 ) -> Result<HttpsUrl, Error> {
     let url = HttpsUrl::parse_field(field, value)?;
     let reject = |why: &str| Error::ConfigError {
-        detail: format!("{field}: {:?} {why}", url.as_str()),
+        detail: format!("{field}: {} {why}", shown_url(url.as_str())),
     };
     if url.as_str().contains('#') {
         return Err(reject("must not carry a fragment"));
@@ -2002,7 +2150,10 @@ impl CanonicalResourceUri {
     /// error.
     pub fn parse_field(field: &str, value: &str) -> Result<Self, Error> {
         let reject = |why: &str| Error::ConfigError {
-            detail: format!("{field}: {value:?} is not a canonical https resource URI ({why})"),
+            detail: format!(
+                "{field}: {} is not a canonical https resource URI ({why})",
+                shown_url(value)
+            ),
         };
         if value.is_empty() {
             return Err(reject("empty"));
@@ -2803,16 +2954,29 @@ impl DynamoConfig {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RawPostgresConfig {
+    #[serde(deserialize_with = "secret_string")]
     pub url: String,
     pub max_connections: Option<u32>,
     pub run_migrations: Option<bool>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PostgresConfig {
     pub url: NonEmptyString,
     pub max_connections: Option<u32>,
     pub run_migrations: Option<bool>,
+}
+
+/// The connection string carries the database password, as a URL or in
+/// `key=value` form, so it is never printed.
+impl std::fmt::Debug for PostgresConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresConfig")
+            .field("url", &REDACTED)
+            .field("max_connections", &self.max_connections)
+            .field("run_migrations", &self.run_migrations)
+            .finish()
+    }
 }
 
 impl PostgresConfig {
@@ -2847,14 +3011,25 @@ impl SqliteConfig {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RawValkeyConfig {
+    #[serde(deserialize_with = "secret_string")]
     pub url: String,
     pub key_prefix: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ValkeyConfig {
     pub url: NonEmptyString,
     pub key_prefix: Option<String>,
+}
+
+/// The connection URL carries the store's password, so it is never printed.
+impl std::fmt::Debug for ValkeyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValkeyConfig")
+            .field("url", &REDACTED)
+            .field("key_prefix", &self.key_prefix)
+            .finish()
+    }
 }
 
 impl ValkeyConfig {
@@ -2920,6 +3095,7 @@ impl UserSyncConfig {
 #[serde(default)]
 pub struct RawWebhookConfig {
     pub url: String,
+    #[serde(deserialize_with = "secret_string")]
     pub secret: String,
     pub timeout: Option<String>,
     pub retries: Option<u32>,
@@ -2971,7 +3147,7 @@ impl std::fmt::Debug for WebhookConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WebhookConfig")
             .field("url", &self.url)
-            .field("secret", &"<redacted>")
+            .field("secret", &REDACTED)
             .field("timeout", &self.timeout)
             .field("retries", &self.retries)
             .finish()
@@ -3149,6 +3325,82 @@ where
     deserializer.deserialize_any(StringOrSeqVisitor)
 }
 
+/// Deserialize a setting that holds a secret (a shared secret, a password, a
+/// connection string). A value of another type is refused without repeating
+/// it: serde's own "invalid type" message quotes the value it got, so a secret
+/// written as a bare number, or set through an environment variable whose
+/// value parses as a number or a boolean, would reach the error otherwise.
+fn secret_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct SecretStringVisitor;
+
+    impl SecretStringVisitor {
+        fn refuse<E: serde::de::Error>(self) -> Result<String, E> {
+            Err(E::invalid_type(
+                serde::de::Unexpected::Other("a value that is not a string (not shown)"),
+                &self,
+            ))
+        }
+    }
+
+    impl<'de> serde::de::Visitor<'de> for SecretStringVisitor {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<String, E> {
+            Ok(value.to_string())
+        }
+
+        fn visit_string<E: serde::de::Error>(self, value: String) -> Result<String, E> {
+            Ok(value)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<String, E> {
+            self.refuse()
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<String, E> {
+            self.refuse()
+        }
+
+        fn visit_i128<E: serde::de::Error>(self, _: i128) -> Result<String, E> {
+            self.refuse()
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<String, E> {
+            self.refuse()
+        }
+
+        fn visit_u128<E: serde::de::Error>(self, _: u128) -> Result<String, E> {
+            self.refuse()
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<String, E> {
+            self.refuse()
+        }
+
+        fn visit_bytes<E: serde::de::Error>(self, _: &[u8]) -> Result<String, E> {
+            self.refuse()
+        }
+    }
+
+    deserializer.deserialize_string(SecretStringVisitor)
+}
+
+/// [`secret_string`] for an optional setting; an absent key stays `None`
+/// through `#[serde(default)]`.
+fn optional_secret_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    secret_string(deserializer).map(Some)
+}
+
 /// Configuration for the `mtls` mechanism: the proxy header carrying the
 /// client-certificate subject.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -3184,6 +3436,7 @@ pub struct RawInternalApiConfig {
         deserialize_with = "string_or_seq_string"
     )]
     pub auth_methods: Vec<String>,
+    #[serde(default, deserialize_with = "optional_secret_string")]
     pub shared_secret: Option<String>,
     /// Audience a verified operator token must carry.
     pub token_audience: String,
@@ -3274,7 +3527,7 @@ impl std::fmt::Debug for InternalApiConfig {
             .field("auth_methods", &self.auth_methods)
             .field(
                 "shared_secret",
-                &self.shared_secret.as_ref().map(|_| "<redacted>"),
+                &self.shared_secret.as_ref().map(|_| REDACTED),
             )
             .field("token_audience", &self.token_audience)
             .field("required_claim", &self.required_claim)
@@ -3404,7 +3657,7 @@ pub struct RawProviderConfig {
     pub extra: HashMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProviderConfig {
     pub provider_id: String,
     pub adapter: IdentityProviderAdapter,
@@ -3417,6 +3670,48 @@ pub struct ProviderConfig {
     pub jwks_uri: Option<HttpsUrl>,
     pub token_endpoint: Option<HttpsUrl>,
     pub revocation_endpoint: Option<HttpsUrl>,
+}
+
+/// Whether a provider setting holds a secret by its name: `client_secret`, and
+/// any other key an adapter or an operator names as a secret, a password or an
+/// inline private key. A `private_key_path` is a file name, not a secret.
+pub fn is_secret_provider_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.contains("secret") || key.contains("password") || key == "private_key"
+}
+
+/// A provider's own settings are an open table, so the secret ones are told
+/// apart by name ([`is_secret_provider_key`]) and never printed; the keys are
+/// sorted so the output does not change from run to run.
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Extra<'a>(&'a HashMap<String, toml::Value>);
+        impl std::fmt::Debug for Extra<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let mut keys: Vec<&String> = self.0.keys().collect();
+                keys.sort();
+                let mut map = f.debug_map();
+                for key in keys {
+                    if is_secret_provider_key(key) {
+                        map.entry(key, &REDACTED);
+                    } else {
+                        map.entry(key, &self.0[key]);
+                    }
+                }
+                map.finish()
+            }
+        }
+        f.debug_struct("ProviderConfig")
+            .field("provider_id", &self.provider_id)
+            .field("adapter", &self.adapter)
+            .field("extra", &Extra(&self.extra))
+            .field("issuer", &self.issuer)
+            .field("authorization_endpoint", &self.authorization_endpoint)
+            .field("jwks_uri", &self.jwks_uri)
+            .field("token_endpoint", &self.token_endpoint)
+            .field("revocation_endpoint", &self.revocation_endpoint)
+            .finish()
+    }
 }
 
 impl ProviderConfig {
@@ -3735,8 +4030,18 @@ adapter_domain! {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpsUrl(String);
+
+/// Printed as an error would quote it ([`shown_url`]): a webhook or endpoint
+/// URL can carry credentials before its host or a token in its query string.
+impl std::fmt::Debug for HttpsUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("HttpsUrl")
+            .field(&format_args!("{}", shown_url(&self.0)))
+            .finish()
+    }
+}
 impl HttpsUrl {
     /// Construct a validated HTTPS URL outside config deserialization.
     pub fn parse(value: impl Into<String>) -> Result<Self, Error> {
@@ -3768,7 +4073,10 @@ impl HttpsUrl {
             Ok(Self(trimmed.to_string()))
         } else {
             Err(Error::ConfigError {
-                detail: format!("{field}: expected non-empty HTTPS URL, got {value:?}"),
+                detail: format!(
+                    "{field}: expected non-empty HTTPS URL, got {}",
+                    shown_url(&value)
+                ),
             })
         }
     }
@@ -5968,5 +6276,198 @@ blocked_hosts = ["admin.example.com"]
         let p = policy(&["Claude.AI"], &["*.EVIL.example"]);
         assert_eq!(p.check_host("claude.ai", 443), Ok(()));
         assert_eq!(p.check_host("x.evil.example", 443), Err(Blocked));
+    }
+}
+
+/// Load errors never repeat a value that is a secret by nature, even one
+/// written directly in the file rather than through a `${VAR}` placeholder.
+#[cfg(test)]
+mod secret_echo_tests {
+    use super::*;
+
+    const SECRET_DIGITS: &str = "98765432109876";
+
+    /// A secret setting given a value of the wrong type is refused, and the
+    /// refusal does not quote the value the way serde's own message does. The
+    /// loaders deserialize from a merged `toml::Value`, as here.
+    #[test]
+    fn a_secret_of_the_wrong_type_is_refused_without_its_value() {
+        for (table, key) in [
+            ("internal_api", "shared_secret"),
+            ("user_sync.webhook", "secret"),
+            ("repository.postgres", "url"),
+            ("session_repository.valkey", "url"),
+        ] {
+            for value in [SECRET_DIGITS, "98765432109876.5", "true"] {
+                let toml = format!("[{table}]\n{key} = {value}\n");
+                let tree: toml::Value = toml::from_str(&toml).expect("valid TOML");
+                let err = tree
+                    .try_into::<RawConfig>()
+                    .expect_err("a secret that is not a string is refused")
+                    .to_string();
+                assert!(
+                    !err.contains(value) && err.contains("not shown"),
+                    "{table}.{key} = {value}: {err}"
+                );
+                assert!(err.contains(key), "the error names the key: {err}");
+            }
+        }
+    }
+
+    /// A string secret still deserializes unchanged.
+    #[test]
+    fn a_secret_string_is_read_as_written() {
+        let raw: RawConfig = toml::from_str(
+            "[internal_api]\nshared_secret = \"s\"\n\
+             [repository.postgres]\nurl = \"postgres://u:p@h/db\"\n",
+        )
+        .expect("string secrets deserialize");
+        assert_eq!(raw.internal_api.shared_secret.as_deref(), Some("s"));
+        assert_eq!(
+            raw.repository.postgres.map(|pg| pg.url).as_deref(),
+            Some("postgres://u:p@h/db")
+        );
+    }
+
+    /// A URL that an error quotes keeps its host and path but not the
+    /// credentials written before the host.
+    #[test]
+    fn url_errors_do_not_repeat_credentials() {
+        let err = HttpsUrl::parse_field(
+            "user_sync.webhook.url",
+            "http://user:hunter2@hooks.example.com/a@b".to_string(),
+        )
+        .expect_err("http is refused")
+        .to_string();
+        assert!(!err.contains("hunter2") && !err.contains("user:"), "{err}");
+        assert!(
+            err.contains("http://(credentials not shown)@hooks.example.com/a@b"),
+            "{err}"
+        );
+
+        let err = validate_redirect_uri("redirect_uris", "https://u:pw@app.example/cb#x")
+            .expect_err("a fragment is refused")
+            .to_string();
+        assert!(!err.contains("pw@"), "{err}");
+
+        for (value, shown) in [
+            // No credentials: shown as written.
+            ("https://issuer.example/path", "https://issuer.example/path"),
+            (
+                "https://issuer.example/a@b#c",
+                "https://issuer.example/a@b#c",
+            ),
+            ("not a url", "not a url"),
+            ("", ""),
+            // An @ after the host is not a credential, but a query string can
+            // hold a token, so it is not shown either.
+            (
+                "https://issuer.example/path?q=a@b",
+                "https://issuer.example/path?(query not shown)",
+            ),
+            (
+                "http://hooks.example/x?password=hunter2#frag",
+                "http://hooks.example/x?(query not shown)",
+            ),
+            (
+                "https://u:hunter2@h.example?token=hunter2",
+                "https://(credentials not shown)@h.example?(query not shown)",
+            ),
+            // A password that holds an @.
+            (
+                "https://u:hun@ter2@h.example/x",
+                "https://(credentials not shown)@h.example/x",
+            ),
+            // Not well formed: one slash, no scheme, a later `://`.
+            (
+                "https:/u:hunter2@h.example/x",
+                "https:/(credentials not shown)@h.example/x",
+            ),
+            (
+                "u:hunter2@h.example/x",
+                "(credentials not shown)@h.example/x",
+            ),
+            (
+                "u:hunter2@h.example/x?next=http://y.example/",
+                "(credentials not shown)@h.example/x?(query not shown)",
+            ),
+            (
+                "postgres://u:hunter2@db.example:5432/app?sslmode=require",
+                "postgres://(credentials not shown)@db.example:5432/app?(query not shown)",
+            ),
+        ] {
+            assert_eq!(shown_url(value), format!("{shown:?}"), "{value}");
+        }
+
+        // A value of several lines stays on one line.
+        let shown = shown_url("https://u:hunter2@h.example/a\nb");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert_eq!(shown_url("https://h.example/a\nb").lines().count(), 1);
+    }
+
+    /// The summary `config check` prints is the config's `Debug` form. It
+    /// shows no connection string, no provider secret and no load warning.
+    #[test]
+    fn the_printed_config_holds_no_secret_and_no_warning() {
+        let raw: RawConfig = toml::from_str(
+            r#"
+            [server]
+            role = "all"
+            issuer = "https://auth.example.com"
+            request_timeout = "30s"
+            [registration]
+            mode = "open"
+            [token]
+            access_token_ttl = "15m"
+            refresh_token_ttl = "30d"
+            audience = "https://api.example.com"
+            [audit]
+            adapter = "noop"
+            blocking_threshold = "error"
+            emit_threshold = "info"
+            [telemetry]
+            exporter = "none"
+            [repository]
+            adapter = "postgres"
+            [repository.postgres]
+            url = "postgres://app:CANARY-pg@db.example/app?password=CANARY-q"
+            [session_repository]
+            adapter = "valkey"
+            [session_repository.valkey]
+            url = "redis://:CANARY-valkey@cache.example:6379"
+            [user_sync.webhook]
+            url = "https://hook:CANARY-userinfo@hooks.example.com/shown-path?token=CANARY-query"
+            secret = "CANARY-webhook"
+            [providers.idp]
+            adapter = "oidc"
+            issuer = "https://idp.example.com"
+            client_id = "shown-client-id"
+            client_secret = "CANARY-client"
+            Client_Secret_Next = "CANARY-next"
+            db_password = "CANARY-password"
+            private_key = "CANARY-key"
+            private_key_path = "shown-key-path.pem"
+            "#,
+        )
+        .expect("the fixture deserializes");
+        let mut config = Config::resolve(raw).expect("the fixture resolves");
+        config.load_warnings = vec![ConfigWarning::UnknownKey {
+            path: "CANARY-warning".to_string(),
+            source: "a test".to_string(),
+        }];
+
+        for printed in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(!printed.contains("CANARY"), "{printed}");
+            assert!(!printed.contains("load_warnings"), "{printed}");
+            for shown in [
+                "shown-client-id",
+                "shown-key-path.pem",
+                "client_secret",
+                "hooks.example.com/shown-path",
+                "https://idp.example.com",
+            ] {
+                assert!(printed.contains(shown), "{shown} is shown: {printed}");
+            }
+        }
     }
 }

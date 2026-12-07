@@ -86,9 +86,35 @@ fn host_subscriber_survives_construction_and_captures_the_boundary_warning() {
         "/health answers despite the dropped invalid header"
     );
 
+    {
+        let logs = captured.lock().expect("capture mutex must not be poisoned");
+        assert!(
+            logs.contains("invalid request headers dropped at FFI boundary"),
+            "the host's subscriber must capture the FFI boundary warning; captured: {logs}"
+        );
+        assert!(
+            !logs.contains("not a setting this version reads"),
+            "a config with only known keys draws no load warning; captured: {logs}"
+        );
+    }
+
+    // A misspelt key in the TOML a binding passes is not an error, but the
+    // instance logs it once, through the host's logger, at construction.
+    let misspelt = format!(
+        "{}\n[registration]\nmdoe = \"canary-value\"\n",
+        minimal_admin_config(&dir.path().join("misspelt.sqlite"))
+    );
+    let _misspelt =
+        OidcExchange::new(&misspelt).expect("a config with an unknown key still constructs");
     let logs = captured.lock().expect("capture mutex must not be poisoned");
+    assert_eq!(
+        logs.matches("registration.mdoe is not a setting this version reads")
+            .count(),
+        1,
+        "the unknown key is logged once; captured: {logs}"
+    );
     assert!(
-        logs.contains("invalid request headers dropped at FFI boundary"),
-        "the host's subscriber must capture the FFI boundary warning; captured: {logs}"
+        logs.contains("set by the supplied config TOML") && !logs.contains("canary-value"),
+        "the warning names the source, never the value; captured: {logs}"
     );
 }

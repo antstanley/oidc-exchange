@@ -10,12 +10,20 @@ Configure oidc-exchange with TOML files and environment variables. TOML is a tex
 Configuration is loaded and merged in the following order, with later sources overriding earlier ones:
 
 1. Load baseline defaults from `config/default.toml`.
-2. Load overrides from `config/{OIDC_EXCHANGE_ENV}.toml`. Set `OIDC_EXCHANGE_ENV` to select an environment such as `production`, `staging`, or `local`. If unset, the service loads only `default.toml`. If the named file does not exist, the service skips it without an error, so check the file name and location when settings you wrote seem to be missing.
+2. Load overrides from `config/{OIDC_EXCHANGE_ENV}.toml`. Set `OIDC_EXCHANGE_ENV` to select an environment such as `production`, `staging`, or `local`. If unset, the service loads only `default.toml`. If the named file does not exist, the service skips it without an error and logs a warning at startup that names the file it looked for, such as `OIDC_EXCHANGE_ENV is "production" but the overlay file /app/config/production.toml does not exist, so no overlay was loaded`. You can set `OIDC_EXCHANGE_ENV` only as a label and configure the service through environment variables; the warning is then expected.
 3. Apply environment variables named `OIDC_EXCHANGE__{section}__{key}`. Separate each part with two underscores. For example, `OIDC_EXCHANGE__SERVER__PORT=9090` sets the port.
 4. Replace `${VAR_NAME}` placeholders with values from the environment. An unset variable causes a configuration error.
 5. Validate the merged settings against the accepted types and values. Invalid security settings, including non-HTTPS issuer, provider, or webhook URLs, cause a startup error.
 
-Unknown section and key names are ignored, not rejected. A misspelt `[repositories]` section or an `adaptor` key has no effect.
+Unknown section and key names are ignored, not rejected. A misspelt `[repositories]` section or an `adaptor` key has no effect. The service logs a warning at startup for each one, with its full path and the file or environment variable that set it, but never its value:
+
+```
+repository.adaptor is not a setting this version reads, so it has no effect; check its spelling and the table it is in (set by config file /app/config/production.toml)
+```
+
+The check covers nested keys too. It cannot see a misspelt key inside a table whose keys you choose, because any key is accepted there: a provider table such as `[providers.google]`, `[token.custom_claims]`, and the names of `[oauth21.resources.*]`, `[oauth21.clients.*]` and `[key_manager.verification_keys.*]` entries.
+
+`oidc-exchange config check` prints the same warnings on stderr, each starting with `warning: `, before its summary or its error. The language bindings log them through the same logger as the server when an instance is created.
 
 Use `${VAR_NAME}` placeholders for secrets such as client secrets and API keys. Supply their values through environment variables. Do not store secrets in TOML files.
 
@@ -319,6 +327,14 @@ Examples:
 repository.adapter is not set: no config file or environment variable gave it a value. Set `adapter` under [repository], or the OIDC_EXCHANGE__REPOSITORY__ADAPTER environment variable, to one of "dynamodb", "postgres", "sqlite". ...
 ```
 
+An adapter that is selected without the table that configures it stops the server before it opens a store or makes a network call, and fails `oidc-exchange config check` with the same error:
+
+```
+repository.adapter is 'dynamodb' but [repository.dynamodb] section is missing
+```
+
+The same check covers `session_repository.adapter` (`[session_repository.valkey]`, `[session_repository.lmdb]`, or the `[repository.*]` table of a store it shares), `key_manager.adapter` (`[key_manager.local]`, `[key_manager.kms]`), `audit.adapter = "sqs"` (`[audit.sqs]`) and, on the `admin` and `all` roles with user sync enabled, `user_sync.adapter = "webhook"` (`[user_sync.webhook]`).
+
 A value that the setting does not accept fails at load, and in `oidc-exchange config check`, with the key, the value, the accepted values, and where the value came from: a config file, the TOML passed to a language binding, an environment variable, or a `${VAR}` placeholder:
 
 ```
@@ -326,6 +342,24 @@ repository.adapter: "oidc" is not an accepted value; expected one of "dynamodb",
 ```
 
 The error shows the value only if you wrote it directly and it looks like an adapter name. A value that came through a `${VAR}` placeholder is never shown, and any other value that does not look like a name is reported by its length, so that a secret does not reach the logs. The same rules apply to `session_repository.adapter`, `user_sync.adapter`, `audit.adapter`, `rate_limit.store`, `telemetry.exporter`, and `providers.<name>.adapter`.
+
+The check also covers the settings of each `oidc` provider, such as a missing `client_id`, on the roles that exchange tokens. An `apple` provider is checked only when the server starts, because checking it means reading its key file.
+
+Errors about other settings quote a value you wrote directly, so you can find it, with these exceptions:
+
+- The secret settings `internal_api.shared_secret`, `user_sync.webhook.secret`, `repository.postgres.url` and `session_repository.valkey.url` are never quoted. If one is not a string (for example, a secret written in a file without quotes), the error says so without the value.
+- A URL that an error quotes has any `user:password@` before its host replaced with `(credentials not shown)@`, and its query string replaced with `?(query not shown)`.
+- A file that is not valid TOML is reported by its line and column, without the line itself, because the line may hold a secret:
+
+  ```
+  config TOML is invalid: config file /app/config/production.toml does not parse at line 12, column 31: invalid basic string, expected `"` (the line is not shown, since it may hold a secret)
+  ```
+
+An environment variable whose value looks like a number or a boolean is read as one. The secret settings above and a provider's `client_secret` are the exception: they keep the variable's text, so a secret made only of digits can be set through its `OIDC_EXCHANGE__…` variable.
+
+The summary that `oidc-exchange config check` prints on success shows `<redacted>` in place of these secret settings and of a provider's `client_secret`.
+
+The server prints a startup error on stderr as `Error: ` followed by the message, and exits with a non-zero status. The language bindings raise an error with the same message.
 
 ## Secret placeholder syntax
 

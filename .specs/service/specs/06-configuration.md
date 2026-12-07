@@ -19,7 +19,10 @@ Sources, lowest precedence first:
 2. `config/{OIDC_EXCHANGE_ENV}.toml` — deep-merged overlay when `OIDC_EXCHANGE_ENV` is set
    (e.g. `production`, `sqlite-only`); tables merge recursively, scalars and arrays replace.
    File-backed entry points only. An overlay file that does not exist is skipped without an
-   error, as is a missing `config/default.toml`.
+   error, as is a missing `config/default.toml`; the skipped overlay is recorded as a load
+   warning naming the file looked for (see [Load warnings](#load-warnings)). It stays a
+   warning because some deployments set `OIDC_EXCHANGE_ENV` only as a label and configure
+   through environment variables.
 3. `OIDC_EXCHANGE__{section}__{key}` environment variables — structural overrides reaching
    every config path, including map-valued sections. A double underscore separates path
    segments and each segment is lowercased; a single underscore stays inside its segment
@@ -37,7 +40,38 @@ The shared resolve then runs over the merged tree, for every entry point:
 
 Steps 4 and 5 are one function. Deserializing the merged tree yields only the raw config; the
 resolve alone produces the `AppConfig` the runtime consumes, so a code path that skipped
-resolution has nothing to hand `build_service`.
+resolution has nothing to hand `build_service`. The deserialization also collects every key no
+setting reads (see [Load warnings](#load-warnings)).
+
+## Load warnings
+
+Some findings do not refuse a config but are probably not what the operator meant. The loader
+returns them as data, `AppConfig::load_warnings` (a list of `ConfigWarning`), rather than
+printing them, because the bindings share the loader and have no stderr convention of their
+own. A warning names keys, files and sources, never a configured value.
+
+| Warning | When |
+| --- | --- |
+| `MissingOverlay` | `OIDC_EXCHANGE_ENV` is set and non-empty, and neither `config/{env}` nor `config/{env}.toml` exists (the two names `File::with_name` tries). Names the value and the absolute path of `config/{env}.toml`. File-backed `--dir` layering only. |
+| `UnknownKey` | A key, at any depth, that no field of `RawConfig` reads, collected with `serde_ignored` while the merged tree is deserialized. Names the key's full path (`repository.sqlite.pth`, `[i]` for an array index) and every source that set a value at or under it: `config file <path>`, `the supplied config TOML`, or `the OIDC_EXCHANGE__… environment variable` as spelt in the environment. The bare `config check <path>` names the file it read. |
+
+Keys that a map-typed section collects are read, so they are never reported: provider names and
+every key of a provider table (flattened into `extra`), `token.custom_claims`, and the names of
+`oauth21.resources`, `oauth21.clients` and `key_manager.verification_keys` entries. A misspelt
+key inside one of those tables is therefore not detected. The `auth_method` alias of
+`internal_api.auth_methods` is read. The committed defaults contain no unknown key, so every
+reported key came from an operator source; a test holds `config/default.toml` and every config
+under `examples/` to the same rule.
+
+Warnings are reported in two places, each once:
+
+- `config check` prints each one on stderr as `warning: <message>`, after the resolve and before
+  the summary or the required-adapter error.
+- `build_service` logs each one at `WARN` through the installed `tracing` subscriber before it
+  builds anything, so the standalone server, Lambda and every FFI embedder report them at
+  start-up, next to any error they explain.
+
+A load that fails returns its error alone; warnings are reported for a config that resolves.
 
 ## Placeholder resolution
 
@@ -97,13 +131,25 @@ oidc-exchange config check [<path>] [--dir <config-dir>] [--file <path>]
 `config check` layers the sources for the shape being checked — `--dir` (default `config/`) for
 the server layering, `--file` for the single-document layering the bindings use — runs the same
 resolve, and exits without constructing an adapter, binding a socket, or writing anything.
-After the resolve it runs the required-adapter check `build_service` starts with
-(`bootstrap::check_required_adapters`; see [Adapter selection errors](#adapter-selection-errors)),
-in all three forms, so a config that sets no store, or no key manager for a role that signs,
-fails the check rather than passing it and failing at startup.
+After the resolve it prints the [load warnings](#load-warnings) and runs the required-adapter
+check `build_service` starts with (`bootstrap::check_required_adapters`; see
+[Adapter selection errors](#adapter-selection-errors)), in all three forms, so a config that
+sets no store, no key manager for a role that signs, or an adapter without the table that
+configures it, fails the check rather than passing it and failing at startup. The same check
+then runs the settings checks of every `oidc` provider on the roles that build providers
+(`provider_config_to_oidc`: a missing `client_id`, a malformed `endpoint_origins`, conflicting
+email-verification keys), in provider-name order. An `apple` provider is not checked: it reads
+its key file as it is built. The check opens no store and makes no network call.
 Exit `0` prints a summary of the resolved configuration with every secret-bearing field
-rendered through its redacting `Debug`; any `ConfigError` exits non-zero with the message the
-server would have printed at startup. It is the supported way to prove that a deployment's
+rendered through its redacting `Debug`: `internal_api.shared_secret`,
+`user_sync.webhook.secret`, `repository.postgres.url` and `session_repository.valkey.url` (a
+connection string carries a password), and any key of a provider table whose name contains
+`secret` or `password` or is `private_key` (so `client_secret`). An `HttpsUrl` (the webhook URL,
+provider endpoints, the OAuth 2.1 URLs) is printed as an error quotes it, without `userinfo@` or
+query string. `telemetry.endpoint` is printed as written. The summary does not repeat the load
+warnings. Any `ConfigError` exits non-zero with the message the
+server would have printed at startup, on stderr as `Error: <message>` (the error's `Display`
+form, never its `Debug` form). It is the supported way to prove that a deployment's
 environment satisfies its placeholders before the deployment happens.
 
 A bare `config check <path>` instead checks the named file against the committed defaults
@@ -596,8 +642,37 @@ Cargo feature compiles an adapter out, so every listed value is buildable.
   adapter, and fails `config check`, with a `ConfigError` naming the key, its
   `OIDC_EXCHANGE__{SECTION}__{KEY}` variable and the accepted values, and pointing at the two
   usual reasons a value the operator wrote never arrived: unknown section and key names are
-  ignored rather than rejected, and a missing overlay file is skipped. With `operator_token`
-  enabled, an unset `key_manager.adapter` already fails at load.
+  ignored rather than rejected, and a missing overlay file is skipped (each is reported as a
+  [load warning](#load-warnings)). With `operator_token` enabled, an unset
+  `key_manager.adapter` already fails at load.
+- **An adapter selected without its table** stops `build_service` before it builds any adapter,
+  and fails `config check`, with `ConfigError` `<field> is '<adapter>' but [<table>] section is
+  missing`, from the same `check_required_adapters`, in the order `build_service` builds the
+  adapters. Covered: `repository.adapter` (`[repository.dynamodb|postgres|sqlite]`, every role);
+  `session_repository.adapter` when set (`[session_repository.valkey|lmdb]`, or the
+  `[repository.*]` table of a store it shares); `key_manager.adapter` where the role needs a key
+  manager (`[key_manager.local|kms]`); `audit.adapter = "sqs"` (`[audit.sqs]`); and
+  `user_sync.adapter = "webhook"` with `user_sync.enabled` on the `admin` and `all` roles
+  (`[user_sync.webhook]`).
+- **Secret settings are never quoted.** `internal_api.shared_secret`, `user_sync.webhook.secret`,
+  `repository.postgres.url` and `session_repository.valkey.url` deserialize through a visitor
+  that refuses a non-string value (a bare number or boolean in TOML) without repeating it, where
+  serde's own message would quote it. Their closed-domain checks (non-empty, the shared secret's
+  length floor) report no value. A URL a load error quotes (`HttpsUrl`, the OAuth 2.1 URLs,
+  redirect and resource URIs) has any `userinfo@` before its host replaced with
+  `(credentials not shown)@` and its query string with `?(query not shown)`; a URL that came
+  through a placeholder is not shown at all. Other values the operator wrote directly are quoted,
+  since they help find the mistake.
+- **A secret set through the environment keeps its text.** The environment source reads a value
+  that looks like a number or a boolean as one (`try_parsing`), which loses the text (`0123`
+  becomes `123`). For the four settings above and `providers.<name>.client_secret`, the loader
+  puts the variable's text back before the resolve, so a secret made only of digits can be set
+  through its `OIDC_EXCHANGE__…` variable. Every other key gets the parsed value.
+- **A TOML syntax error does not quote the line.** Every loader parses its TOML itself before
+  `config` does, and refuses text that does not parse with `ConfigError`
+  `config TOML is invalid: <source> does not parse at line <l>, column <c>: <the parser's
+  description>`. The parser's own rendering quotes the offending line, which, for a value missing
+  its closing quote, is the secret.
 
 ## Defaults summary
 
