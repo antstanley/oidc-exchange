@@ -9,14 +9,16 @@ description: Install oidc-exchange with a script, prebuilt binary, Docker, npm, 
 curl -fsSL https://dl.oidc-exchange.iamstan.dev/install.sh | bash
 ```
 
-The installer downloads the binary, checksum and signature bundle from `dl.oidc-exchange.iamstan.dev` only. It verifies the SHA-256 checksum (using `sha256sum` or `shasum`; if neither is installed it aborts before downloading anything, and a checksum mismatch aborts the install), then:
+The installer downloads the binary, its SHA-256 checksum, and its signature bundle from `dl.oidc-exchange.iamstan.dev` only. It requires `sha256sum` or `shasum` before downloading anything, and stops if either tool is missing or the checksum does not match.
 
-1. if `cosign` is installed, the Sigstore signature, pinned to `antstanley/oidc-exchange` and the release workflow for that exact version;
-2. otherwise it prints an explicit warning and proceeds with checksum-only corruption detection; the artifact is not authenticated.
+After checking the checksum, the installer checks authenticity:
 
-A failed signature check aborts the install. The installer contacts the download host only, and no GitHub service: if it is unreachable the install fails rather than falling back to another source.
+1. If [`cosign`](https://docs.sigstore.dev/cosign/system_config/installation/) is installed, it verifies the Sigstore signature against `antstanley/oidc-exchange` and the release workflow for that exact version. A failed signature check stops the install.
+2. If `cosign` is not installed, it prints a clear warning and continues with checksum-only verification. Checksums detect corrupted downloads, not forged releases.
 
-The binary is installed as `oidc-exchange` in `/usr/local/bin` when the installer runs as root, otherwise in `~/.local/bin` (created if missing). If that directory is not on your `PATH`, the installer prints the `export PATH=...` line to add.
+The installer only contacts `dl.oidc-exchange.iamstan.dev` and never falls back to GitHub. If the download host is unreachable, the install stops.
+
+When run as root, the installer places `oidc-exchange` in `/usr/local/bin`. Otherwise it installs to `~/.local/bin` and creates that directory if needed. If the install directory is not on your `PATH`, the installer prints the `export PATH=...` line to add.
 
 The installer is itself signed. To check it before running it:
 
@@ -43,7 +45,7 @@ cosign verify-blob \
   oidc-exchange-linux-x64
 ```
 
-To install a specific version (the `v` prefix is optional, and pre-release versions such as `v1.0.0-rc.1` are accepted; the latest version is read from `latest.json`, which never points at a pre-release):
+To install a specific version, pass `--version`. The `v` prefix is optional, and pre-release tags such as `v1.0.0-rc.1` are accepted. Without `--version`, the installer reads `latest.json`, which always points to the latest stable release:
 
 ```bash
 curl -fsSL https://dl.oidc-exchange.iamstan.dev/install.sh | bash -s -- --version v0.7.0
@@ -85,7 +87,7 @@ See the [Python guide](/guides/python) for framework-specific setup.
 
 ## Prebuilt binaries
 
-Download a binary from the project download host, `https://dl.oidc-exchange.iamstan.dev/releases/v<version>/<binary>` (the latest version is listed in [`latest.json`](https://dl.oidc-exchange.iamstan.dev/latest.json)). Each release also carries a `SHA256SUMS` file and a Sigstore `.sigstore.bundle` per binary. The same files are attached to [GitHub Releases](https://github.com/antstanley/oidc-exchange/releases):
+Download a binary from `https://dl.oidc-exchange.iamstan.dev/releases/v<version>/<binary>`. The latest stable version is listed in [`latest.json`](https://dl.oidc-exchange.iamstan.dev/latest.json). Each release includes a `SHA256SUMS` file and a `.sigstore.bundle` signature file for every binary. The same files are attached to [GitHub Releases](https://github.com/antstanley/oidc-exchange/releases):
 
 | Platform | Binary |
 |----------|--------|

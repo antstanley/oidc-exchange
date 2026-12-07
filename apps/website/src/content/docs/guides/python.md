@@ -39,6 +39,10 @@ The `handle_request_sync` method accepts a dictionary with `method`, `raw_path`,
 
 The method returns a dictionary with `status` (`int`), `headers` (a list of name-value pairs), and `body` (`bytes`).
 
+Call `oidc.limits()` to read `{"max_body_bytes": ...}` so you know the configured body size cap. A `Content-Length` header must contain only ASCII digits that fit in a 64-bit integer and match the body length; otherwise the binding returns an empty `400`. Configuration warnings (such as unknown keys) are logged when `OidcExchange(...)` is constructed.
+
+**Rate limits per address do not apply in Python.** The Python binding does not accept a peer IP address, so `rate_limit.per_ip` and `rate_limit.per_ip_failures` have no effect and `X-Forwarded-For` is ignored. Rate-limit requests in the reverse proxy, load balancer, or firewall in front of your Python server.
+
 ## Framework integration
 
 The snippets below mount the service at `/auth` and pass it paths that still start with `/auth`. Tell the service where it is mounted with `base_path`, and include the same path in `issuer`, so that the discovery document lists working URLs. Without `base_path`, every request under `/auth` gets a 404:
@@ -74,6 +78,27 @@ oidc = OidcExchange(config="../config.toml")
 app.wsgi_app = DispatcherMiddleware(app.wsgi_app, {"/auth": oidc.wsgi_app()})
 ```
 
+#### WSGI servers and chunked request bodies
+
+A request sent with `Transfer-Encoding: chunked` has no `Content-Length`. The WSGI app reads a chunked body only when it knows the input stream stops at the end of the body: either because the server sets `wsgi.input_terminated`, or because you pass `input_terminated=True` to `oidc.wsgi_app()`. Otherwise, it returns `411 Length Required` instead of blocking on an open connection.
+
+Measured behavior by WSGI server:
+
+| Server | Chunked body | `input_terminated=True` |
+|---|---|---|
+| gunicorn 27, waitress 3, cheroot 11, Werkzeug 3.1 development server | Read automatically | Not needed |
+| mod_wsgi 6.1 on Apache 2.4 | mod_wsgi answers `411` by default; read when `WSGIChunkedRequest On` is set | Not needed |
+| Twisted Web 26.10, Hypercorn 0.18 (WSGI mode), a2wsgi 1.10 | `411` | Set it: these servers end the stream with the body without setting the flag |
+| uWSGI 2.0 | `411` | Do not set: `wsgi.input` does not contain chunked bodies |
+| wsgiref | `411` | Do not set: the stream is the raw socket, so every request (including `GET`) hangs until the client disconnects |
+| Django `runserver` | `411` | Do not set: chunked bodies read as empty |
+
+```python
+application = oidc.wsgi_app(input_terminated=True)  # Twisted Web, Hypercorn, or a2wsgi only
+```
+
+Clients talking to a server that returns `411` must send a `Content-Length` header. An empty `CONTENT_LENGTH` or `CONTENT_TYPE` (as sent by `wsgiref` and Django `runserver` on `GET` requests) is treated as absent. Requests that carry both a content length and `Transfer-Encoding` are refused without reading the body (`413` when the input is terminated, `400` otherwise).
+
 ### Django
 
 Add a catch-all view in your `urls.py`:
@@ -86,36 +111,49 @@ from oidc_exchange import OidcExchange
 
 oidc = OidcExchange(config=os.path.join(os.path.dirname(__file__), "..", "..", "config.toml"))
 
-def oidc_view(request, oidc_path=""):
-    headers = []
-    for key, value in request.META.items():
-        if key.startswith("HTTP_"):
-            header_name = key[5:].replace("_", "-").lower()
-            headers.append((header_name, value))
-    # Skip empty values: `runserver` sets CONTENT_LENGTH to "" when a request has no body,
-    # and the service answers an empty content-length with a 400.
-    if request.META.get("CONTENT_TYPE"):
-        headers.append(("content-type", request.META["CONTENT_TYPE"]))
-    if request.META.get("CONTENT_LENGTH"):
-        headers.append(("content-length", request.META["CONTENT_LENGTH"]))
 
-    # request.path is decoded and still starts with /auth, which base_path removes.
-    # Mark path_is_raw False and pass the raw query string separately.
+def request_headers(request):
+    headers = [
+        (key[5:].replace("_", "-").lower(), str(value))
+        for key, value in request.META.items()
+        if key.startswith("HTTP_")
+    ]
+    # Skip empty values: `runserver` sets CONTENT_LENGTH to "" on requests with no body.
+    for key, name in (("CONTENT_TYPE", "content-type"), ("CONTENT_LENGTH", "content-length")):
+        if request.META.get(key):
+            headers.append((name, str(request.META[key])))
+    return headers
+
+
+def oidc_view(request, oidc_path=""):
+    # Use the still-percent-encoded path when the server provides it (gunicorn sets RAW_URI).
+    raw_uri = request.META.get("RAW_URI") or request.META.get("REQUEST_URI")
+    if isinstance(raw_uri, str):
+        raw_path, path_is_raw = raw_uri.partition("?")[0].encode("latin-1"), True
+    else:
+        raw_path, path_is_raw = request.path.encode("utf-8"), False
+
     response = oidc.handle_request_sync({
         "method": request.method,
-        "raw_path": request.path.encode("utf-8"),
+        "raw_path": raw_path,
         "query": request.META.get("QUERY_STRING", "").encode("latin-1"),
-        "headers": headers,
+        "headers": request_headers(request),
         "body": request.body,
-        "path_is_raw": False,
+        "path_is_raw": path_is_raw,
     })
 
     django_response = HttpResponse(content=response["body"], status=response["status"])
     del django_response.headers["Content-Type"]
-    # A Django response holds one value per header name; the service sends each name once.
+    # Join repeated headers (except Set-Cookie) because Django holds one value per header name.
+    seen = set()
     for name, value in response["headers"]:
+        key = name.lower()
+        if key in seen and key != "set-cookie":
+            value = f"{django_response.headers[name]}, {value}"
+        seen.add(key)
         django_response.headers[name] = value
     return django_response
+
 
 urlpatterns = [
     re_path(r"^auth/(?P<oidc_path>.*)$", oidc_view),

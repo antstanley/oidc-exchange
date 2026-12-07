@@ -27,7 +27,15 @@ At startup, the adapter reads `https://accounts.google.com/.well-known/openid-co
 
 #### Why `endpoint_origins` is there
 
-Google publishes its endpoints off its issuer's origin: the token and revocation endpoints live on `oauth2.googleapis.com` and the JWKS URI on `www.googleapis.com`. The service pins, per provider, the set of origins a discovery document is permitted to name: the issuer's own origin, plus the origins of any endpoint you configure explicitly, plus every origin listed in `endpoint_origins` (each a bare `https://host[:port]`). The set is fixed when configuration loads: discovery can confirm which origins this service talks to but can never widen them, so a compromised or hostile discovery document cannot relocate where verification keys are fetched from or where the client secret is posted. If your provider serves an endpoint from an origin that is not pinned, add it to `endpoint_origins`; while the check runs in warning mode (the shipped default) an undeclared origin logs a structured warning naming the endpoint, the observed origin, and the permitted set, and rejecting such origins outright becomes a later release's decision. See the [configuration reference](/guides/configuration/) for the exact syntax.
+Google hosts its token and revocation endpoints on `oauth2.googleapis.com` and its JWKS URI on `www.googleapis.com`, which are different hosts from its issuer (`accounts.google.com`).
+
+When configuration loads, oidc-exchange builds a fixed list of origins a provider's discovery document is allowed to name. This list includes:
+
+- The issuer's own origin.
+- The origin of any endpoint you set explicitly in configuration.
+- Every origin listed in `endpoint_origins` (each a bare `https://host[:port]`).
+
+Discovery cannot widen this list, so a compromised discovery document cannot redirect token requests or public-key lookups to an unexpected host. If your provider serves an endpoint from another origin, add that origin to `endpoint_origins`. In the current release, an unlisted origin logs a structured warning naming the endpoint, the observed origin, and the allowed list; rejecting unlisted origins outright is planned for a future release. See the [configuration reference](/guides/configuration/) for syntax details.
 
 ### Adding any standard OIDC provider
 
@@ -39,15 +47,16 @@ To add a new provider, create a `[providers.<name>]` block with the following fi
 | `issuer` | Yes | The provider's issuer URL (used for OIDC discovery) |
 | `client_id` | Yes | OAuth client ID from the provider |
 | `client_secret` | Cond. | OAuth client secret (use `${VAR_NAME}` placeholder). Optional in config; required by providers whose token endpoint expects one |
-| `scopes` | No | Defaults to `["openid"]`. Parsed but not sent on the back-channel code exchange (this service does not perform the authorization redirect) |
+| `scopes` | No | Defaults to `["openid"]`. Sent when redirecting users to this provider in [OAuth 2.1 mode](/guides/configuration/#oauth-21-authorization-server); not sent on first-party back-channel code exchanges |
+| `authorization_endpoint` | No | Override discovered authorization endpoint (used in OAuth 2.1 mode) |
 | `jwks_uri` | No | Override discovered JWKS URI |
 | `token_endpoint` | No | Override discovered token endpoint |
 | `revocation_endpoint` | No | Override discovered revocation endpoint |
 | `endpoint_origins` | No | Extra origins (bare `https://host[:port]`) the provider's discovery document may name beyond the issuer's origin and configured-endpoint origins; defaults to empty |
-| `email_verified_claim` | No | oidc adapter only. String, no default. Name of a claim to read (bool-or-string coerced) when the token has no `email_verified` claim of its own, e.g. Entra's `xms_edov`. Must be a non-empty string of at most 64 characters. Mutually exclusive with `trust_email_verified` |
-| `trust_email_verified` | No | oidc adapter only. Boolean, defaults to `false`. When `true`, a token whose `email_verified` claim is absent counts as verified iff it carries a non-empty `email` string claim. An explicit `false` is identical to omitting the key. Mutually exclusive with `email_verified_claim` |
+| `email_verified_claim` | No | `oidc` adapter only. String, no default. Name of a claim to read (boolean or string) when the token has no `email_verified` claim of its own, such as Entra's `xms_edov`. Must be a non-empty string of at most 64 characters. Cannot be combined with `trust_email_verified` |
+| `trust_email_verified` | No | `oidc` adapter only. Boolean, defaults to `false`. When `true`, a token with no `email_verified` claim counts as verified only if it carries a non-empty `email` string claim. Setting `false` is the same as omitting it. Cannot be combined with `email_verified_claim` |
 
-For most Tier 1 providers, `issuer`, `client_id`, and `client_secret` are the fields you set. Endpoint fields are populated from the issuer's `.well-known/openid-configuration` at startup. If provided in config, they override the discovered values. If you override an endpoint onto another host, its origin joins the pinned set automatically; use `endpoint_origins` for extra origins only the *discovered* document names.
+For most standard OIDC providers, you only need `issuer`, `client_id`, and `client_secret`. Endpoint URLs are read from the issuer's `.well-known/openid-configuration` document at startup. Any endpoint you configure overrides the discovered value, and its origin is added to the allowed list automatically. Use `endpoint_origins` for extra origins that appear only in the discovered document.
 
 The email-verification overrides apply only when the provider omits `email_verified`. An explicit `true` or `false` always takes precedence. Setting both overrides for one provider causes a startup configuration error. Each provider using an override logs a structured warning at startup to make the changed trust policy visible.
 
@@ -69,7 +78,7 @@ Entra v2.0 ID tokens include `email` but omit `email_verified`. Without an overr
 
 If your tenant cannot enable `xms_edov`, remove `email_verified_claim` and set `trust_email_verified = true`. This treats a non-empty `email` claim as verified when `email_verified` is absent. Some Entra tenant configurations let users change their email claim. Prefer the `xms_edov` mapping when your tenant supports it.
 
-**GitHub (via OIDC-compatible endpoint):**
+**GitHub Actions (OIDC workload tokens):**
 
 ```toml
 [providers.github]

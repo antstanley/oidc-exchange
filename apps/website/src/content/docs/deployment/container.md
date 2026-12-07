@@ -38,6 +38,9 @@ host = "0.0.0.0"
 port = 8080
 issuer = "https://auth.example.com"
 
+[token]
+audience = "https://api.example.com"
+
 [key_manager]
 adapter = "local"
 
@@ -60,7 +63,7 @@ emit_threshold = "info"
 
 [telemetry]
 enabled = true
-exporter = "otlp"
+exporter = "stdout"
 
 [providers.google]
 adapter = "oidc"
@@ -224,4 +227,4 @@ spec:
 
 ## Scaling
 
-oidc-exchange is stateless (all state is in the configured database). Scale horizontally without coordination. Each instance holds an in-memory JWKS cache for upstream providers; this warms up on first request per provider and refreshes automatically.
+All user and session data lives in the configured database, so you can scale container replicas horizontally without coordination. Each replica keeps its own in-memory provider JWKS cache (warmed on the first request per provider) and its own per-process rate-limit budgets. Use a load balancer, API gateway, or web application firewall (WAF) for global rate limits across replicas.

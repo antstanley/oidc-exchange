@@ -48,6 +48,8 @@ oidc-exchange loads configuration in order:
 
 Use `${VAR_NAME}` placeholders for secrets such as client secrets and API keys. Supply their values through environment variables. Do not store secret values in TOML files.
 
+You can validate your configuration before deploying with `oidc-exchange config check --dir config`. It checks required adapters, reports unknown keys as warnings, and redacts secrets in its output.
+
 ## Client integration
 
 Clients use the same endpoints for every deployment method.

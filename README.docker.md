@@ -1,17 +1,17 @@
 # oidc-exchange
 
-Validate ID tokens from third-party OIDC providers (Google, Apple, …) and exchange them for self-issued access and refresh tokens — a single Rust binary that runs as a long-lived HTTP server (or an AWS Lambda function).
+Validate identity (ID) tokens from third-party OpenID Connect (OIDC) providers such as Google and Apple, and exchange them for your own access and refresh tokens. A single Rust binary that runs as a long-lived HTTP server or an AWS Lambda function.
 
 ## Image
 
-Multi-arch (`linux/amd64`, `linux/arm64`), published to both registries:
+Multi-architecture (`linux/amd64`, `linux/arm64`), published to two registries:
 
-- Docker Hub — `antstanley80/oidc-exchange`
-- GHCR — `ghcr.io/antstanley/oidc-exchange`
+- Docker Hub: `antstanley80/oidc-exchange`
+- GitHub Container Registry (GHCR): `ghcr.io/antstanley/oidc-exchange`
 
 Tags: `latest`, `X.Y.Z`, `X.Y`, `X`.
 
-The GHCR multi-arch tag has build provenance for its immutable final manifest digest (in addition to each platform digest). Verify the final GHCR manifest before running it:
+The GHCR multi-architecture tag includes build provenance for its final manifest digest as well as each platform image. Verify the manifest before pulling it:
 
 ```bash
 gh attestation verify oci://ghcr.io/antstanley/oidc-exchange:latest \
@@ -20,7 +20,7 @@ gh attestation verify oci://ghcr.io/antstanley/oidc-exchange:latest \
 docker pull ghcr.io/antstanley/oidc-exchange:latest
 ```
 
-This is GitHub build provenance, not a registry signature. The release is also copied to Docker Hub, but the workflow does not attach or promise a Docker Hub-verifiable attestation; use GHCR for this verification path.
+This checks GitHub build provenance, not a registry signature. Releases are also copied to Docker Hub, but without this attestation. Use GHCR if you want to verify provenance.
 
 ## Run
 
@@ -33,14 +33,18 @@ docker run -p 8080:8080 \
   -v "$(pwd)/config:/app/config:ro" \
   -v oidc-exchange-data:/app/data \
   -e GOOGLE_CLIENT_ID -e GOOGLE_CLIENT_SECRET \
-  antstanley80/oidc-exchange:latest
+  ghcr.io/antstanley/oidc-exchange:latest
 ```
 
-The server listens on the port from your config (default `8080`) and exposes `/token`, `/revoke`, `/keys`, `/.well-known/openid-configuration`, and `/health`.
+The server listens on the configured port (default `8080`) and serves `/token`, `/revoke`, `/keys`, `/.well-known/openid-configuration`, and `/health`, plus `/nonce` and OAuth 2.1 routes when enabled.
 
 ## Configure
 
-The image ships no configuration. Mount a config directory containing `default.toml` (as above; the server reads `config/default.toml`, and `config/$OIDC_EXCHANGE_ENV.toml` when set, relative to `/app`) and/or override values with environment variables (`OIDC_EXCHANGE__{section}__{key}`); `${VAR}` placeholders in the TOML resolve from the environment. Minimal example:
+The image ships no configuration file. Mount a `config/` directory containing `default.toml` (the server reads `config/default.toml` and optional `config/$OIDC_EXCHANGE_ENV.toml` relative to `/app`). You can also override settings with `OIDC_EXCHANGE__{section}__{key}` environment variables. `${VAR}` placeholders resolve from the environment at startup.
+
+Both `repository.adapter` and `key_manager.adapter` are required and have no default. Behind a reverse proxy, set `server.trusted_proxies` and `server.trusted_proxy_hops` so clients do not share the proxy's rate-limit budget.
+
+Minimal example:
 
 ```toml
 # config/default.toml
@@ -49,14 +53,17 @@ host = "0.0.0.0"
 port = 8080
 issuer = "https://auth.example.com"
 
-# Where users and sessions are stored: a SQLite file on the data volume.
+[token]
+audience = "https://api.example.com"
+
+# Store users and sessions in a SQLite file on the data volume.
 [repository]
 adapter = "sqlite"
 
 [repository.sqlite]
 path = "/app/data/oidc-exchange.db"
 
-# The key that signs access tokens.
+# Local P-384 key used to sign access tokens.
 [key_manager]
 adapter = "local"
 
@@ -70,17 +77,20 @@ adapter = "oidc"
 issuer = "https://accounts.google.com"
 client_id = "${GOOGLE_CLIENT_ID}"
 client_secret = "${GOOGLE_CLIENT_SECRET}"
-# Origins Google's discovery document may name beyond the issuer's origin:
+# Extra origins Google's discovery document may name beyond accounts.google.com:
 endpoint_origins = ["https://oauth2.googleapis.com", "https://www.googleapis.com"]
 ```
 
-`endpoint_origins` pins which origins a provider's discovery document is allowed to name; each entry must be a bare `https://host[:port]`, and an unpinned origin logs a warning when discovered.
+`endpoint_origins` lists extra origins a provider's discovery document may name (each a bare `https://host[:port]`). An unlisted origin logs a warning when discovered.
 
-See the [full configuration guide](https://github.com/antstanley/oidc-exchange#configuration) and the [deployment guides](https://github.com/antstanley/oidc-exchange/tree/main/examples) (ECS Fargate, container, Linux with SQLite or PostgreSQL, …).
+Validate your configuration before starting the container with `oidc-exchange config check --dir /app/config`.
+
+See the [full configuration guide](https://oidc-exchange.iamstan.dev/guides/configuration/) and the [deployment guides](https://oidc-exchange.iamstan.dev/deployment/overview/).
 
 ## Links
 
-- [Repository & full docs](https://github.com/antstanley/oidc-exchange)
-- [Why oidc-exchange?](https://github.com/antstanley/oidc-exchange#why-oidc-exchange)
+- [Documentation](https://oidc-exchange.iamstan.dev/)
+- [GitHub repository](https://github.com/antstanley/oidc-exchange)
+- [Why oidc-exchange?](https://oidc-exchange.iamstan.dev/getting-started/why-oidc-exchange/)
 
-Images are built multi-arch on native runners and published from CI. MIT licensed.
+Images are built multi-architecture on native runners and published from CI. MIT licensed.

@@ -52,7 +52,7 @@ When `oauth21.enabled = true`, an `authorization_code` request **without** `prov
 
 ```json
 {
-  "access_token": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsImtpZCI6ImtleS0xIn0...",
+  "access_token": "eyJhbGciOiJFUzM4NCIsInR5cCI6IkpXVCIsImtpZCI6ImtleS0xIn0...",
   "refresh_token": "dGhpcyBpcyBhIHJlZnJlc2ggdG9rZW4...",
   "token_type": "Bearer",
   "expires_in": 900
@@ -87,7 +87,7 @@ grant_type=refresh_token
 
 ```json
 {
-  "access_token": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsImtpZCI6ImtleS0xIn0...",
+  "access_token": "eyJhbGciOiJFUzM4NCIsInR5cCI6IkpXVCIsImtpZCI6ImtleS0xIn0...",
   "refresh_token": "bmV3LXJvdGF0ZWQtcmVmcmVzaC10b2tlbg...",
   "token_type": "Bearer",
   "expires_in": 900
@@ -133,7 +133,7 @@ grant_type=authorization_code
 
 ```json
 {
-  "access_token": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsImtpZCI6ImtleS0xIn0...",
+  "access_token": "eyJhbGciOiJFUzM4NCIsInR5cCI6IkpXVCIsImtpZCI6ImtleS0xIn0...",
   "refresh_token": "dGhpcyBpcyBhIHJlZnJlc2ggdG9rZW4...",
   "token_type": "Bearer",
   "expires_in": 900,
@@ -204,6 +204,8 @@ token=dGhpcyBpcyBhIHJlZnJlc2ggdG9rZW4...
 
 **Response (200 OK):** Empty body.
 
+A missing or empty `token`, or a body that cannot be parsed as `application/x-www-form-urlencoded`, returns `400 invalid_request` as JSON. A body larger than `server.max_request_body_bytes` returns `413`.
+
 Your app may refresh the session while it signs out. If the refresh token you send could still be used when the request arrived, a `200` means that the whole session has ended, including any newer refresh token. That includes a token that was replaced within `token.refresh_rotation_grace` (10 seconds by default). A token that was replaced longer ago revokes nothing, so always send the newest one you have. Access tokens that were already issued stay valid until they expire.
 
 ### GET /keys
@@ -247,11 +249,11 @@ Returns the standard OpenID Connect discovery document.
 }
 ```
 
-The `id_token_signing_alg_values_supported` field lists the algorithm for every key published at `/keys`, with the active signing key's algorithm first.
+The `id_token_signing_alg_values_supported` field lists the algorithm for every key published at `/keys`, with the active signing key's algorithm first. When `[grants] id_token = true`, `grant_types_supported` also includes `"id_token"`.
 
 ### GET /health
 
-The endpoint returns `200 OK` if the service is running. It does not require authentication.
+Returns `200 OK` with `{"status": "ok"}` when the service is running. If the mandatory audit sink fails repeatedly (three consecutive failures), it returns `503 Service Unavailable` with `{"status": "degraded", "reason": "audit_sink_failure"}`. This endpoint does not require authentication.
 
 ### GET /.well-known/oauth-authorization-server
 
@@ -353,7 +355,7 @@ Failures after the `state` check consume the transaction and redirect to the cli
 
 ## Internal endpoints
 
-Internal endpoints provide user CRUD, session listing and revocation, and claims management. They are served on a dedicated admin listener (default `127.0.0.1:8081`), and are mounted only when `server.role` is `admin` or `all` and `internal_api.enabled = true`; with either condition unmet, no `/internal/*` routes exist. All internal routes require authentication.
+Internal endpoints manage users, sessions, claims, service statistics, and OAuth 2.1 consent decisions. They are served on a dedicated admin listener (default `127.0.0.1:8081`) and are mounted only when `server.role` is `admin` or `all` and `internal_api.enabled = true`. If either condition is not met, no `/internal/*` routes exist. All internal routes require operator authentication.
 
 ### Authentication
 
@@ -381,7 +383,7 @@ shared_secret = "${INTERNAL_API_SECRET}"
 | GET | `/internal/stats` | Aggregate user and session counts |
 | POST | `/internal/stats/recount` | One step of the running recount of the user counts (DynamoDB), or with `?start=true` start one if none is running; returns `{ "state", "examined", "counted" }` (400 for an invalid `start`) |
 | POST | `/internal/sessions/cleanup` | Sweep expired sessions; returns `{ "deleted": <count> }` |
-| GET | `/internal/users` | List users (query: `cursor`, `limit`) |
+| GET | `/internal/users` | List users (query: `cursor`, `limit`; default limit 50, max 200; `offset` is not supported) |
 | POST | `/internal/users` | Create a user |
 | GET | `/internal/users/{id}` | Get a user by ID |
 | PATCH | `/internal/users/{id}` | Update a user |
@@ -657,11 +659,11 @@ Create a user. The service generates the user ID with a `usr_` prefix and a Univ
 
 ### GET /internal/users/{id}
 
-Returns the full user object including metadata and claims.
+Returns the full user object including metadata and claims. An unknown user returns `404 not_found` with a fixed description (`the requested resource was not found`) that does not repeat the user ID.
 
 ### PATCH /internal/users/{id}
 
-Update user fields. Only provided fields are modified.
+Update user fields (`email`, `display_name`, `status`, `metadata`, or `claims`). Only provided fields are modified.
 
 **Request:**
 
@@ -671,6 +673,9 @@ Update user fields. Only provided fields are modified.
   "status": "suspended",
   "metadata": {
     "role": "admin"
+  },
+  "claims": {
+    "tier": "enterprise"
   }
 }
 ```
@@ -728,6 +733,7 @@ system relies on the webhook, tell it about the deletion yourself.
 
 When issuing an access token, the service combines `[token.custom_claims]` with the user's claims. User claims override configuration claims with the same key.
 
+- **GET** `/internal/users/{id}/claims` reads a user's per-user claims.
 - **PUT** `/internal/users/{id}/claims` replaces the entire claims map.
 - **PATCH** `/internal/users/{id}/claims` merges new claims into existing ones.
 - **DELETE** `/internal/users/{id}/claims` clears all per-user claims.
@@ -757,18 +763,21 @@ All error responses follow the OAuth 2.0 error format (RFC 6749 Section 5.2):
 | Error | HTTP Status | Cause |
 |---|---|---|
 | `invalid_grant` | 400 | Expired or invalid authorization code or refresh token |
-| `invalid_request` | 400 | Missing required parameter or unknown provider |
+| `invalid_request` | 400 | Missing or invalid parameter, unknown provider, malformed JSON or form body, wrong `Content-Type`, non-UTF-8 path parameter, or unreadable query string |
 | `invalid_client` | 400 | OAuth 2.1: unknown or missing `client_id` at `/authorize`, or any CIMD fetch, validation, or `redirect_uri` failure |
 | `invalid_target` | 400 | `resource` sent on a first-party exchange grant, an OAuth 2.1 `resource` that is not a configured resource URI, or on refresh a `resource` that does not match the session's audience (or whose resource profile was removed) |
 | `invalid_scope` | 400 | `scope` on refresh is malformed or exceeds the session's granted scopes |
 | `unsupported_grant_type` | 400 | Unknown or empty `grant_type`, or an `id_token` field when the direct grant is disabled |
 | `invalid_token` | 401 | Malformed or expired token |
-| `unauthorized` | 401 | Missing or invalid authentication |
-| `access_denied` | 403 | Registration denied (domain not allowed, existing_users_only mode, user suspended, or user deleted during the sign-in) |
-| `conflict` | 409 | Internal API: another request changed the same user, session or code at the same moment, and nothing changed; send the request again |
+| `unauthorized` | 401 | Missing or invalid operator authentication |
+| `access_denied` | 403 | Registration denied (domain not allowed, `existing_users_only` mode, user suspended, or user deleted during sign-in) |
+| `not_found` | 404 | Unknown user, session, or pending OAuth transaction |
+| `conflict` | 409 | Internal API: another request changed the same user, session, code, or recount at the same moment, and nothing changed; send the request again |
 | `slow_down` | 429 | Rate limit exceeded; retry after the delay in the `Retry-After` header |
-| `server_error` | 500/502/503/504 | Internal failure, provider error, or provider timeout. `503` from `/revoke` means the token could not be revoked, because the storage failed or the session kept changing; send the request again. Any public route answers `503` while the service is overloaded |
+| `server_error` | 500/502/503/504 | Internal failure, provider error, or provider timeout. `503` from `/revoke` means the token could not be revoked because storage failed or the session kept changing; send the request again. Any public route answers `503` while the service is overloaded |
 
-For `server_error` responses, the service logs details internally and returns a generic message to the client.
+For `server_error` responses, the service logs details internally and returns a generic message to the client. Malformed JSON bodies on internal endpoints, unreadable form bodies on `/token` and `/revoke`, and invalid paths or queries all return JSON `400 invalid_request` with fixed descriptions rather than echoing caller input.
+
+Two middleware rejections return plain text rather than JSON: `413 Payload Too Large` when a request body exceeds `server.max_request_body_bytes` (including on `/token` and `/revoke`), and `408 Request Timeout` when a request exceeds `server.request_timeout`.
 
 `invalid_client` is `400` rather than RFC 6749's `401` because every OAuth 2.1 client is public, so there is no client authentication to challenge. Errors that `/authorize`, `/callback`, and `/deny` deliver to an OAuth 2.1 client by redirect are query parameters on the client's `redirect_uri` (`error`, optional `state`, and `iss`), not JSON bodies.

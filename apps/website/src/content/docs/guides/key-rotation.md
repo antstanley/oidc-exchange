@@ -18,7 +18,7 @@ If you suspect a key has been leaked or compromised, skip the gradual rollout an
 
 In December 2026, the NSA [advised organizations to begin moving to post-quantum cryptography](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF) and recommended RSA-3072 or P-384 as the minimum standard for traditional (non-post-quantum) keys. Some cryptographers [interpret this guidance as a warning](https://words.filippo.io/nsa-advisory/) that 256-bit curves such as Ed25519 and P-256 may be weaker than previously assumed, although no attack has been published.
 
-At startup, `oidc-exchange` logs a warning for every published key that uses `EdDSA` (Ed25519) or `ES256` (P-256). Moving to P-384 (`ES384`) is a practical interim step while post-quantum signing standards mature—P-384 itself is not post-quantum.
+At startup, `oidc-exchange` logs a warning for every published key that uses `EdDSA` (Ed25519) or `ES256` (P-256). Moving to P-384 (`ES384`) is a practical interim step while post-quantum signing standards mature. P-384 itself is not post-quantum.
 
 ## Before you start
 
@@ -39,7 +39,7 @@ openssl pkey -in keys/new.pem -pubout -out keys/new.pub.pem
 
 Keep `-pkeyopt ec_param_enc:named_curve`. On macOS, the built-in `openssl` otherwise writes the key in a format `oidc-exchange` cannot read.
 
-Export the public key from your current signing key as well—you will need this file in Step 3:
+Export the public key from your current signing key as well. You will need this file in Step 3:
 
 ```bash
 openssl pkey -in keys/old.pem -pubout -out keys/old.pub.pem
@@ -61,7 +61,7 @@ Run the same `get-public-key` command with your old key's ARN and save the outpu
 
 Before moving to Step 3, update your service's IAM role so it has `kms:Sign` and `kms:GetPublicKey` permissions on the **new** key's ARN. Keep both permissions on the **old** key's ARN until Step 3 is deployed everywhere.
 
-> **Note:** `oidc-exchange` does not contact AWS KMS at startup—it only calls KMS the first time it signs a token or serves `/keys`. If a permission is missing, the ARN is wrong, or `algorithm` does not match the key, the service will still start normally and fail when token requests arrive.
+> **Note:** `oidc-exchange` does not contact AWS KMS at startup. It only calls KMS the first time it signs a token or serves `/keys`. If a permission is missing, the ARN is wrong, or `algorithm` does not match the key, the service still starts normally and fails when token requests arrive.
 
 ## Step 2: Publish the new public key
 
@@ -151,7 +151,7 @@ printf '%s' "$ACCESS_TOKEN" \
   | jq -rR 'split(".")[0] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson | "\(.kid) \(.alg)"'
 ```
 
-This should print the new `kid` and algorithm—for example, `key-2 ES384`. If sign-in fails instead, check the service logs for a KMS error and verify the key ARN, IAM permissions, and `algorithm`.
+This should print the new `kid` and algorithm, such as `key-2 ES384`. If sign-in fails instead, check the service logs for a KMS error and verify the key ARN, IAM permissions, and `algorithm`.
 
 ## Step 4: Retire the old key
 
@@ -168,6 +168,6 @@ If you suspect a signing key has been leaked or compromised, cut it off immediat
 
 1. Do **not** list the compromised key under `verification_keys`.
 2. Configure only the new signing key with a new `kid`, and deploy to every instance.
-3. Restart your apps and APIs—or clear their `/keys` caches—so they stop accepting the old key immediately rather than waiting for their caches to expire.
+3. Restart your apps and APIs, or clear their `/keys` caches, so they stop accepting the old key immediately rather than waiting for their caches to expire.
 
 As soon as apps and APIs reload `/keys`, access tokens signed by the compromised key stop working. Signed-in users recover automatically the next time their client uses a refresh token to get a new access token.

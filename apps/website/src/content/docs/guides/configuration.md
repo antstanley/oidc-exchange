@@ -227,14 +227,17 @@ secret = "${SYNC_WEBHOOK_SECRET}"      # HMAC-SHA256 signing secret
 timeout = "5s"
 retries = 2
 
-# ─── Telemetry (OpenTelemetry) ────────────────────────────────────
+# ─── Telemetry (logging and exporters) ────────────────────────────
+# Structured JSON logs always go to stdout. "otlp", "xray", and "prometheus"
+# are accepted in config as placeholders, but currently log a warning and fall
+# back to stdout JSON logs.
 [telemetry]
-enabled = true
-exporter = "otlp"                      # "otlp", "stdout", "xray", "prometheus", or "none"
-endpoint = "http://localhost:4317"     # OTLP collector endpoint
-service_name = "oidc-exchange"
-sample_rate = 1.0                      # 0.0 to 1.0
-protocol = "grpc"                      # "grpc" or "http"
+enabled = false
+exporter = "stdout"                    # "stdout", "none", "otlp", "xray", or "prometheus"
+# endpoint = "https://otel.example.com:4317"  # HTTPS collector endpoint (for future OTLP export)
+# service_name = "oidc-exchange"
+# sample_rate = 1.0                    # 0.0 to 1.0
+# protocol = "grpc"                    # "grpc" or "http"
 
 # ─── Internal admin API ───────────────────────────────────────────
 [internal_api]
@@ -373,7 +376,13 @@ client_secret = "${GOOGLE_CLIENT_SECRET}"
 
 At startup, if `GOOGLE_CLIENT_ID` is set to `123456.apps.googleusercontent.com`, the config value becomes that string. If the environment variable is not set, the service fails to start with a configuration error.
 
-Use `oidc-exchange config check path/to/config.toml` to run the same side-effect-free resolver used at startup. In this single-path form it merges the file with committed defaults but intentionally ignores environment variables and overlays, so pass a fully materialized deployment file. To check how the server would load configuration with the environment applied, use `oidc-exchange config check --dir <config-dir>` (the `default.toml` / `$OIDC_EXCHANGE_ENV.toml` layering plus `OIDC_EXCHANGE__*` overrides) or `oidc-exchange config check --file <path>` (a single file plus `OIDC_EXCHANGE__*` overrides, as used by the language bindings). It reports missing deployment inputs (such as unresolved placeholders) separately from invalid value domains, and redacts secrets in its rendered output.
+Validate your configuration before starting the service with `oidc-exchange config check`. It runs the same parser and validator as startup without opening databases or making network calls, and it redacts secrets in its output. It reports missing inputs (such as unresolved `${VAR}` placeholders) separately from invalid values.
+
+Choose one of three forms:
+
+- `oidc-exchange config check path/to/config.toml` merges that single file onto the built-in defaults and ignores environment variables and overlays. Pass a complete deployment file.
+- `oidc-exchange config check --dir <config-dir>` loads `default.toml`, the optional `{OIDC_EXCHANGE_ENV}.toml` overlay, and `OIDC_EXCHANGE__*` environment overrides, just like the server.
+- `oidc-exchange config check --file <path>` loads one file plus `OIDC_EXCHANGE__*` environment overrides, just like the Node.js, Lambda, and Python bindings.
 
 ## Duration limits
 
@@ -404,20 +413,25 @@ Durations are written as `<integer><s|m|h|d>`. Every duration setting is capped 
 | `server.request_timeout` / `max_request_body_bytes` | `30s` / `2097152` (2 MiB) |
 | `session_repository.cleanup_interval` | `1h` |
 | `key_manager.adapter`, `repository.adapter` | none (set the ones your role needs) |
+| `repository.postgres.max_connections` / `run_migrations` | `5` / `true` |
 | `session_repository.adapter` | none (sessions use the `repository.adapter` store) |
+| `session_repository.valkey.key_prefix` | `"oidc:"` |
+| `session_repository.lmdb.max_size_mb` | `256` |
 | `telemetry.enabled` | `false` |
 | `telemetry.exporter` | `none` |
-| `telemetry.sample_rate` | `1.0` |
+| `telemetry.sample_rate` | unset (`1.0` when configured) |
 | `audit.adapter` | `stdout` |
 | `audit.durability` | `observe` |
 | `audit.emit_threshold` | `info` |
 | `rate_limit.enabled` / `store` / `window` | `true` / `in_process` / `1m` |
 | `rate_limit.per_ip` / `per_ip_failures` / `per_subject` / `per_provider` | `60` / `10` / `10` / `600` |
+| `rate_limit.max_concurrent_requests` / `max_entries` | `256` / `10000` |
 | `server.trusted_proxies` / `trusted_proxy_hops` | `[]` / `1` |
 | `session.location.*_header` / `trust_headers_from_any_peer` | `""` / `false` |
 | `audit.blocking_threshold` | `warning` |
 | `providers.<name>.endpoint_origins` | none; the provider is pinned to its issuer's origin (plus the origins of explicitly configured endpoints) |
 | `user_sync.enabled` | `false` |
+| `user_sync.webhook.timeout` / `retries` | `5s` / `2` |
 | `internal_api.enabled` | `false` |
 | `internal_api.host` / `.port` | `127.0.0.1:8081` |
 | `internal_api.auth_methods` | none (empty; must be set explicitly when the internal API is served, or startup fails) |
@@ -429,29 +443,18 @@ Durations are written as `<integer><s|m|h|d>`. Every duration setting is capped 
 | `internal_api.auth_lockout` | `"5m"` |
 | `internal_api.stats_cache_ttl` | `"60s"` |
 
-## Upgrading: `server.role` now defaults to `exchange`
+## Upgrading: `server.role` defaults to `exchange`
 
-Earlier releases defaulted `server.role` to `all`: a deployment that only set
-`internal_api.enabled = true` got the internal admin API served on the same
-process as the public `/token` endpoint without ever naming that decision. The
-default is now `exchange`, which serves only the public exchange plane;
-admin reachability must be a deliberate deployment decision, visible in
-configuration.
+Releases before 0.3.0 defaulted `server.role` to `all`, which mounted the internal admin API on the same process as `/token` whenever `internal_api.enabled = true` was set. The default is now `exchange`, which serves only the public token endpoints. Exposing the admin API requires an explicit choice in configuration.
 
-If an installation relied on the implicit `all`, set the role explicitly when
-upgrading:
+If your deployment needs both public and internal endpoints on one process, set `role = "all"`:
 
 ```toml
 [server]
-role = "all"     # public exchange plane + internal admin API on this process
+role = "all"     # public endpoints + internal admin API on this process
 ```
 
-Prefer splitting the planes when you do: keep `role = "exchange"` (or omit the
-key) on internet-facing processes, and run a separate process with
-`role = "admin"` and `internal_api.enabled = true` for the admin API, reachable
-only from your operator network. An `exchange`-role process never mounts
-`/internal/*`, so a forgotten `internal_api.enabled = true` there fails closed
-instead of publishing the privilege-assignment primitive.
+Splitting the roles is safer: keep `role = "exchange"` (or omit `role`) on internet-facing instances, and run a separate process with `role = "admin"` and `internal_api.enabled = true` on your private network. An `exchange` process never mounts `/internal/*`, even if `internal_api.enabled = true` is left in its config file.
 
 ## OAuth 2.1 resource profiles
 
@@ -595,13 +598,13 @@ blocked_hosts = ["admin.example.com"]
 Host patterns are ASCII DNS names with no scheme, path, query, userinfo, IP literal, or
 whitespace, at most 256 bytes. They are lowercased and a trailing `.` is dropped at load:
 
-- **Exact host** — `claude.ai`. In `allowed_hosts` it admits port `443` only; in
+- **Exact host:** `claude.ai`. In `allowed_hosts` it admits port `443` only; in
   `blocked_hosts` it blocks the host on every port.
-- **Wildcard** — `*.example.com` matches any subdomain (`app.example.com`,
+- **Wildcard:** `*.example.com` matches any subdomain (`app.example.com`,
   `a.b.example.com`) but never `example.com` itself. At least two labels must follow `*.`
   (`*.com` is rejected), and a wildcard cannot carry a port. Port handling is the same as an
   exact host.
-- **Host and port** — `staging.example.com:8443` matches that host on that port only;
+- **Host and port:** `staging.example.com:8443` matches that host on that port only;
   `claude.ai:443` matches port `443` only.
 
 A typical policy allows a domain and carves out a sensitive host beneath it: allow

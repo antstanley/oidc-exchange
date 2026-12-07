@@ -180,9 +180,11 @@ sequenceDiagram
 
 The client signs in with the identity provider and sends the authorization code to oidc-exchange. Direct ID-token exchange is optional and requires a nonce from `POST /nonce`. The service validates the identity, finds or creates the user, and issues its own access and refresh tokens. Your API checks access tokens locally using public keys cached from oidc-exchange's JWKS endpoint.
 
+If you also serve downstream APIs such as a remote Model Context Protocol (MCP) server, you can turn on OAuth 2.1 mode to issue scoped, audience-bound tokens to public clients while your app renders the consent screen.
+
 **Pros:**
 
-- You configure access and refresh token lifetimes and can revoke refresh token sessions.
+- You configure access and refresh token lifetimes, rotate signing keys without downtime, and revoke individual or all user sessions.
 - You can include application roles, permissions, and metadata in access tokens.
 - Your API validates one token format across identity providers.
 - Local token validation does not require a request to an identity provider or hosted authentication service.
@@ -193,8 +195,8 @@ The client signs in with the identity provider and sends the authorization code 
 **Cons:**
 
 - You must deploy, monitor, and maintain the service.
-- The service does not provide OAuth 2.0 client credentials, scopes, consent screens, or organization management.
-- Your client must implement the identity provider's sign-in redirect flow.
+- The service does not provide the OAuth 2.0 `client_credentials` grant, hosted login or consent screens, Dynamic Client Registration, or organization management.
+- For first-party sign-in, your client implements the identity provider's sign-in redirect flow.
 
 ## Summary
 
@@ -211,6 +213,6 @@ The client signs in with the identity provider and sends the authorization code 
 oidc-exchange is not a general-purpose authorization server. Choose a different tool if you need:
 
 - **Password authentication:** oidc-exchange delegates sign-in to identity providers.
-- **A full OAuth 2.0 authorization server:** Issuing tokens to third-party clients with scopes and consent requires a full authorization server.
+- **A full OAuth 2.0 authorization server:** oidc-exchange includes an opt-in OAuth 2.1 mode for public Proof Key for Code Exchange (PKCE) clients, with scopes and resource audiences, where your own app renders the consent screen. Choose a full authorization server if you need hosted consent pages, confidential third-party clients, `client_credentials`, or Dynamic Client Registration (RFC 7591).
 - **Organization management:** Applications that serve multiple organizations may need role-based access control (RBAC) or System for Cross-domain Identity Management (SCIM) for user provisioning.
 - **Authentication between services:** Mutual Transport Layer Security (mTLS) or a workload identity system addresses this need.

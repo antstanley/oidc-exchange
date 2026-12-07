@@ -171,22 +171,21 @@ server {
 
 ## Trusted forwarding
 
-The `trusted_proxies` CIDRs must contain the address nginx uses to connect to the service. Enabled rate limiting with an empty trusted-proxy list emits a startup warning: that topology is safe for direct clients, but behind nginx it collapses every client into nginx's address budget. Health, discovery, and JWKS requests are excluded from authentication throttles; `/token` and `/revoke` retain both public and security budgets.
-Only then does oidc-exchange accept `X-Forwarded-For`; it counts `trusted_proxy_hops` from the
-right. Do not append an inbound client-supplied chain or rely on `X-Real-IP`: the service does
-not use `X-Real-IP`, and a direct/untrusted forwarding header remains client-asserted rather
-than a rate-limit key. Add one trusted hop and proxy CIDR for each proxy that appends a value.
+Add the address nginx uses to connect to oidc-exchange to `server.trusted_proxies`. If `trusted_proxies` is empty while rate limiting is enabled, the service logs a startup warning. Direct clients still work, but behind nginx every user would share nginx's address and rate-limit budget.
+
+When a request arrives from a trusted proxy, oidc-exchange reads `X-Forwarded-For` and picks the address `trusted_proxy_hops` entries from the right. Do not rely on `X-Real-IP` (the service ignores it), and have nginx overwrite `X-Forwarded-For` with `$remote_addr` instead of appending to a client-supplied header. Add one trusted hop and proxy CIDR for each extra proxy in the chain.
+
+`/health`, discovery, and `/keys` have no per-address rate limits. `/token`, `/revoke`, and (when enabled) `/nonce`, `/authorize`, and `/callback` use both the request and failed-authentication budgets.
 
 ## Log management
 
-With `audit.adapter = "stdout"`, oidc-exchange writes structured audit JSON to stdout.
-Systemd captures it in the journal; `telemetry.exporter = "stdout"` also writes tracing JSON:
+With `audit.adapter = "stdout"`, oidc-exchange writes structured audit JSON to stdout. Systemd captures both audit events and service logs in the journal:
 
 ```bash
 journalctl -u oidc-exchange -f
 ```
 
-Export journal entries to your central logging service. To send traces to an OpenTelemetry collector, set `exporter = "otlp"` to use the OpenTelemetry Protocol (OTLP).
+Forward journal entries to your central logging service. Structured JSON logs go to stdout by default (`telemetry.exporter = "stdout"` or `"none"`). The `otlp`, `xray`, and `prometheus` exporter values are accepted in configuration as placeholders, but currently fall back to stdout JSON logs with a warning.
 
 ## Specialized guides
 

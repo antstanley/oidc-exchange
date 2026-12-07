@@ -4,7 +4,7 @@
 
 ### Prerequisites
 
-- **Rust** — stable toolchain, 1.75 or later. Install via [rustup](https://rustup.rs/).
+- **Rust** — recent stable toolchain (CI uses `stable`; the Docker image builds with `rust:1.100`). Install via [rustup](https://rustup.rs/).
 - **cargo-nextest** — test runner. Install with `cargo install cargo-nextest`.
 - **cargo-lambda** — required only for building Lambda binaries. Install with `cargo install cargo-lambda`.
 - **Docker** — required for the AWS integration tests, which run against the [floci](https://hub.docker.com/r/floci/floci) emulator.
@@ -220,7 +220,7 @@ cargo nextest run -p oidc-exchange-adapters -- --ignored
 
 The codebase uses the hexagonal architecture to make testing straightforward:
 
-- **`crates/test-utils/`** — provides mock implementations of all port traits (`MockRepository`, `MockKeyManager`, `MockAuditLog`, `MockIdentityProvider`, `MockUserSync`). These are in-memory implementations used by core service tests and server E2E tests.
+- **`crates/test-utils/`** — provides mock implementations of port traits (`MockRepository`, `MockKeyManager`, `MockAuditLog`, `MockRateLimiter`, `MockIdentityProvider`, `MockUserSync`). These are in-memory implementations used by core service tests and server E2E tests.
 - **Core tests** (`crates/core/tests/`) — test business logic in isolation using mocks. No network, no filesystem.
 - **Adapter tests** (`crates/adapters/tests/`) — test infrastructure integrations. HTTP-based adapters use [wiremock](https://crates.io/crates/wiremock) for deterministic HTTP mocking. DynamoDB and KMS tests require floci.
 - **Server E2E tests** (`crates/server/tests/`) — spin up a full axum router with mock adapters and issue real HTTP requests.
@@ -250,12 +250,13 @@ CI verifies the lockfile upstream, and `pnpm test:supply-chain` checks that ever
 | Crate | Package name | Purpose |
 |-------|-------------|---------|
 | `crates/core` | `oidc-exchange-core` | Domain types, port traits, service logic. Zero infrastructure dependencies. |
-| `crates/adapters` | `oidc-exchange-adapters` | Implementations of port traits for DynamoDB, KMS, CloudTrail, OIDC, webhooks. |
+| `crates/adapters` | `oidc-exchange-adapters` | Implementations of port traits for DynamoDB, PostgreSQL, SQLite, Valkey, LMDB, local keys, AWS KMS, SQS, standard OIDC, CIMD, admin rate limiting, and webhooks. |
 | `crates/providers` | `oidc-exchange-providers` | Non-standard identity provider modules (Apple). |
 | `crates/server` | `oidc-exchange` | HTTP layer (axum), middleware, telemetry, bootstrap, and the binary entrypoint. |
 | `crates/ffi` | `oidc-exchange-ffi` | FFI wrapper for language bindings. Wraps AppService + Axum router. |
-| `crates/test-utils` | `oidc-exchange-test-utils` | Mock implementations of all ports. Dev-dependency only. |
+| `crates/test-utils` | `oidc-exchange-test-utils` | Mock implementations of port traits. Dev-dependency only. |
 | `bindings/nodejs` | `@oidc-exchange/node` | Node.js bindings via napi-rs. |
+| `bindings/lambda` | `@oidc-exchange/lambda` | AWS Lambda event adapter wrapping `@oidc-exchange/node`. |
 | `bindings/python` | `oidc-exchange` (PyPI) | Python bindings via PyO3/maturin. |
 
 ### Dependency rules
