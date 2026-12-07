@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::ApiError;
-use crate::extract::JsonBody;
+use crate::extract::{JsonBody, PathParams, QueryParams};
 use crate::middleware::cache_control::no_store_layer;
 use crate::middleware::internal_auth::internal_auth_layer;
 use crate::state::AppState;
@@ -94,7 +94,7 @@ pub fn router(state: AppState) -> Router<AppState> {
 /// expired, or in any other state.
 pub async fn get_oauth_transaction(
     State(state): State<AppState>,
-    Path(tx_id): Path<String>,
+    PathParams(tx_id): PathParams<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let details = state.service.oauth_get_transaction(&tx_id).await?;
     Ok(Json(details))
@@ -109,7 +109,7 @@ pub async fn get_oauth_transaction(
 pub async fn approve_oauth_transaction(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
-    Path(tx_id): Path<String>,
+    PathParams(tx_id): PathParams<String>,
     JsonBody(request): JsonBody<OAuthApproveRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let response = state
@@ -128,7 +128,7 @@ pub async fn approve_oauth_transaction(
 pub async fn deny_oauth_transaction(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
-    Path(tx_id): Path<String>,
+    PathParams(tx_id): PathParams<String>,
     JsonBody(request): JsonBody<OAuthDenyRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let response = state
@@ -209,7 +209,7 @@ pub struct ListUsersQuery {
 
 pub async fn list_users(
     State(state): State<AppState>,
-    axum::extract::Query(query): axum::extract::Query<ListUsersQuery>,
+    QueryParams(query): QueryParams<ListUsersQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     // Negative space: an explicit `offset` (even `offset=0`) is refused with
     // the migration message instead of being honoured or dropped.
@@ -237,18 +237,15 @@ pub async fn list_users(
 /// id.
 pub async fn list_user_sessions(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     match state.service.admin_list_user_sessions(&id).await? {
         Some(sessions) => Ok(Json(serde_json::json!({ "sessions": sessions })).into_response()),
-        None => Ok((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "error": "not_found",
-                "error_description": format!("user not found: {}", id),
-            })),
-        )
-            .into_response()),
+        // The id stays in the server-side log: the body carries the fixed
+        // `not_found` description, never the caller's path parameter.
+        None => Err(ApiError::from(Error::NotFound {
+            detail: format!("user not found: {id}"),
+        })),
     }
 }
 
@@ -266,7 +263,7 @@ pub struct SessionsRevokedResponse {
 pub async fn revoke_user_session(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
-    Path((id, session_id)): Path<(String, String)>,
+    PathParams((id, session_id)): PathParams<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
     state
         .service
@@ -298,7 +295,7 @@ const INVALID_SESSION_KIND_REASON: &str = "session_kind must be one of: first_pa
 pub async fn revoke_user_sessions(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
     query: std::result::Result<
         axum::extract::Query<RevokeUserSessionsQuery>,
         axum::extract::rejection::QueryRejection,
@@ -331,7 +328,7 @@ pub async fn revoke_user_sessions(
 pub async fn narrow_user_session_scopes(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
-    Path((id, session_id)): Path<(String, String)>,
+    PathParams((id, session_id)): PathParams<(String, String)>,
     JsonBody(request): JsonBody<NarrowSessionScopesRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let summary = state
@@ -359,26 +356,23 @@ pub async fn create_user(
 
 pub async fn get_user(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = state.service.admin_get_user(&id).await?;
     match user {
         Some(u) => Ok(Json(serde_json::to_value(u).unwrap()).into_response()),
-        None => Ok((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "error": "not_found",
-                "error_description": format!("user not found: {}", id),
-            })),
-        )
-            .into_response()),
+        // The id stays in the server-side log: the body carries the fixed
+        // `not_found` description, never the caller's path parameter.
+        None => Err(ApiError::from(Error::NotFound {
+            detail: format!("user not found: {id}"),
+        })),
     }
 }
 
 pub async fn update_user(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
     JsonBody(patch): JsonBody<UserPatch>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = state
@@ -391,7 +385,7 @@ pub async fn update_user(
 pub async fn delete_user(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     state.service.admin_delete_user(&operator, &id).await?;
     Ok(StatusCode::OK)
@@ -403,7 +397,7 @@ pub async fn delete_user(
 
 pub async fn get_claims(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let claims = state.service.admin_get_claims(&id).await?;
     Ok(Json(claims))
@@ -412,7 +406,7 @@ pub async fn get_claims(
 pub async fn set_claims(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
     JsonBody(claims): JsonBody<HashMap<String, Value>>,
 ) -> Result<impl IntoResponse, ApiError> {
     state
@@ -425,7 +419,7 @@ pub async fn set_claims(
 pub async fn merge_claims(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
     JsonBody(claims): JsonBody<HashMap<String, Value>>,
 ) -> Result<impl IntoResponse, ApiError> {
     state
@@ -438,7 +432,7 @@ pub async fn merge_claims(
 pub async fn clear_claims(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     state.service.admin_clear_claims(&operator, &id).await?;
     Ok(StatusCode::OK)

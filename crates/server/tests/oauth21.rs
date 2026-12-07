@@ -1096,3 +1096,31 @@ async fn decision_routes_refuse_unusable_bodies_with_the_json_400_and_keep_the_t
     let query = query_of(body["redirect_to"].as_str().unwrap());
     assert_eq!(query["error"], "temporarily_unavailable");
 }
+
+/// A `{txId}` whose percent-encoding is not valid UTF-8 is the published
+/// `400 (invalid_request)` envelope on all three consent routes, never axum's
+/// plain-text `Invalid URL: …`.
+#[tokio::test]
+async fn a_transaction_id_that_is_not_utf8_is_the_json_400() {
+    let p = planes(config(true));
+    let description = "malformed request path: a path parameter is not valid UTF-8";
+    let get_tx = "/internal/oauth/transactions/%ff";
+    let response = send(&p.admin, internal("GET", get_tx, None)).await;
+    assert_invalid_request(response, description, "get: %ff").await;
+    for uri in [
+        "/internal/oauth/transactions/%ff/approve",
+        "/internal/oauth/transactions/%ff/deny",
+    ] {
+        let response = send(
+            &p.admin,
+            internal(
+                "POST",
+                uri,
+                Some(json!({"nonce": "n", "approved_scopes": []})),
+            ),
+        )
+        .await;
+        assert_no_store(&response, uri);
+        assert_invalid_request(response, description, uri).await;
+    }
+}

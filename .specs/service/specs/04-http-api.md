@@ -87,17 +87,37 @@ description never repeats serde's message, which echoes caller input (an unknown
 rejected value) and Rust type names. One description covers syntax and shape errors because
 serde_json reports some shape errors, such as a number where `/deny`'s `error` string belongs, as
 syntax errors. A body over `server.max_request_body_bytes` keeps the body limit's `413` (see
-Middleware stack). `/token` reads its form through its own extractor, which answers
-`400 invalid_request` for a form it cannot read; `/revoke` still uses axum's `Form`, so a missing `token` is a plain-text
-`422` and a wrong `Content-Type` a plain-text `415`.
+Middleware stack).
 
-The operator-auth layer runs before any handler's extractors, so a request without a valid
-credential is `401` whatever its body. `JsonBody<T>` covers the body only. The other extractors
-on these routes still answer in axum's plain text: a path parameter whose percent-encoding is
-not valid UTF-8 (`/internal/users/%ff`) is `400` `Invalid URL: …` on every `{id}`, `{sessionId}`
-and `{txId}` route, decided before the body is read, and a `limit` on `GET /internal/users` that
-does not parse as an unsigned 32-bit integer is `400` `Failed to deserialize query string: …`.
-`DELETE /internal/users/{id}/sessions` maps its own query refusal to `400 invalid_request`.
+Internal routes read their path parameters with `PathParams<T>` and `GET /internal/users` reads
+its query with `QueryParams<T>` (`extract.rs`), never axum's `Path` or `Query` directly, so these
+are refused with the same envelope and a fixed description, never axum's plain-text
+`Invalid URL: …` or `Failed to deserialize query string: …`, which repeat the caller's input:
+
+| Request | `error_description` |
+|---|---|
+| a path parameter whose percent-encoding is not valid UTF-8 (`/internal/users/%ff`), on every `{id}`, `{sessionId}` and `{txId}` route | `malformed request path: a path parameter is not valid UTF-8` |
+| a `GET /internal/users` query with a `limit` that is not an unsigned 32-bit integer, or a repeated `cursor`, `limit` or `offset` | `malformed query string: a parameter is repeated or its value has the wrong type` |
+
+The path is decided before the body is read, so a bad path with an unusable body gets the path's
+refusal. `DELETE /internal/users/{id}/sessions` maps its own query refusal to
+`400 invalid_request` with its `session_kind` description. The operator-auth layer runs before
+any handler's extractors, so a request without a valid credential is `401` whatever its path,
+query or body.
+
+A user that `GET /internal/users/{id}` or `GET /internal/users/{id}/sessions` does not find is
+the `NotFound` row of [Error mapping](#error-mapping-errorrs) like every other `404`: `not_found`
+with its fixed description, never the `{id}` the caller sent. The id is logged with the request.
+
+The public form routes read their bodies through their own extractors over `FormBody<T>`
+(`extract.rs`), never axum's `Form` directly, and answer RFC 6749 §5.2's JSON
+`400 invalid_request` (RFC 7009 §2.2.1 for `/revoke`) instead of axum's plain-text `415` or `422`:
+a body that is not a urlencoded form, including one without
+`Content-Type: application/x-www-form-urlencoded` or with a repeated parameter, is
+`malformed request body: expected a urlencoded form`; a form without `grant_type` (`/token`) or
+`token` (`/revoke`) is `missing required parameter: <name>`; an empty `token` is
+`the token parameter must not be empty`. A body over `server.max_request_body_bytes` keeps the
+body limit's `413` on both.
 
 ### POST /nonce
 
@@ -547,8 +567,13 @@ These mappings govern direct responses only. Errors delivered to a client by red
   operators' consent screens are written against: it promises the `ErrorResponse` envelope and,
   for `/deny`, `400 (invalid_request)` for an unsupported `error`. A plain-text body reaches the
   console as `unknown_error` with no description. Nothing in the service or its clients relied on
-  the `422`. The public `/revoke` is left as it is, because changing a public route's answers is a
-  separate decision.
+  the `422`. The same holds for a path parameter or query string an internal route cannot read.
+- *A form the service cannot use is `400 invalid_request` on the public routes too.* **`/token`
+  and `/revoke` answer an unreadable form, or one missing its required parameter, with RFC 6749
+  §5.2's JSON `400 invalid_request`, not axum's plain-text `415` or `422`.** RFC 7009 §2.2.1 sends
+  `/revoke`'s errors through RFC 6749 §5.2, which names `400 invalid_request` for a missing
+  parameter or a malformed request; an OAuth client reads the JSON `error`, not a status and text.
+  A body over the limit keeps the `413`, because it is not malformed.
 
 ### Open questions
 

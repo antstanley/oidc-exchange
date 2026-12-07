@@ -1,9 +1,10 @@
 use axum::extract::{Extension, FromRequest, State};
-use axum::response::IntoResponse;
-use axum::{Form, Json};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
 use serde::Deserialize;
 
 use crate::error::ApiError;
+use crate::extract::FormBody;
 use crate::middleware::audit_context::AuditContext;
 use crate::state::AppState;
 use oidc_exchange_core::error::Error;
@@ -93,22 +94,15 @@ impl<S> FromRequest<S> for TokenForm
 where
     S: Send + Sync,
 {
-    type Rejection = ApiError;
+    type Rejection = Response;
 
     async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
-        // Any rejection from the form extraction itself (missing body, wrong
-        // content type, malformed percent-encoding) is reported in the OAuth
-        // error envelope too: the endpoint never answers with axum's
-        // plain-text rejections. The detail stays server-side-generic — the
-        // body is untrusted client input, not an internal failure.
-        let Form(raw) = Form::<RawTokenForm>::from_request(req, state)
-            .await
-            .map_err(|_| {
-                ApiError::Domain(Error::InvalidRequest {
-                    reason: "malformed request body: expected a urlencoded form".to_string(),
-                })
-            })?;
-        TokenForm::try_from(raw)
+        // A form `FormBody` cannot read (wrong content type, a repeated
+        // parameter) is reported in the OAuth error envelope too: the
+        // endpoint never answers with axum's plain-text rejections. A body
+        // over the limit keeps its `413`.
+        let FormBody(raw) = FormBody::<RawTokenForm>::from_request(req, state).await?;
+        TokenForm::try_from(raw).map_err(IntoResponse::into_response)
     }
 }
 
