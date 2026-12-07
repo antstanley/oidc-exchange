@@ -14,10 +14,10 @@ Read **Before you upgrade** first. Three changes can refuse requests that 0.7.0 
 failed sign-in limit, which also caps how many requests one address can run at once, the
 per-address limits on Lambda, and DynamoDB actions that the 0.7.0 IAM policies left out. Behind a
 reverse proxy, the client address is now worked out differently. Several refusals now come back
-with another status or a JSON body, a few configurations that 0.7.0 started with now fail to load,
-and the Python WSGI app reads request bodies differently. If you maintain your own store, key
-manager or rate limiter, read **Changes for custom adapters**, because the session store port
-changed.
+with another status or a JSON body, the bindings refuse a `Content-Length` that is not plain
+digits, a few configurations that 0.7.0 started with now fail to load, and the Python WSGI app
+reads request bodies differently. If you maintain your own store, key manager or rate limiter,
+read **Changes for custom adapters**, because the session store port changed.
 
 ### Before you upgrade
 
@@ -102,7 +102,7 @@ changed.
   push it under a new tag and apply both together, as its README describes.
 - **PostgreSQL without migration permissions:** at startup the service checks for the unique index
   on its own `users` table. A matching index in another schema no longer satisfies the check.
-- **Configuration: run the new `oidc-exchange config check` against your config.**
+- **Configuration: run the new version's `oidc-exchange config check` against your config.**
   - `repository.adapter` and `key_manager.adapter` have no default any more. 0.7.0 filled them with
     the stand-in `"oidc"` and failed with `unknown repository adapter: oidc` when your own settings
     never arrived. Now startup and `config check` fail with an error that names the key, the
@@ -122,12 +122,14 @@ changed.
     an `OIDC_EXCHANGE__REPOSITORY_ADAPTER` variable (one `_` where `__` belongs), are still
     ignored, but each is now logged as a warning at startup, naming the key and the file or
     variable that set it, never its value. So is an `OIDC_EXCHANGE_ENV` overlay file that does not
-    exist. `config check` prints the same warnings on stderr, each starting with `warning: `. Keys
-    inside tables whose keys you choose, such as a provider's table or `[token.custom_claims]`,
-    are not reported.
+    exist. `config check` prints the same warnings on stderr, each starting with `warning: `, and
+    the Node.js, Lambda and Python bindings log them when an instance is created. Keys inside
+    tables whose keys you choose, such as a provider's table or `[token.custom_claims]`, are not
+    reported.
   - The server prints a startup error as `Error: ` and the message, instead of the error's
     internal form. The `config check` summary shows `<redacted>` for `repository.postgres.url`,
-    `session_repository.valkey.url` and a provider's `client_secret`. Configuration errors no
+    `session_repository.valkey.url` and a provider's `client_secret`. 0.7.0 printed them in full,
+    so output kept from earlier runs, such as pipeline logs, can hold them. Configuration errors no
     longer quote `internal_api.shared_secret`, `user_sync.webhook.secret` or either of those URLs
     when the value is not a string, a URL's `user:password@` or query string, or the line of a
     TOML file that does not parse. The wording of these errors has changed, so update any tooling
@@ -178,8 +180,9 @@ changed.
   - Under wsgiref, Django's `runserver` and uWSGI, clients must send a `Content-Length`.
   - Twisted Web, Hypercorn and a2wsgi hand the app a finished body without setting the flag. Pass
     `input_terminated=True` to `make_wsgi_app()` or `wsgi_app()` to read it there. Never pass it
-    under wsgiref, where every request, a `GET` included, then waits until the client gives up,
-    or under Django's `runserver` or uWSGI, where the body then reads as empty.
+    under wsgiref, where every request without a `Content-Length`, a `GET` included, then waits
+    until the client gives up, or under Django's `runserver` or uWSGI, where a chunked body then
+    reads as empty.
   - waitress buffers the body and sets `CONTENT_LENGTH`, so nothing changes under it.
   - An empty `CONTENT_LENGTH` or `CONTENT_TYPE` now counts as absent. Under wsgiref and Django's
     `runserver`, which set `CONTENT_LENGTH` to `""`, 0.7.0 answered every `GET` with an empty
@@ -205,7 +208,7 @@ changed.
     as the next request. It is a development server; don't let untrusted clients reach it.
   - cheroot 11.1 passes `Content-Length: -1` to the app, treats the request as having no body and
     keeps the connection open after the app's `400`.
-  - Hypercorn 0.18 and uvicorn 0.55 under a2wsgi pass a request with both a length and a
+  - Hypercorn 0.18, and uvicorn 0.55 under a2wsgi, pass a request with both a length and a
     `Transfer-Encoding` to the app, read it by its `Transfer-Encoding`, and keep the connection
     open after the app's `400`. waitress 3.0 does the same without showing the app the length. A
     request placed after the end of the chunked body is served.

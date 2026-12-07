@@ -10,4 +10,4 @@ These routes now answer `400` with `{"error":"invalid_request","error_descriptio
 
 **If your code relies on the `422` or `415`:** check for `400` with `error` `invalid_request` instead. The description no longer repeats the field name or value that serde rejected; compare the body with the schema type it names.
 
-**Upgrading needs no other action.** The public routes do not change.
+**Upgrading needs no other action.** This change does not touch the public routes; the entry on `/revoke` forms, internal paths and query strings covers `/token` and `/revoke`.
