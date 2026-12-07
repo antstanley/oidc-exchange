@@ -27,7 +27,7 @@ curl -fsSLO https://dl.oidc-exchange.iamstan.dev/install.sh
 curl -fsSLO https://dl.oidc-exchange.iamstan.dev/install.sh.sigstore.bundle
 cosign verify-blob \
   --bundle install.sh.sigstore.bundle \
-  --certificate-identity https://github.com/antstanley/oidc-exchange/.github/workflows/release.yml@refs/tags/v0.7.0 \
+  --certificate-identity https://github.com/antstanley/oidc-exchange/.github/workflows/release.yml@refs/tags/v0.8.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   install.sh
 ```
@@ -35,12 +35,12 @@ cosign verify-blob \
 To verify a download yourself, without the installer:
 
 ```bash
-BASE=https://dl.oidc-exchange.iamstan.dev/releases/v0.7.0
+BASE=https://dl.oidc-exchange.iamstan.dev/releases/v0.8.0
 curl -fsSLO "$BASE/oidc-exchange-linux-x64"
 curl -fsSLO "$BASE/oidc-exchange-linux-x64.sigstore.bundle"
 cosign verify-blob \
   --bundle oidc-exchange-linux-x64.sigstore.bundle \
-  --certificate-identity https://github.com/antstanley/oidc-exchange/.github/workflows/release.yml@refs/tags/v0.7.0 \
+  --certificate-identity https://github.com/antstanley/oidc-exchange/.github/workflows/release.yml@refs/tags/v0.8.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   oidc-exchange-linux-x64
 ```
@@ -48,7 +48,7 @@ cosign verify-blob \
 To install a specific version, pass `--version`. The `v` prefix is optional, and pre-release tags such as `v1.0.0-rc.1` are accepted. Without `--version`, the installer reads `latest.json`, which always points to the latest stable release:
 
 ```bash
-curl -fsSL https://dl.oidc-exchange.iamstan.dev/install.sh | bash -s -- --version v0.7.0
+curl -fsSL https://dl.oidc-exchange.iamstan.dev/install.sh | bash -s -- --version v0.8.0
 ```
 
 ## Docker

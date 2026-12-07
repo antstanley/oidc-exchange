@@ -10,7 +10,7 @@
     "lint": "tsc --noEmit --module nodenext --moduleResolution nodenext --target es2022 --lib es2022,dom --types node index.ts ../body-limit.ts --skipLibCheck --ignoreConfig"
   },
   "dependencies": {
-    "@oidc-exchange/node": "^0.7.0",
+    "@oidc-exchange/node": "^0.8.0",
     "hono": "^4",
     "@hono/node-server": "^2.1.11"
   },
