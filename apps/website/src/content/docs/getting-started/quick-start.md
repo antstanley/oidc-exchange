@@ -13,7 +13,7 @@ Choose one of the following methods:
 
 ### Option 1: Verified install script (recommended)
 
-The installer downloads from the project download host, `dl.oidc-exchange.iamstan.dev`, and verifies the SHA-256 checksum. For an authenticated install, have [`cosign`](https://docs.sigstore.dev/cosign/system_config/installation/) installed; the installer then checks the Sigstore signature against the release workflow for that exact version:
+The installer downloads from `dl.oidc-exchange.iamstan.dev` and checks the SHA-256 checksum. Install [`cosign`](https://docs.sigstore.dev/cosign/system_config/installation/) to also verify the Sigstore signature against the release workflow for that exact version:
 
 ```bash
 curl -fsSL https://dl.oidc-exchange.iamstan.dev/install.sh | bash
@@ -32,11 +32,11 @@ cosign verify-blob \
   oidc-exchange-linux-x64
 ```
 
-Without `cosign`, the installer loudly falls back to checksum-only corruption detection; that does not authenticate the release.
+Without `cosign`, the installer prints a warning and checks only the SHA-256 checksum. That checks for download corruption, not release authenticity.
 
 ### Option 2: Verified GHCR container
 
-The GHCR multi-arch tag has build provenance for its immutable final manifest digest (in addition to each platform digest). Verify the final GHCR manifest before running it:
+The multi-architecture tag on GitHub Container Registry (GHCR) includes build provenance for its final manifest digest as well as each platform image. Verify the manifest before pulling it:
 
 ```bash
 gh attestation verify oci://ghcr.io/antstanley/oidc-exchange:latest \
@@ -45,7 +45,7 @@ gh attestation verify oci://ghcr.io/antstanley/oidc-exchange:latest \
 docker pull ghcr.io/antstanley/oidc-exchange:latest
 ```
 
-This is GitHub build provenance, not a registry signature. The release is also copied to Docker Hub, but the workflow does not attach or promise a Docker Hub-verifiable attestation; use GHCR for this verification path.
+This checks GitHub build provenance, not a registry signature. Releases are also copied to Docker Hub, but without this attestation. Use GHCR if you want to verify provenance.
 
 ### Option 3: npm
 
@@ -127,12 +127,21 @@ openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param
 
 ## Run
 
-If you installed via the install script or built from source:
+Validate your configuration first (optional):
 
 ```bash
 GOOGLE_CLIENT_ID=your-id GOOGLE_CLIENT_SECRET=your-secret \
-  ./target/release/oidc-exchange
+  oidc-exchange config check --dir config
 ```
+
+If you installed with the install script, run:
+
+```bash
+GOOGLE_CLIENT_ID=your-id GOOGLE_CLIENT_SECRET=your-secret \
+  oidc-exchange
+```
+
+If you built from source, run `./target/release/oidc-exchange` instead.
 
 If you are using Docker:
 
@@ -140,6 +149,7 @@ If you are using Docker:
 docker run -p 8080:8080 \
   -v $(pwd)/config:/app/config:ro \
   -v $(pwd)/keys:/app/keys:ro \
+  -v $(pwd)/data:/app/data \
   -e GOOGLE_CLIENT_ID=your-id \
   -e GOOGLE_CLIENT_SECRET=your-secret \
   ghcr.io/antstanley/oidc-exchange:latest

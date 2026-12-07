@@ -22,13 +22,15 @@ table_name = "oidc-exchange"
 region = "us-east-1"       # optional, uses SDK default if omitted
 ```
 
-DynamoDB suits AWS deployments, including Lambda functions that do not maintain database connections. The table schema is defined in `schemas/dynamodb/table-design.json`.
+DynamoDB suits AWS deployments, including Lambda functions that do not maintain database connections. It needs no secondary index (`GSI1` is no longer written or read). The table schema is defined in `schemas/dynamodb/table-design.json`.
+
+DynamoDB tracks user counts in a counter item. If a table holds users created before 0.3.0 or `GET /internal/stats` reports `"recount": "needed"`, you can recount users while the service runs with [`POST /internal/stats/recount`](/guides/api-reference/#post-internalstatsrecount).
 
 The service keeps the list of a user's sessions in one DynamoDB item, which can hold 400 KB. Sign-ins and token refreshes remove old entries from it. The list is full if one user has about 1,500 live sessions, or if their clients refresh about 6,000 times within `refresh_reuse_retention`, which is 24 hours by default. That user can then neither sign in nor refresh until some of their sessions expire or you end them with `DELETE /internal/users/{id}/sessions`. Keep this in mind if you set a longer `refresh_reuse_retention`.
 
 ### PostgreSQL
 
-PostgreSQL uses [sqlx](https://github.com/launchbadge/sqlx) to share database connections across requests. Use it when you need a relational database or direct SQL queries on user data.
+PostgreSQL uses [sqlx](https://github.com/launchbadge/sqlx) to share database connections across requests. Use it when you need a relational database or direct SQL queries on user data. Migrations run automatically on startup unless you set `run_migrations = false`. Expiry checks and cleanups use the service's clock rather than the database clock, and TLS connections offer hybrid post-quantum key exchange (`X25519MLKEM768`) when the server supports it.
 
 ```toml
 [repository]
@@ -41,7 +43,7 @@ max_connections = 5
 
 ### SQLite
 
-SQLite stores data in a local file using [sqlx](https://github.com/launchbadge/sqlx). It needs no external database service and suits development or single-server deployments.
+SQLite stores data in a local file using [sqlx](https://github.com/launchbadge/sqlx). It needs no external database service and suits development or single-server deployments. File databases enable write-ahead logging (WAL), foreign keys, and a 5-second busy timeout so concurrent refreshes wait for their turn instead of failing with a lock error.
 
 ```toml
 [repository]
@@ -51,7 +53,7 @@ adapter = "sqlite"
 path = "./data/oidc-exchange.db"
 ```
 
-For tests and local trials, set `path = ":memory:"` to keep the data in memory. It is lost when the process stops, and each process has its own copy.
+For tests and local trials, set `path = ":memory:"` (or an in-memory `file:` URI such as `file::memory:` or `mode=memory`) to keep the data in memory. It is lost when the process stops, and each process has its own copy.
 
 ## Session-only storage
 
@@ -107,7 +109,7 @@ The `[key_manager]` section controls how access tokens are signed. Access tokens
 
 ### Local key signing
 
-The local adapter loads a private key file from disk and signs tokens inside the service. It accepts P-384 (`ES384`) and Ed25519 (`EdDSA`) keys in standard PKCS#8 PEM format. Choose P-384 for new deployments—Ed25519 still works for existing setups, though the service logs a warning at startup. Any other algorithm, or a key file that does not match the configured `algorithm`, causes startup to fail.
+The local adapter loads a private key file from disk and signs tokens inside the service. It accepts P-384 (`ES384`) and Ed25519 (`EdDSA`) keys in standard PKCS#8 PEM format. Choose P-384 for new deployments. Ed25519 still works for existing setups, though the service logs a warning at startup. Any other algorithm, or a key file that does not match the configured `algorithm`, causes startup to fail.
 
 ```toml
 [key_manager]
@@ -144,7 +146,7 @@ kid = "prod-key-1"
 
 For new deployments, use a P-384 key (`ECC_NIST_P384` with `ES384`) or an RSA key of at least 3072 bits (`RSA_3072` with `PS256` or `RS256`). These match the minimum traditional key sizes recommended in the NSA's December 2026 post-quantum advisory. Avoid `ES256` (P-256) for new setups: it is not on that recommended list, and some cryptographers interpret the advisory as a warning about 256-bit curves.
 
-AWS KMS does not rotate asymmetric keys automatically. To replace a key, create a new KMS key and follow [Rotate signing keys](/guides/key-rotation/). Set `key_id` to the key's full ARN rather than an alias—the service fetches the public key once and caches it for the life of the process, so pointing an alias at a new key would leave running instances serving the old public key.
+AWS KMS does not rotate asymmetric keys automatically. To replace a key, create a new KMS key and follow [Rotate signing keys](/guides/key-rotation/). Set `key_id` to the key's full ARN rather than an alias. The service fetches the public key once and caches it for the life of the process, so pointing an alias at a new key would leave running instances serving the old public key.
 
 The AWS software development kit (SDK) reads credentials from your environment, such as environment variables, EC2 instance profiles, or ECS task roles.
 
@@ -162,55 +164,61 @@ The `[audit]` section controls where compliance and security events are sent. Ev
 
 ### Noop
 
-Events are not sent to any external system. When the audit provider is down or absent, events are always written to stdout (info and below) or stderr (error and above) as structured JSON. This fallback happens regardless of adapter.
+The noop adapter discards all audit events without writing them anywhere. Use it only for tests or local trials where you do not want audit output.
 
 ```toml
 [audit]
 adapter = "noop"
-blocking_threshold = "warning"
 ```
 
-### Stdout/Stderr
+### Stdout, stderr, and auto
 
-This adapter writes audit events as structured JSON. Events at info severity or below go to stdout. Events at error severity or above go to stderr.
+These adapters write audit events as structured JSON lines:
+
+- `stdout` (default): writes every event to standard output.
+- `stderr`: writes every event to standard error.
+- `auto`: writes to standard output on AWS Lambda, and routes error-and-above events to standard error elsewhere.
 
 ```toml
 [audit]
 adapter = "stdout"
-blocking_threshold = "warning"
+durability = "observe"
 ```
 
 ### SQS
 
-This adapter sends audit events to Amazon Simple Queue Service (SQS). Firehose or Lambda can then forward them to storage or analytics services such as S3 or Iceberg.
+This adapter sends audit events to Amazon Simple Queue Service (SQS). Both standard and `.fifo` queues are supported. Firehose or Lambda can then forward events to storage or analytics services such as S3 or Iceberg.
 
 ```toml
 [audit]
 adapter = "sqs"
-blocking_threshold = "warning"
+durability = "enforce"
 
 [audit.sqs]
 queue_url = "https://sqs.us-east-1.amazonaws.com/123456789/audit-queue"
 ```
 
-### Blocking threshold
+### Audit channels and failure handling
 
-The `blocking_threshold` setting controls what happens when the audit provider fails. Audit events have syslog severity levels (RFC 5424): emergency, alert, critical, error, warning, notice, info, debug.
+Audit events use syslog severity levels (RFC 5424): `emergency`, `alert`, `critical`, `error`, `warning`, `notice`, `info`, and `debug`.
 
-If the audit provider fails to emit an event and the event's severity is at or above the configured threshold, the operation that triggered the event also fails. Events below the threshold are logged to stdout/stderr as a fallback and the operation proceeds.
+Security events (such as token exchange, refresh, revocation, reuse detection, registration denial, OAuth consent, and admin changes) always use the **mandatory** audit channel. No threshold suppresses them. If the audit sink fails to write a mandatory event, the service writes a fallback JSON line to stdout or stderr and follows `audit.durability`:
 
-For example, with `blocking_threshold = "warning"`:
+- `observe` (default): the user request still succeeds. After three consecutive failures, `GET /health` returns `503 degraded` until a write succeeds.
+- `enforce`: the operation fails with a `500` error.
 
-- A failed `TokenExchange` audit (severity: notice) logs to stdout and the token exchange succeeds.
-- A failed `RegistrationDenied` audit (severity: warning) causes the request to fail with a 500 error.
+Operational events (such as `store_error`) use the **best-effort** channel:
+
+- Events less severe than `emit_threshold` (default `info`) are skipped.
+- If the audit sink fails to write an event at or above `blocking_threshold` (default `warning`), the operation fails after logging the fallback line. Below that threshold, the operation proceeds.
 
 ## Rate limiting
 
-The `[rate_limit]` section bounds per-request and failed-authentication budgets. Two adapters are available.
+The `[rate_limit]` section bounds per-request and failed-authentication budgets on public routes. A separate per-peer lockout (`internal_api.max_auth_failures`) protects the admin listener. Two public rate-limit adapters are available.
 
 ### In-process fixed window
 
-This adapter counts requests, and separately failed authentications, within fixed time windows. An address that reaches either limit is refused until the window ends. It limits the number of stored keys and removes expired entries. Each process has its own limits, so instances do not share request budgets.
+This adapter counts requests, and separately failed authentications, within fixed time windows. An address that reaches either limit gets `429 slow_down` until the window ends. While a request to a limited route is still running, it also holds one unit of `per_ip_failures`, which caps how many concurrent requests one address can run at once (excess requests get `429 slow_down` with `Retry-After: 1`). The limiter caps stored keys and removes expired entries. Each process tracks its own limits, so separate instances do not share budgets.
 
 ```toml
 [rate_limit]
@@ -264,7 +272,7 @@ The webhook sends this payload:
 }
 ```
 
-The event types are `user.created`, `user.updated`, and `user.deleted`. If user synchronization fails, the service logs a warning with `tracing::warn!`. The failure does not fail the original request.
+The event types are `user.created`, `user.updated`, and `user.deleted`. If user synchronization fails, the service logs a warning. The failure does not fail the original request.
 
 A change that fails halfway sends no event, even if the user was already changed. This matters most for a deletion, because you cannot repeat it: see [If deleting a user fails](/guides/api-reference/#if-deleting-a-user-fails).
 
@@ -337,50 +345,6 @@ export function verifyDelivery(req, rawBody, secret, seenIds, now = Date.now()) 
   return { ok: true, event };
 }
 ```
-
-#### Release note (breaking receiver change)
-
-**Webhook receivers must be updated when deploying this version.** Both the
-signed input and the `X-Signature-256` value format changed:
-
-- Before: `X-Signature-256` carried the bare hex HMAC-SHA256 of the raw body only.
-- After: the header carries `sha256=<hex>` over `timestamp.delivery-id.body`, and
-  receivers must additionally check `X-Webhook-Timestamp` freshness (±5 minutes)
-  and deduplicate on `X-Webhook-Delivery-Id`.
-
-Every existing receiver rejects every delivery until it is updated; there is no
-negotiation or compatibility mode. The failure is quiet on the receiver side (a
-4xx is not retried, and sync failures are logged-and-swallowed upstream), so plan
-the receiver deploy together with this upgrade. `user_sync.enabled` defaults to
-`false` and no shipped example enables it; see the worked example above for the
-reference verification flow.
-
-#### Release note (embedding surface, `crates/adapters`)
-
-For embedders linking `crates/adapters` directly (the `IdentityProvider` trait
-signature itself is unchanged):
-
-- **`JwksCache::new`/`with_ttl` gained a required admitted-algorithms parameter**
-  (e.g. pass the same constant your validator advertises). Constructing without
-  it no longer compiles.
-- **`JwksCache::get_keys` returns `Arc<VerificationKeySet>`**, not
-  `serde_json::Value`. Use `get_key(kid)` for the resolve → one rate-limited
-  forced refetch → re-resolve → fail-closed path both built-in providers use.
-- **Key-selection behavior changed** to one shared constructor
-  (`VerificationKeySet::from_jwks`): keys declaring an unknown algorithm (e.g.
-  `RSA-OAEP`) are rejected instead of being inferred from their key type;
-  alg-less RSA / EC P-256 / OKP Ed25519 signing keys are now accepted on Apple's
-  path too; and a duplicate-`kid` JWKS whose eligible entry appears second now
-  validates (two *eligible* entries under one `kid` remain an error).
-- **Discovery endpoint origins**: each provider's discovery document may name
-  only origins pinned at config load (`endpoint_origins`, plus the issuer's own).
-  The check currently ships in warning mode (undeclared origins log a warning
-  and are served), and rejecting them (`Warn` to `Enforce`) is a separate future
-  release-owner decision after one release of that telemetry, not part of this
-  version.
-- Every outbound provider request goes through `ProviderTransport` (status read
-  before body; bodies bounded at the shared 64 KiB ceiling); webhook delivery
-  keeps its own operator-timeout client by design.
 
 ### Noop
 

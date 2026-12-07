@@ -1,42 +1,50 @@
-# sv
+# oidc-exchange Admin UI
 
-Everything you need to build a Svelte project, powered by [`sv`](https://github.com/sveltejs/cli).
+A private SvelteKit web console for operating an `oidc-exchange` deployment through its internal admin API.
 
-## Creating a project
+## Capabilities
 
-If you're seeing this, you've probably already done this step. Congrats!
+- **Sign in (`/login`):** Paste an operator JSON Web Token (JWT). The server verifies the token against `oidc-exchange`'s OpenID Connect discovery document and JSON Web Key Set (JWKS), checks the required admin claim, and stores it in a `__Host-admin_session` cookie.
+- **Dashboard (`/`):** Shows user and active session counts from `GET /internal/stats` and recent users.
+- **Users (`/users` and `/users/[id]`):** Cursor-paginated user list, user details, status changes (`active`, `suspended`), custom claims editor, and soft deletion.
 
-```sh
-# create a new project
-npx sv create my-app
+## Prerequisites
+
+- Node.js 26.14 or later
+- `pnpm`
+
+## Configuration
+
+Set these runtime environment variables before starting the app:
+
+| Variable               | Required | Default                 | Purpose                                                                                        |
+| ---------------------- | -------- | ----------------------- | ---------------------------------------------------------------------------------------------- |
+| `OIDC_EXCHANGE_URL`    | Yes      |                         | Base HTTPS URL of the public `oidc-exchange` server (used for discovery and JWKS verification) |
+| `OIDC_EXCHANGE_ISSUER` | Yes      |                         | Expected `iss` claim in operator JWTs                                                          |
+| `ADMIN_UI_AUDIENCE`    | Yes      |                         | Expected `aud` claim in operator JWTs                                                          |
+| `REQUIRED_CLAIM`       | No       | `role`                  | Claim name required on operator JWTs                                                           |
+| `REQUIRED_VALUE`       | No       | `admin`                 | Exact string value required for `REQUIRED_CLAIM`                                               |
+| `INTERNAL_API_URL`     | No       | `http://localhost:8081` | Base URL of the `oidc-exchange` admin listener                                                 |
+
+Configure one server-side credential for calling the internal API (checked in this order; the app fails closed if none is set or if only one of the mTLS variables is set):
+
+1. `INTERNAL_API_TOKEN` (operator token sent as `Authorization: Bearer`)
+2. `INTERNAL_API_CLIENT_CERT` and `INTERNAL_API_CLIENT_KEY` (mutual TLS client certificate and private key)
+3. `INTERNAL_API_SECRET` (legacy shared secret sent as `Authorization: Bearer`)
+
+## Development
+
+```bash
+pnpm install
+pnpm dev
 ```
 
-To recreate this project with the same configuration:
+## Build and verify
 
-```sh
-# recreate this project
-npx sv@0.13.0 create --template minimal --types ts --no-install admin-ui
+```bash
+pnpm format:check
+pnpm lint
+pnpm typecheck
+pnpm test
+pnpm build
 ```
-
-## Developing
-
-Once you've created a project and installed dependencies with `npm install` (or `pnpm install` or `yarn`), start a development server:
-
-```sh
-npm run dev
-
-# or start the server and open the app in a new browser tab
-npm run dev -- --open
-```
-
-## Building
-
-To create a production version of your app:
-
-```sh
-npm run build
-```
-
-You can preview the production build with `npm run preview`.
-
-> To deploy your app, you may need to install an [adapter](https://svelte.dev/docs/kit/adapters) for your target environment.

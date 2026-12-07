@@ -124,7 +124,7 @@ The codebase separates business logic from infrastructure through interfaces cal
 | Crate | Package name | Purpose |
 |---|---|---|
 | `crates/core` | `oidc-exchange-core` | Domain types, port traits, service logic. Zero infrastructure dependencies. |
-| `crates/adapters` | `oidc-exchange-adapters` | Implementations of port traits for DynamoDB, KMS, SQS, OIDC, webhooks. |
+| `crates/adapters` | `oidc-exchange-adapters` | Implementations of port traits for DynamoDB, PostgreSQL, SQLite, Valkey, LMDB, local keys, AWS KMS, SQS, standard OIDC, CIMD, admin rate limiting, and webhooks. |
 | `crates/providers` | `oidc-exchange-providers` | Non-standard identity provider modules (Apple). |
 | `crates/server` | `oidc-exchange` | HTTP layer (axum), middleware, telemetry, and the binary entrypoint. |
 | `crates/ffi` | `oidc-exchange-ffi` | Language-agnostic request/response FFI wrapper over the server router. Reused by the Node.js and Python bindings. |

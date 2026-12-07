@@ -54,7 +54,9 @@ CREATE DATABASE oidc_exchange OWNER oidc_exchange;
 SQL
 ```
 
-oidc-exchange runs its own migrations on startup, creating and updating the `users`, `sessions`, `retired_refresh_tokens`, and `single_use` tables. The authoritative schema is the adapter's `MIGRATIONS` block in `crates/adapters/src/postgres/mod.rs`, applied idempotently on every start, so you never create tables by hand. If you must pre-create the schema (for example, when the application role lacks DDL permission), copy that migration verbatim rather than an approximation. In particular the users uniqueness constraint is a partial unique index on `(external_id, provider) WHERE status != 'deleted'`, not a full unique index on `external_id` alone; the wrong shape blocks re-registration of a soft-deleted identity and collides the same `external_id` across two providers.
+oidc-exchange runs its own database migrations on startup (unless `run_migrations = false`), creating and updating its tables safely on every start so you do not need to create them by hand. The full schema is defined in `MIGRATIONS` in `crates/adapters/src/postgres/mod.rs`.
+
+If your database role does not have permission to create tables or indexes, pre-create the schema by copying `MIGRATIONS` verbatim. In particular, user uniqueness relies on a partial unique index on `(external_id, provider) WHERE status != 'deleted'`, not a full unique index on `external_id` alone. A full unique index would block deleted users from signing up again and cause collisions across providers. At startup, the service checks that this index exists on its own `users` table (a matching index in another schema does not count).
 
 ### 2. Generate a signing key
 
@@ -167,6 +169,7 @@ issuer = "https://accounts.google.com"
 client_id = "${GOOGLE_CLIENT_ID}"
 client_secret = "${GOOGLE_CLIENT_SECRET}"
 scopes = ["openid", "email", "profile"]
+endpoint_origins = ["https://oauth2.googleapis.com", "https://www.googleapis.com"]
 ```
 
 When `[session_repository]` is omitted, sessions use the same adapter as `[repository]`. When present, it overrides only session storage.

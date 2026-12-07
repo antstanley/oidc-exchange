@@ -39,6 +39,8 @@ console.log(response.status); // 200
 
 Set `peerAddress` to the IP address that connected to your server, such as `req.socket.remoteAddress`, to turn on the [rate limits per address](/guides/configuration/#trusted-proxies-and-rate-limiting). Never copy it from a request header, because a client can send any value there. If your server is behind a proxy, list the proxy in `server.trusted_proxies`. Otherwise all its clients share one address.
 
+Call `oidc.limits()` to read `{ maxBodyBytes }` so your server can reject oversized request bodies before buffering them. A `Content-Length` header must contain only ASCII digits that fit in a 64-bit integer and match the body length; otherwise the binding returns an empty `400`. When `new OidcExchange(...)` runs, any unknown config keys or other load warnings are written to the logger.
+
 ### Migrating from 0.2
 
 In 0.3, replace `path` with the raw, percent-encoded path bytes in `rawPath`, pass the still-encoded query bytes separately without `?`, set `pathIsRaw` to describe the source, and `await handleRequest`. Do not decode or strip `server.base_path` in application code. Callers that cannot migrate to async immediately can temporarily use deprecated `handleRequestSync` with the same new request shape; it blocks the calling thread and will be removed after one major release cycle.

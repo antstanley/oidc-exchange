@@ -22,7 +22,7 @@ crates/
 | Crate | Package name | Purpose |
 |---|---|---|
 | `crates/core` | `oidc-exchange-core` | Domain types, port traits, and service logic. No infrastructure crates (no AWS SDKs, HTTP clients, or database drivers). |
-| `crates/adapters` | `oidc-exchange-adapters` | Implementations of port traits for DynamoDB, PostgreSQL, SQLite, Valkey, LMDB, KMS, SQS, standard OIDC, and webhooks. |
+| `crates/adapters` | `oidc-exchange-adapters` | Implementations of port traits for DynamoDB, PostgreSQL, SQLite, Valkey, LMDB, local signing keys, verification key rings, AWS KMS, SQS, standard OIDC, CIMD, admin rate limiting, and webhooks. |
 | `crates/providers` | `oidc-exchange-providers` | Non-standard identity provider modules (Apple; atproto planned) that need custom logic beyond the generic OIDC adapter. |
 | `crates/server` | `oidc-exchange` | HTTP layer (axum), middleware, telemetry setup, configuration loading, and the binary entrypoint. |
 | `crates/ffi` | `oidc-exchange-ffi` | Language-agnostic request/response wrapper over the server's router construction. Reused by the Node.js and Python bindings via FFI. |
@@ -70,11 +70,11 @@ Ports are asynchronous Rust traits defined in `crates/core/src/ports/`. They spe
 |---|---|---|---|
 | User storage | `UserRepository` | Create, read, update, and delete user records | DynamoDB, PostgreSQL, SQLite |
 | Session-only storage | `SessionRepository` | Optional override for session operations only | Valkey, LMDB |
-| Key management | `KeyManager` | Sign JSON Web Tokens (JWTs) and export public keys | Local (P-384, Ed25519), AWS KMS (RSA, ECDSA), Noop |
-| Audit logging | `AuditLog` | Compliance and security event recording | Noop, Stdout/Stderr, SQS |
+| Key management | `KeyManager` | Sign JSON Web Tokens (JWTs) and export public keys | Local (P-384, Ed25519), AWS KMS (RSA, ECDSA), verification key ring (`KeyRing`), Noop |
+| Audit logging | `AuditLog` | Compliance and security event recording | Noop, Stdout/Stderr/Auto, SQS |
 | Identity provider | `IdentityProvider` | Code exchange, ID token validation, revocation | Standard OIDC, Apple, atproto (planned) |
 | User sync | `UserSync` | Notify external systems of user lifecycle events | Webhook, Noop |
-| Rate limiting | `RateLimiter` | Request and failed-authentication budgets | In-process fixed window, Noop |
+| Rate limiting | `RateLimiter` | Public request budgets and admin auth lockout | In-process fixed window, admin auth lockout, Noop |
 | OAuth 2.1 clients | `ClientResolver` | Resolve an OAuth 2.1 `client_id` to verified client metadata for `/authorize` | Static (`[oauth21.clients]`), CIMD (HTTPS metadata documents), Noop |
 
 All ports return `Result<T>` with a core error type. Adapters convert their internal errors to this type before returning them. The core does not depend on adapter-specific error types.
@@ -113,6 +113,7 @@ pub struct AppService {
     user_sync: Box<dyn UserSync>,
     rate_limiter: Box<dyn RateLimiter>,
     providers: HashMap<String, Box<dyn IdentityProvider>>,
+    client_resolver: Box<dyn ClientResolver>,
     config: Config,
 }
 ```
@@ -125,12 +126,12 @@ At startup, the server reads the configuration and creates the adapters and `App
 
 The server crate's `main.rs` is the entrypoint: it loads configuration, initializes telemetry, and selects the transport, then delegates adapter wiring and router construction to `bootstrap.rs` (`build_service` and `build_router`). The full startup sequence is:
 
-1. Load configuration (TOML file + environment variable overrides).
-2. Initialize the telemetry subscriber based on `[telemetry]` config.
+1. Load configuration (TOML files, environment variable overrides, `${VAR}` placeholder resolution, and adapter validation).
+2. Initialize the logging and telemetry subscriber based on `[telemetry]` config.
 3. Detect runtime mode: if `AWS_LAMBDA_RUNTIME_API` is set, Lambda mode; otherwise, server mode.
-4. Instantiate adapters based on config in `bootstrap::build_service` (user repository, session repository, key manager, audit, rate limiter, providers, user sync).
+4. Instantiate adapters based on config in `bootstrap::build_service` (user repository, session repository, key manager, audit, rate limiter, providers, client resolver, user sync).
 5. Construct `AppService` with injected ports, also in `bootstrap::build_service`.
-6. Build the axum `Router` with routes and middleware in `bootstrap::build_router`.
-7. Lambda mode: wrap the router with `lambda_http` and run `lambda_runtime`. Server mode: bind to the configured address and run with hyper.
+6. Build the axum routers with routes and middleware in `bootstrap::build_router` (public router and, when enabled, a separate admin router).
+7. Lambda mode: wrap the single-plane router with `lambda_http` and run `lambda_runtime`. Server mode: bind the public listener and, when `server.role` is `admin` or `all`, the dedicated admin listener, then serve with hyper.
 
 Both modes use the same binary, router, and request handlers. They differ only in how requests reach the router.

@@ -5,13 +5,16 @@ description: Run oidc-exchange with images from GitHub Container Registry or Doc
 
 ## Pull the image
 
-Pull the image from GitHub Container Registry (GHCR):
+Pull the image from GitHub Container Registry (GHCR). You can verify its GitHub build provenance before pulling:
 
 ```bash
+gh attestation verify oci://ghcr.io/antstanley/oidc-exchange:latest \
+  --repo antstanley/oidc-exchange \
+  --signer-workflow antstanley/oidc-exchange/.github/workflows/release.yml
 docker pull ghcr.io/antstanley/oidc-exchange:latest
 ```
 
-To use Docker Hub, run:
+To use Docker Hub instead (published without provenance attestations), run:
 
 ```bash
 docker pull antstanley80/oidc-exchange:latest
@@ -19,11 +22,12 @@ docker pull antstanley80/oidc-exchange:latest
 
 ## Run with config volume
 
-Mount your configuration directory into the container:
+The image includes no default configuration file. Mount a `config/` directory containing `default.toml` (setting both `repository.adapter` and `key_manager.adapter`, which have no defaults):
 
 ```bash
 docker run -p 8080:8080 \
-  -v ./config:/app/config \
+  -v ./config:/app/config:ro \
+  -v ./keys:/app/keys:ro \
   ghcr.io/antstanley/oidc-exchange:latest
 ```
 
@@ -31,7 +35,8 @@ Pass environment variables with `-e`:
 
 ```bash
 docker run -p 8080:8080 \
-  -v ./config:/app/config \
+  -v ./config:/app/config:ro \
+  -v ./keys:/app/keys:ro \
   -e OIDC_EXCHANGE__SERVER__ISSUER=https://auth.example.com \
   -e GOOGLE_CLIENT_SECRET=your-secret \
   ghcr.io/antstanley/oidc-exchange:latest
@@ -41,15 +46,14 @@ docker run -p 8080:8080 \
 
 ```yaml
 # docker-compose.yml
-version: "3.9"
-
 services:
   oidc-exchange:
     image: ghcr.io/antstanley/oidc-exchange:latest
     ports:
       - "8080:8080"
     volumes:
-      - ./config:/app/config
+      - ./config:/app/config:ro
+      - ./keys:/app/keys:ro
     environment:
       - OIDC_EXCHANGE_ENV=production
       - OIDC_EXCHANGE__SERVER__ISSUER=https://auth.example.com
@@ -70,7 +74,7 @@ volumes:
   pgdata:
 ```
 
-To use PostgreSQL as the storage backend, update your config to point at the `postgres` service:
+Point `config/production.toml` at the `postgres` service and a signing key:
 
 ```toml
 [repository]
@@ -78,7 +82,17 @@ adapter = "postgres"
 
 [repository.postgres]
 url = "postgresql://oidc:changeme@postgres:5432/oidc_exchange"
+
+[key_manager]
+adapter = "local"
+
+[key_manager.local]
+private_key_path = "/app/keys/signing-key.pem"
+algorithm = "ES384"
+kid = "key-1"
 ```
+
+If you run the container behind a reverse proxy or load balancer, set `server.trusted_proxies` and `server.trusted_proxy_hops` so clients do not share the proxy's rate-limit budget. See [Trusted proxies and rate limiting](/guides/configuration/#trusted-proxies-and-rate-limiting).
 
 ## Multi-architecture support
 
@@ -98,14 +112,14 @@ docker pull --platform linux/arm64 ghcr.io/antstanley/oidc-exchange:latest
 | Tag | Description |
 |-----|-------------|
 | `latest` | Most recent stable release |
-| `1.0.0` | Exact version pin |
-| `1.0` | Latest patch release in the 1.0.x line |
-| `1` | Latest minor and patch release in the 1.x line |
+| `X.Y.Z` | Exact version pin (for example, `0.8.0`) |
+| `X.Y` | Latest patch release in that minor line |
+| `X` | Latest minor and patch release in that major line |
 
 Pin to an exact version in production for reproducible deployments:
 
 ```yaml
-image: ghcr.io/antstanley/oidc-exchange:1.0.0
+image: ghcr.io/antstanley/oidc-exchange:X.Y.Z
 ```
 
 ## Custom Dockerfile

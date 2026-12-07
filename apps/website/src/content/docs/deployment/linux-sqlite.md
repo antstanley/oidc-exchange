@@ -115,7 +115,7 @@ endpoint_origins = ["https://oauth2.googleapis.com", "https://www.googleapis.com
 
 `endpoint_origins` pins which origins a provider's discovery document is allowed to name; each entry must be a bare `https://host[:port]`, and an unpinned origin logs a warning when discovered (see [Identity Providers](/guides/providers/)).
 
-SQLite enables write-ahead logging (WAL) and foreign key checks automatically. The database file and tables are created on first startup.
+SQLite enables write-ahead logging (WAL), foreign key checks, and a 5-second busy timeout automatically, so concurrent token refreshes wait for their turn instead of failing with a lock error. The database file and tables are created on first startup.
 
 ### 4. Configure (SQLite + LMDB for sessions)
 
@@ -168,6 +168,7 @@ issuer = "https://accounts.google.com"
 client_id = "${GOOGLE_CLIENT_ID}"
 client_secret = "${GOOGLE_CLIENT_SECRET}"
 scopes = ["openid", "email", "profile"]
+endpoint_origins = ["https://oauth2.googleapis.com", "https://www.googleapis.com"]
 ```
 
 The `max_size_mb` setting limits the LMDB memory map size. At roughly 500 bytes per session, 256 MB holds about 500,000 sessions. LMDB reserves this space and allocates it as needed.

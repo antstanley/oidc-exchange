@@ -43,18 +43,20 @@ The authorization-code grant is enabled by default. To accept provider ID tokens
 
 ## Features
 
-- **Token exchange:** Issue access tokens that expire after 15 minutes and refresh tokens that expire after 30 days by default.
-- **Identity providers:** Configure standard OIDC providers such as Google. Use the Apple module for its specific requirements. Support for the non-OIDC provider atproto is planned.
-- **Replaceable infrastructure:** Select database, key management, audit, and user synchronization adapters through configuration.
+- **Token exchange:** Issue short-lived access tokens (15 minutes by default) and rotating refresh tokens (30 days by default) with reuse detection.
+- **Signing-key rotation:** Sign tokens with local P-384 (`ES384`) or Ed25519 (`EdDSA`) keys, or with AWS Key Management Service (KMS). Publish extra verification-only keys at `/keys` so you can rotate keys without breaking active tokens.
+- **Identity providers:** Configure standard OIDC providers such as Google without writing code. Use the built-in Apple module for Apple's client token requirements. Support for the non-OIDC provider atproto is planned.
+- **OAuth 2.1 authorization server (opt-in):** Issue scoped, audience-bound tokens for public Proof Key for Code Exchange (PKCE) clients such as Model Context Protocol (MCP) clients. Clients can be pre-registered or identified by a Client ID Metadata Document (CIMD) URL, while your application renders the consent screen.
+- **Replaceable infrastructure:** Select database, session store, key management, audit, and user synchronization adapters through configuration.
 - **Registration policy:** Allow new users or restrict access to existing users. Optionally allow only specific email domains or subdomains.
 - **Custom claims:** Add fields to access tokens through TOML configuration templates. Set per-user overrides through the internal API.
-- **Audit logging:** Record security events with syslog severity levels. Send events to process output or Amazon Simple Queue Service (SQS). Configure which audit failures also fail the request.
-- **OpenTelemetry:** Export traces through the OpenTelemetry Protocol (OTLP), AWS X-Ray, or standard output.
+- **Audit logging:** Record security events with syslog severity levels. Send events to process output or Amazon Simple Queue Service (SQS). Choose whether audit sink failures only mark `/health` degraded (`observe`) or fail the request (`enforce`).
+- **Structured logging:** Emit structured JSON logs to standard output. Configuration accepts `otlp`, `xray`, and `prometheus` telemetry exporters as placeholders that currently fall back to JSON logs.
 - **Written in Rust:** Run a native binary with low memory use and fast startup.
 - **Server and Lambda support:** Run the same binary as an axum web server or an AWS Lambda function.
-- **Docker images:** Deploy prebuilt images from `ghcr.io/antstanley/oidc-exchange`.
-- **Node.js and Python bindings:** Embed the service in an existing application with `npm install @oidc-exchange/node` or `pip install oidc-exchange`.
-- **Internal admin API:** Create, read, update, and delete users and manage their claims. Authenticate with an operator token or mutual Transport Layer Security (mTLS). Legacy shared-secret authentication is available but discouraged.
+- **Docker images:** Deploy prebuilt multi-architecture images from `ghcr.io/antstanley/oidc-exchange`.
+- **Node.js, Lambda, and Python bindings:** Embed the service in your application with `@oidc-exchange/node`, `@oidc-exchange/lambda`, or `oidc-exchange` on PyPI.
+- **Internal admin API:** Manage users, custom claims, active sessions, OAuth scopes, user counts, and OAuth 2.1 consent decisions on a separate admin listener. Authenticate with an operator token or mutual Transport Layer Security (mTLS). Legacy shared-secret authentication is available but discouraged.
 
 ## Performance
 

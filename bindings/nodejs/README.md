@@ -3,9 +3,9 @@
 [![npm](https://img.shields.io/npm/v/@oidc-exchange/node)](https://www.npmjs.com/package/@oidc-exchange/node)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/antstanley/oidc-exchange#license)
 
-Native Node.js binding for [**oidc-exchange**](https://github.com/antstanley/oidc-exchange) — a Rust service that validates ID tokens from third-party OIDC providers (Google, Apple, …) and exchanges them for self-issued access and refresh tokens.
+Native Node.js binding for [**oidc-exchange**](https://github.com/antstanley/oidc-exchange), a Rust service that validates identity (ID) tokens from third-party OpenID Connect (OIDC) providers such as Google and Apple, and exchanges them for your own access and refresh tokens.
 
-The whole service is embedded in-process as a native addon (built with [napi-rs](https://napi.rs)): you route HTTP requests through it and get HTTP responses back — no subprocess, no extra network hop.
+The service runs in-process as a native addon built with [napi-rs](https://napi.rs). You pass HTTP requests to it and receive HTTP responses back, with no subprocess and no extra network hop.
 
 ## Install
 
@@ -13,7 +13,7 @@ The whole service is embedded in-process as a native addon (built with [napi-rs]
 npm install @oidc-exchange/node
 ```
 
-The prebuilt native binary for your platform is installed automatically via `optionalDependencies`. Supported platforms:
+The prebuilt native binary for your platform is installed automatically through `optionalDependencies`. Supported platforms:
 
 | Platform            | Package                          |
 | ------------------- | -------------------------------- |
@@ -22,11 +22,11 @@ The prebuilt native binary for your platform is installed automatically via `opt
 | Windows x64         | `@oidc-exchange/win32-x64-msvc`  |
 | macOS arm64         | `@oidc-exchange/darwin-arm64`    |
 
-Requires Node.js ≥ 22.
+Requires Node.js 22 or later.
 
 ## Usage
 
-Construct the service with a TOML config (a file path or an inline string), then hand it HTTP requests:
+Construct the service with a TOML config file path or inline string, then pass HTTP requests to `handleRequest`:
 
 ```ts
 import { OidcExchange } from "@oidc-exchange/node";
@@ -48,6 +48,7 @@ const res = await oidc.handleRequest({
     }).toString(),
   ),
   pathIsRaw: true,
+  peerAddress: req.socket.remoteAddress,
 });
 
 console.log(res.status); // e.g. 200
@@ -77,8 +78,9 @@ interface HttpRequest {
   headers: { name: string; value: string }[];
   body?: Buffer;
   pathIsRaw: boolean;
-  peerAddress?: string; // IP address that connected to your server; turns on the limits per address
+  peerAddress?: string; // IP address that connected to your server; turns on per-address rate limits
 }
+
 interface HttpResponse {
   status: number;
   headers: { name: string; value: string }[];
@@ -86,30 +88,31 @@ interface HttpResponse {
 }
 ```
 
+### Request notes
+
+- **Per-address rate limits are opt-in:** Pass the connecting socket's IP address (for example `req.socket.remoteAddress`) in `peerAddress` to turn on `rate_limit.per_ip` and `per_ip_failures`. Never copy `peerAddress` from a request header; list your reverse proxy in `server.trusted_proxies` instead.
+- **Request size and `Content-Length`:** Read `oidc.limits().maxBodyBytes` to reject oversized request bodies before buffering them. Any `Content-Length` header must contain only ASCII digits that fit in 64 bits and match the body length; otherwise the binding returns an empty `400`.
+- **Routes:** `handleRequest` serves `/token`, `/revoke`, `/keys`, `/.well-known/openid-configuration`, `/health`, plus `/nonce` and OAuth 2.1 routes when enabled (and `/internal/*` when configured with `server.role = "admin"` and `internal_api.enabled = true`). See the [API reference](https://oidc-exchange.iamstan.dev/guides/api-reference/).
+
 ### Migrating from 0.2
 
-`handleRequest` now returns a Promise, so await it. Replace the old combined `path` field with `rawPath` containing the still-percent-encoded path bytes and `query` containing the still-percent-encoded query bytes without a leading `?`; set `pathIsRaw` to `false` only when the host has already decoded the path. Do not strip the configured base path or decode request targets in application code. If an architecture must remain synchronous temporarily, use deprecated `handleRequestSync` with the same wire request shape; it blocks the calling thread and is scheduled for removal after one major release cycle.
+`handleRequest` returns a `Promise`, so await it. Replace the old combined `path` field with `rawPath` (percent-encoded path bytes) and `query` (percent-encoded query bytes without a leading `?`). Set `pathIsRaw` to `false` only when your server has already decoded the path. Do not strip `basePath` or decode paths in application code. Callers that cannot switch to async immediately can temporarily use deprecated `handleRequestSync` with the same request shape; it blocks the calling thread and is scheduled for removal after one major release cycle.
 
-`handleRequest` exposes the full service — `/token`, `/revoke`, `/keys`, `/.well-known/openid-configuration`, `/health`, and the internal admin API. See the [HTTP API reference](https://github.com/antstanley/oidc-exchange#api-endpoints) for request/response shapes.
+## Framework examples
 
-## Framework adapters
-
-Wiring for popular Node servers lives in the main repo's [examples](https://github.com/antstanley/oidc-exchange/tree/main/examples/nodejs) — Express, Fastify, Hono, Next.js, SvelteKit, serverless. For AWS Lambda, use [`@oidc-exchange/lambda`](https://www.npmjs.com/package/@oidc-exchange/lambda).
+Runnable examples for Express, Fastify, Hono, Next.js, SvelteKit, and serverless live in [`examples/nodejs`](https://github.com/antstanley/oidc-exchange/tree/main/examples/nodejs). For AWS Lambda, use [`@oidc-exchange/lambda`](https://www.npmjs.com/package/@oidc-exchange/lambda).
 
 ## Configuration
 
-Configuration is TOML — providers, token TTLs, registration policy, key management, and storage. See the [configuration guide](https://github.com/antstanley/oidc-exchange#configuration).
+Configure providers, token lifetimes, registration policy, signing keys, and storage in TOML. Both `repository.adapter` and `key_manager.adapter` are required and have no default. Unknown config keys are logged as warnings when `OidcExchange` is constructed.
 
-### Behaviour change
-
-Construction now fails when a `${VAR}` placeholder is unresolved, empty, or malformed instead of
-using that placeholder as literal configuration text. Set every referenced environment variable
-before constructing `OidcExchange`.
+Construction fails if any `${VAR}` placeholder is unset, empty, or malformed. Set every referenced environment variable before calling `new OidcExchange(...)`. See the [configuration guide](https://oidc-exchange.iamstan.dev/guides/configuration/).
 
 ## Links
 
-- [Repository & full docs](https://github.com/antstanley/oidc-exchange)
-- [Why oidc-exchange?](https://github.com/antstanley/oidc-exchange#why-oidc-exchange)
+- [Documentation](https://oidc-exchange.iamstan.dev/)
+- [Node.js guide](https://oidc-exchange.iamstan.dev/guides/nodejs/)
 - [Deployment guides](https://oidc-exchange.iamstan.dev/deployment/overview/)
+- [GitHub repository](https://github.com/antstanley/oidc-exchange)
 
 Published from CI with npm provenance. MIT licensed.
