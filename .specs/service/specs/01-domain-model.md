@@ -466,8 +466,16 @@ to be off (`UserCountsRecount`: `running`, `needed`).
 ### UserRecount (`domain/user.rs`)
 
 One step of a recount of the user counts, returned by `UserRepository::recount_users` and
-`POST /internal/stats/recount`: `state` (`UserRecountState`: `running` or `complete`), `examined`
-(users the step looked at) and `counted` (users it added to the counts).
+`POST /internal/stats/recount`: `state`, `examined` (users the step looked at) and `counted` (users
+it added to the counts). `UserRecountState` is `running` (a recount is running: call again),
+`complete` (no recount is running, and the last one completed, or the store counts on every read),
+`needed` (no recount is running, and a stored count is unusable, as `UserCountsRecount::Needed`) or
+`idle` (no recount is running, none has completed on these counts, and nothing is known to be
+wrong). Only a step that started no recount and found none running answers `needed` or `idle`.
+
+`UserRecountMode` says what a step may do when no recount is running: `Continue` (the default of
+the route) changes nothing and reports the state; `Start` (`?start=true`) starts a recount. Either
+mode carries on with a recount that is running; neither starts it again.
 
 ### UserPage (`domain/user.rs`)
 

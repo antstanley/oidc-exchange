@@ -7,8 +7,8 @@ use crate::domain::{
     clamp_admin_page_limit, normalize_scope_tokens, scopes_subset, session_id_for_family,
     AdminMutationKind, AuditEvent, AuditOutcome, ClientAddr, NarrowSessionScopesRequest, NewUser,
     OperatorPrincipal, ScopeError, SecurityEvent, Session, SessionKind, SessionSummary, User,
-    UserCountsRecount, UserPage, UserPatch, UserRecount, UserStatus, DEFAULT_ADMIN_PAGE_SIZE,
-    MAX_ADMIN_PAGE_SIZE,
+    UserCountsRecount, UserPage, UserPatch, UserRecount, UserRecountMode, UserStatus,
+    DEFAULT_ADMIN_PAGE_SIZE, MAX_ADMIN_PAGE_SIZE,
 };
 use crate::error::{Error, Result};
 use crate::service::oauth21::ScopeHolder;
@@ -829,17 +829,23 @@ impl AppService {
 
     /// Do one bounded step of a recount of the per-status user counts
     /// ([`crate::ports::UserRepository::recount_users`]), for
-    /// `POST /internal/stats/recount`. The operator repeats the call until the
-    /// state is `complete`.
+    /// `POST /internal/stats/recount`. Only [`UserRecountMode::Start`] starts a
+    /// recount; the operator starts one and repeats the call with
+    /// [`UserRecountMode::Continue`] until the state is no longer `running`.
     ///
     /// Like the session cleanup, this changes no user, so it is logged with
     /// the operator who asked for it rather than written to the audit stream.
-    pub async fn admin_recount_users(&self, operator: &OperatorPrincipal) -> Result<UserRecount> {
+    pub async fn admin_recount_users(
+        &self,
+        operator: &OperatorPrincipal,
+        mode: UserRecountMode,
+    ) -> Result<UserRecount> {
         operator.assert_invariants();
-        let step = self.user_repo.recount_users().await;
+        let step = self.user_repo.recount_users(mode).await;
         match &step {
             Ok(step) => tracing::info!(
                 operator = %operator.id,
+                ?mode,
                 state = ?step.state,
                 examined = step.examined,
                 counted = step.counted,
@@ -847,6 +853,7 @@ impl AppService {
             ),
             Err(error) => tracing::warn!(
                 operator = %operator.id,
+                ?mode,
                 %error,
                 "user recount step failed; the counts hold the work done so far, so it can be called again"
             ),

@@ -223,8 +223,10 @@ export async function narrowUserSessionScopes(id: string, sessionId: string, bod
   return (await request(target, init)) as SessionSummary;
 }
 
-export async function recountUsers(): Promise<UserRecount> {
-  const target = "/internal/stats/recount";
+export async function recountUsers({ start }: { start?: boolean } = {}): Promise<UserRecount> {
+  const search = new URLSearchParams();
+  if (start !== undefined) search.set("start", String(start));
+  const target = search.size === 0 ? "/internal/stats/recount" : "/internal/stats/recount?" + search.toString();
   const init: RequestInit = { method: "POST" };
   return (await request(target, init)) as UserRecount;
 }

@@ -83,8 +83,8 @@ Access patterns:
 | `revoke_family` / `revoke_all_user_sessions` / `revoke_user_sessions_by_kind` | strongly consistent `GetItem` of the user item's roster, deletes (for `revoke_family` one `DeleteItem` per item with `ReturnValues = ALL_OLD`, up to 25 at once, so that only items that existed are counted; a delete that DynamoDB refuses with `TransactionConflictException` because a transaction is writing the item, such as the refresh of the session being revoked, or that it throttles, is sent again with backoff, bounded by `BATCH_WRITE_MAX_ATTEMPTS`; every delete is sent even if one fails, and a failure leaves the roster as it was, so that revoking the family again finishes the work; for the others `BatchWrite`, unprocessed items retried), and a roster `UpdateItem` conditioned on the roster still being as read: for `revoke_family`, the family's `live` hash is unchanged; for `revoke_all_user_sessions`, the whole `sessions` set and the whole `families` map are unchanged; for `revoke_user_sessions_by_kind`, which removes only matching families and their live hashes in chunks, `sessions` still contains the deleted live hashes (below); a failed condition, or a conflict with a transaction on the roster, starts again, bounded by `REVOCATION_MAX_ATTEMPTS`. `revoke_family` reads the roster of the owner its caller names, and makes no `Scan` |
 | `update_session_scopes` | one `UpdateItem` on `SESSION#<hash>` / `SESSION` setting `scopes`, conditioned on `attribute_exists(pk) AND family_id = :family_id AND scopes = :expected`; a `TransactionConflictException` (a refresh of the session committing) writes nothing and is retried with backoff, bounded by `OAUTH21_CAS_MAX_ATTEMPTS` |
 | `list_live_sessions` | strongly consistent `GetItem` of the user item's `families` roster, then `BatchGetItem` of the live generations; if any are missing, `TransactGetItems` of the user item and the missing ones, at most 99 at a time; GSI1 is never queried |
-| `count_by_status` / `count_users` | strongly consistent `GetItem` on `STATS#USERS` / `COUNTS`; a missing item reads as no users, and a bucket below zero or not a whole number reads as `0` with a warning. `count_users` also reports `recount = running` while the item's `recount` is `running`, and otherwise `needed` if a bucket was read as `0` that way (see the counters paragraphs after `update_user`) |
-| `recount_users` | strongly consistent `GetItem` on `STATS#USERS` / `COUNTS`; to start a recount, an `UpdateItem` of it conditioned on it being as read; then strongly consistent `Scan` pages (`Limit` 500, filtered on `sk = PROFILE`, projecting `pk`, `status`, `counted_in`), a `TransactWriteItems` for each 99 users not yet counted (an `Update` of each `PROFILE` item and of the counter item), with a `GetItem` of each user whose condition failed, and an `UpdateItem` of the counter item after each page (below) |
+| `count_by_status` / `count_users` | strongly consistent `GetItem` on `STATS#USERS` / `COUNTS`; a missing item reads as no users, and a bucket below zero or not a whole number reads as `0` with a warning. `count_users` also reports `recount = running` while the item's `recount` is `running` and it names an `epoch`, and otherwise `needed` if a bucket was read as `0` that way (see the counters paragraphs after `update_user`) |
+| `recount_users` | strongly consistent `GetItem` on `STATS#USERS` / `COUNTS`, and nothing else when no recount is running and the mode is `Continue`; to start a recount (mode `Start`), an `UpdateItem` of it conditioned on it being as read; then strongly consistent `Scan` pages (`Limit` 500, filtered on `sk = PROFILE`, projecting `pk`, `status`, `counted_in`), a `TransactWriteItems` for each 99 users not yet counted (an `Update` of each `PROFILE` item and of the counter item), with a `GetItem` of each user whose condition failed, and an `UpdateItem` of the counter item after each page (below) |
 | `count_active_sessions` | paginated `Scan` filtered on `sk = SESSION`, counting the sessions that have not expired; the count is cached in the process for `internal_api.stats_cache_ttl` |
 | `list_users` | one `Scan` for each page, filtered on `sk = PROFILE`, with the page size as its `Limit` and the cursor (the previous page's `LastEvaluatedKey` as base64url JSON) as its `ExclusiveStartKey`. `Limit` counts items before the filter, so a page can be short or empty while `next_cursor` is set. The order is the table's scan order, not `created_at` |
 | `put_auth_transaction` | `PutItem` on `AUTH_TX#<tx_id>` / `AUTH_TX` conditioned on `attribute_not_exists(pk)`, numeric `expires_at` (decimal epoch seconds, nanosecond-exact) and `ttl` (whole epoch seconds, rounded up) |
@@ -367,18 +367,28 @@ exactly the number of users with that status whose `counted_in` is `E`. Every wr
 - A patch that does not change the status writes `counted_in` back as read, conditioned on it.
 - Starting a recount is one `UpdateItem` that sets a fresh `epoch`, every bucket to `0`, `recount` to
   `running` and `recount_started_at`, and removes `recount_cursor` and `recount_completed_at`,
-  conditioned on the counter's `epoch` being as read and no recount running. No user is counted in a
-  fresh epoch, so the invariant holds.
+  conditioned on the counter's `epoch` being as read and no recount running in it. No user is
+  counted in a fresh epoch, so the invariant holds. A recount runs in an epoch: a counter whose
+  `recount` is `running` but that names no `epoch` (only a hand edit leaves one) has no running
+  recount, for `count_users` and for a step alike, and a start replaces it.
 - A recount transaction sets `counted_in = E` on up to 99 users, each conditioned on its status
   being the one the scan read and `counted_in` not being `E`, and adds them to the buckets of those
   statuses, conditioned on `epoch = E`.
 
-**Recount (`recount_users`, `POST /internal/stats/recount`).** Each call is one step. It resumes the
-running recount (the counter's `recount = running`) or starts one. The caller cannot say which it
-means, so a step that finds a recount completed less than a minute ago (`recount_completed_at`,
-`RecountTuning::restart_after`) does neither and answers `complete`: otherwise a last call sent
-twice, or the next call of a second client stepping the same recount, would set the counts to zero
-for a recount that no one may finish. The step then reads strongly consistent
+**Recount (`recount_users`, `POST /internal/stats/recount`).** Each call is one step, and the
+caller says whether it may start a recount (`UserRecountMode`). Every step reads the counter item
+first. If its `recount` is `running` (in an `epoch`), the step carries on with that recount, whatever the mode: a
+running recount is never started again. Otherwise a `Continue` step (no `start`) writes nothing
+and answers with `examined` and `counted` at `0` and the state of the counts: `needed` if a bucket
+is unusable (as `count_users` reports it), else `complete` if the counter's `recount` is
+`complete`, else `idle` (never recounted, or no counter item). A `Start` step (`start=true`)
+starts a recount with the conditional `UpdateItem` above. If that condition fails, another step
+started a recount after the read: the step reads the counter again and carries on with that
+recount if it is still running, or answers its state as a `Continue` step would (`complete` when
+that recount has already finished). It never starts a second one, so `start=true` sent twice at
+once starts exactly one epoch. A last call sent twice, the next call of a second client stepping
+the same recount, or a call that only asks for the state cannot start a recount, because only
+`Start` starts one. The step then reads strongly consistent
 `Scan` pages from `recount_cursor` (the encoded `LastEvaluatedKey` of the last page done), counts
 the users on the page whose `counted_in` is not `E`, and moves `recount_cursor` past the page with
 an `UpdateItem` conditioned on `epoch = E`, `recount = running` and the cursor it started from. A
@@ -774,5 +784,5 @@ mirror it.
 - `count_active_sessions` on DynamoDB relies on a scan, cached for `internal_api.stats_cache_ttl`;
   at large table sizes a maintained counter item or a stream-fed aggregate may be needed. Not yet
   addressed. (`count_by_status` reads the `STATS#USERS` counters. On a table from before 0.3.0
-  they are wrong until an operator runs a recount, `POST /internal/stats/recount`, which can run
+  they are wrong until an operator runs a recount, `POST /internal/stats/recount?start=true`, which can run
   while the service does.)

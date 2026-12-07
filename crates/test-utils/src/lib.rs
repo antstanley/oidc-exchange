@@ -14,7 +14,8 @@ use oidc_exchange_core::domain::{
     AuthTxDecisionResult, AuthorizationCode, CimdRejectionReason, IdentityClaims, NewUser,
     ProviderTokens, RateLimitDecision, RateLimitKey, RefreshResolution, ResolvedClient,
     RetiredRefreshToken, Session, SessionKind, SingleUseRecord, User, UserPage, UserPatch,
-    UserStatus, INITIAL_USER_VERSION, MAX_ADMIN_PAGE_SIZE,
+    UserRecount, UserRecountMode, UserRecountState, UserStatus, INITIAL_USER_VERSION,
+    MAX_ADMIN_PAGE_SIZE,
 };
 use oidc_exchange_core::error::{Error, Result};
 use oidc_exchange_core::ports::{
@@ -86,6 +87,8 @@ pub struct MockRepository {
     single_use_fail_mode: Arc<AtomicBool>,
     /// See [`Self::set_step_mode`].
     step_mode: Arc<AtomicBool>,
+    /// See [`Self::recount_modes`].
+    recount_modes: Arc<std::sync::Mutex<Vec<UserRecountMode>>>,
     /// How long a retirement record stays readable after its rotation:
     /// `retired_at + reuse_retention_secs`, capped per record at the family's
     /// absolute `expires_at`. Mirrors what each persistent adapter computes
@@ -111,8 +114,18 @@ impl MockRepository {
             user_lookup_fail_mode: Arc::new(AtomicBool::new(false)),
             single_use_fail_mode: Arc::new(AtomicBool::new(false)),
             step_mode: Arc::new(AtomicBool::new(false)),
+            recount_modes: Arc::new(std::sync::Mutex::new(Vec::new())),
             reuse_retention_secs: Self::default_reuse_retention_secs(),
         }
+    }
+
+    /// The mode of every `recount_users` call so far, in order, so that a
+    /// test can see what a route asked the store for.
+    pub fn recount_modes(&self) -> Vec<UserRecountMode> {
+        self.recount_modes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Build a repository whose retirement records expire exactly
@@ -404,6 +417,20 @@ impl UserRepository for MockRepository {
         )
         .await?;
         Ok(())
+    }
+
+    /// Records `mode` ([`Self::recount_modes`]), then answers as the port's
+    /// default does: this store counts its users on every read.
+    async fn recount_users(&self, mode: UserRecountMode) -> Result<UserRecount> {
+        self.recount_modes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(mode);
+        Ok(UserRecount {
+            state: UserRecountState::Complete,
+            examined: 0,
+            counted: 0,
+        })
     }
 
     async fn count_by_status(&self) -> Result<HashMap<String, u64>> {

@@ -1539,4 +1539,26 @@ mod validate_access_token_tests {
             .expect_err("an empty session identifier must be rejected");
         assert_eq!(err, REASON_BLANK_SESSION);
     }
+
+    /// The port's default `recount_users`, which the SQL stores use, has
+    /// nothing to recount: in either mode it answers `complete` without
+    /// touching the store (every other method of this store panics).
+    #[tokio::test]
+    async fn the_default_recount_is_complete_in_either_mode_and_reads_nothing() {
+        use crate::domain::{UserRecount, UserRecountMode, UserRecountState};
+        for mode in [UserRecountMode::Continue, UserRecountMode::Start] {
+            let step = UserRepository::recount_users(&NeverTouchedStore, mode)
+                .await
+                .expect("the default recount");
+            assert_eq!(
+                step,
+                UserRecount {
+                    state: UserRecountState::Complete,
+                    examined: 0,
+                    counted: 0,
+                },
+                "{mode:?}"
+            );
+        }
+    }
 }

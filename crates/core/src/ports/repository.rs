@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::domain::{
     AuthCodeConsumeResult, AuthTransaction, AuthTxDecisionResult, AuthorizationCode, NewUser,
     RefreshResolution, Session, SessionKind, User, UserCounts, UserPage, UserPatch, UserRecount,
-    UserRecountState,
+    UserRecountMode, UserRecountState,
 };
 use crate::time::{SignedDuration, Timestamp};
 
@@ -64,20 +64,25 @@ pub trait UserRepository: Send + Sync {
     }
 
     /// Do one bounded step of a recount of the per-status user counts, and
-    /// say whether the recount is complete. The caller repeats the call
-    /// until it is. Once it is, the counts match the users' statuses, also
-    /// when users were created and changed status while it ran. A later
-    /// call starts a new recount; a store may answer `complete` without
-    /// starting one for a short time after one completed, so that a last
-    /// call sent twice does not start the work again.
+    /// say where it stands. If a recount is running, the step carries on
+    /// with it, whatever `mode` says: a running recount is never started
+    /// again. If none is running, [`UserRecountMode::Start`] starts one and
+    /// does its first step, and [`UserRecountMode::Continue`] changes nothing
+    /// and reports the state of the counts (`complete`, `needed` or `idle`).
+    /// The caller starts a recount once and repeats the call with `Continue`
+    /// until the state is no longer `running`. Once it is `complete`, the
+    /// counts match the users' statuses, also when users were created and
+    /// changed status while it ran. Two `Start` steps at once start one
+    /// recount.
     ///
     /// A step that fails leaves the counts consistent with the work done so
     /// far, so the call can simply be repeated.
     ///
-    /// The default has nothing to do and reports the recount complete, which
-    /// is right for a store that counts the users on every call (PostgreSQL,
-    /// SQLite). A store that keeps counts of its own overrides it.
-    async fn recount_users(&self) -> Result<UserRecount> {
+    /// The default has nothing to do and reports the counts complete in
+    /// either mode, which is right for a store that counts the users on every
+    /// call (PostgreSQL, SQLite). A store that keeps counts of its own
+    /// overrides it.
+    async fn recount_users(&self, _mode: UserRecountMode) -> Result<UserRecount> {
         Ok(UserRecount {
             state: UserRecountState::Complete,
             examined: 0,

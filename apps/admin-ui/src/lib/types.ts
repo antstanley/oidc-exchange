@@ -126,7 +126,7 @@ export interface OAuthDenyResponse {
   /** Client redirect_uri carrying error, optional error_description, optional state, and iss; send the browser here. */
   redirect_to: string;
 }
-export type UserRecountState = "running" | "complete";
+export type UserRecountState = "running" | "complete" | "needed" | "idle";
 export interface UserRecount {
   state: UserRecountState;
   /** Users this step looked at. */

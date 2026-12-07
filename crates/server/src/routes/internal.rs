@@ -15,7 +15,7 @@ use crate::middleware::internal_auth::internal_auth_layer;
 use crate::state::AppState;
 use oidc_exchange_core::domain::{
     NarrowSessionScopesRequest, NewUser, OAuthApproveRequest, OAuthDenyRequest, OperatorPrincipal,
-    SessionKind, UserPatch,
+    SessionKind, UserPatch, UserRecountMode,
 };
 use oidc_exchange_core::error::Error;
 
@@ -147,17 +147,48 @@ pub async fn stats(State(state): State<AppState>) -> Result<impl IntoResponse, A
     Ok(Json(stats))
 }
 
-/// `POST /internal/stats/recount`: one bounded step of a recount of the
-/// per-status user counts. The body says whether the recount is `running` or
-/// `complete`, and how many users the step examined and counted; the operator
-/// repeats the call until it is `complete`. Only DynamoDB keeps counts that
-/// can need it; the other stores count on every read and answer `complete` at
-/// once. `409` if another recount started while this step ran.
+/// Query string of `POST /internal/stats/recount`. `start` is read as a raw
+/// string and checked by hand, so that every unusable value renders the JSON
+/// `invalid_request` envelope, never Axum's plain-text rejection.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct RecountUsersQuery {
+    pub start: Option<String>,
+}
+
+/// Curated, input-free reason for any unusable `start` query.
+const INVALID_RECOUNT_START_REASON: &str = "start must be true or false";
+
+/// `POST /internal/stats/recount[?start=true]`: one bounded step of a recount
+/// of the per-status user counts. A running recount is carried on with either
+/// way. With none running, `start=true` starts one, and a call without it (or
+/// with `start=false`) changes nothing and reports the state (`complete`,
+/// `needed` or `idle`). The body gives the state and how many users the step
+/// examined and counted; the operator starts a recount once and repeats the
+/// call without `start` until it is no longer `running`. Only DynamoDB keeps
+/// counts that can need it; the other stores count on every read and answer
+/// `complete` at once. `400 invalid_request` for any other `start` (empty,
+/// repeated, or not `true`/`false`), before the store is read; `409` if
+/// another recount started while this step ran.
 pub async fn recount_users(
     State(state): State<AppState>,
     Extension(operator): Extension<OperatorPrincipal>,
+    query: std::result::Result<
+        axum::extract::Query<RecountUsersQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> Result<impl IntoResponse, ApiError> {
-    let step = state.service.admin_recount_users(&operator).await?;
+    let invalid = || {
+        ApiError::from(Error::InvalidRequest {
+            reason: INVALID_RECOUNT_START_REASON.to_string(),
+        })
+    };
+    let axum::extract::Query(query) = query.map_err(|_| invalid())?;
+    let mode = match query.start.as_deref() {
+        None | Some("false") => UserRecountMode::Continue,
+        Some("true") => UserRecountMode::Start,
+        Some(_) => return Err(invalid()),
+    };
+    let step = state.service.admin_recount_users(&operator, mode).await?;
     Ok(Json(step))
 }
 

@@ -1169,6 +1169,118 @@ async fn recount_of_a_store_that_counts_by_query_is_complete_at_once() {
     );
 }
 
+/// `POST /internal/stats/recount` with `query` appended (`""` for none).
+fn recount_request(query: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(format!("/internal/stats/recount{query}"))
+        .header("authorization", format!("Bearer {}", TEST_SECRET))
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// Only `start=true` asks the store to start a recount. Without `start`, or
+/// with `start=false`, the store is only asked to carry on with a running
+/// one, so a call that checks the state, or a step sent twice, starts
+/// nothing.
+#[tokio::test]
+async fn recount_starts_only_when_asked_to() {
+    use oidc_exchange_core::domain::UserRecountMode;
+    let (app, repo) = build_admin_plane_with_store();
+    for (query, mode) in [
+        ("", UserRecountMode::Continue),
+        ("?start=false", UserRecountMode::Continue),
+        ("?start=true", UserRecountMode::Start),
+        // Other parameters are ignored, as on the other routes.
+        ("?verbose=1", UserRecountMode::Continue),
+        ("?start=true&verbose=1", UserRecountMode::Start),
+    ] {
+        let before = repo.recount_modes().len();
+        let response = app.clone().oneshot(recount_request(query)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{query}");
+        assert_eq!(
+            body_to_json(response.into_body()).await,
+            json!({ "state": "complete", "examined": 0, "counted": 0 }),
+            "{query}"
+        );
+        assert_eq!(repo.recount_modes()[before..], [mode], "{query}");
+    }
+}
+
+/// A `start` that is not exactly `true` or `false` is refused with the JSON
+/// `invalid_request` envelope before the store is asked anything, and the
+/// description does not echo what was sent.
+#[tokio::test]
+async fn invalid_recount_start_is_400_before_the_store_is_asked() {
+    let (app, repo) = build_admin_plane_with_store();
+    for query in [
+        "?start=",
+        "?start",
+        "?start=TRUE",
+        "?start=1",
+        "?start=yes",
+        "?start=true&start=true",
+        "?start=true&start=false",
+        "?start=%ZZ",
+        "?start=%3Cscript%3E",
+    ] {
+        let response = app.clone().oneshot(recount_request(query)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            content_type.starts_with("application/json"),
+            "{query}: {content_type}"
+        );
+        let body = body_to_json(response.into_body()).await;
+        assert_eq!(body["error"], "invalid_request", "{query}: JSON envelope");
+        let description = body["error_description"].as_str().unwrap_or_default();
+        assert!(
+            description.contains("start must be true or false"),
+            "{query}: {body}"
+        );
+        for echoed in ["TRUE", "yes", "script", "ZZ"] {
+            assert!(
+                !description.contains(echoed),
+                "{query}: echoes input: {body}"
+            );
+        }
+    }
+    assert!(repo.recount_modes().is_empty(), "the store was never asked");
+}
+
+/// A caller who is not an operator is refused before `start` is looked at:
+/// `401`, whatever the query says, and the store is not asked.
+#[tokio::test]
+async fn recount_start_is_not_checked_for_a_caller_who_is_not_an_operator() {
+    let (app, repo) = build_admin_plane_with_store();
+    for query in ["", "?start=true", "?start=yes", "?start=true&start=true"] {
+        for authorization in [None, Some("Bearer not-the-secret")] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(format!("/internal/stats/recount{query}"));
+            if let Some(authorization) = authorization {
+                request = request.header("authorization", authorization);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{query} {authorization:?}"
+            );
+        }
+    }
+    assert!(repo.recount_modes().is_empty(), "the store was never asked");
+}
+
 /// The admin plane over one shared mock store (users and sessions together),
 /// returned alongside the store so tests can seed it.
 fn build_admin_plane_with_store() -> (Router, MockRepository) {

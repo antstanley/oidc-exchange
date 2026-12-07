@@ -379,7 +379,7 @@ shared_secret = "${INTERNAL_API_SECRET}"
 | Method | Path | Description |
 |---|---|---|
 | GET | `/internal/stats` | Aggregate user and session counts |
-| POST | `/internal/stats/recount` | One step of a recount of the user counts (DynamoDB); returns `{ "state", "examined", "counted" }` |
+| POST | `/internal/stats/recount` | One step of the running recount of the user counts (DynamoDB), or with `?start=true` start one if none is running; returns `{ "state", "examined", "counted" }` (400 for an invalid `start`) |
 | POST | `/internal/sessions/cleanup` | Sweep expired sessions; returns `{ "deleted": <count> }` |
 | GET | `/internal/users` | List users (query: `cursor`, `limit`) |
 | POST | `/internal/users` | Create a user |
@@ -415,32 +415,52 @@ right: a table that holds users created before 0.3.0 undercounts them until it i
 
 ### POST /internal/stats/recount
 
-Recounts the users in each status, one step at a time. Each call does one step of about ten
-seconds and returns:
+Recounts the users in each status, one step at a time. Only a call with `?start=true` starts a
+recount; every call works on the running one. Each call does one step of about ten seconds and
+returns:
 
 ```json
 { "state": "running", "examined": 4210, "counted": 4198 }
 ```
 
-Call it again until `state` is `"complete"`. The counts are then right; until then
-`GET /internal/stats` shows partial counts with `"recount": "running"`: a recount starts from
-zero, so don't start one that you won't finish. A call in the first minute after a recount
-completed answers `"complete"` and does nothing, so that a last call sent twice is harmless. A call
-after that starts a new recount.
+- `POST /internal/stats/recount?start=true` starts a recount if none is running, and does its first
+  step. If one is running, it carries on with that one: it never starts a running recount again.
+- `POST /internal/stats/recount` carries on with the running recount. If none is running, it
+  changes nothing and answers with `examined` and `counted` at `0` and one of these states:
+  - `"complete"`: the last recount completed, and nothing is known to be wrong with the counts.
+  - `"needed"`: a stored count is unusable and shown as `0`, as in `GET /internal/stats`. Start a
+    recount.
+  - `"idle"`: no recount has completed on these counts, and nothing is known to be wrong. A table
+    that holds users from before 0.3.0 still undercounts them.
+
+`start` must be `true` or `false` (the same as leaving it out); any other value is a `400`
+(`invalid_request`) that changes nothing.
+
+Call without `start` until `state` is no longer `"running"`. When it is `"complete"`, the counts
+are right; until then `GET /internal/stats` shows partial counts with `"recount": "running"`: a
+recount starts from zero, so don't start one that you won't finish. Because only `start=true`
+starts one, a last call sent twice, a second client that steps the same recount, or a call that
+only checks the state can't start a new recount by accident.
 
 ```sh
+url=https://admin.example.com/internal/stats/recount
+query='?start=true'   # the first call starts the recount; the others carry it on
 while true; do
   step=$(curl -sS -w '\n%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" \
-    https://admin.example.com/internal/stats/recount) || exit 1
+    "$url$query") || exit 1
   echo "$step"
   case "$step" in
-    *'"complete"'*) break ;;   # done
-    *200) ;;                   # running: next step
-    *409) sleep 1 ;;           # collided with other writes: call again
-    *) exit 1 ;;               # anything else: stop and look
+    *'"running"'*200) query= ;;  # next step
+    *'"complete"'*200) break ;;  # done
+    *409) sleep 1 ;;             # collided with other writes: call again
+    *) exit 1 ;;                 # anything else: stop and look
   esac
 done
 ```
+
+If the first call fails and you send it again, `start=true` is still right: it carries on with the
+recount the first call started, if it did. Only once a recount has completed does `start=true`
+start another.
 
 Run it once after upgrading a DynamoDB table that holds users from before 0.3.0, when
 `GET /internal/stats` shows `"recount": "needed"`, or after the counter item
